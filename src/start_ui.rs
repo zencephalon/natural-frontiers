@@ -153,6 +153,9 @@ impl App {
                     if icon_button(ui, icon::KEYBOARD, "Keyboard and mouse (F1)").clicked() {
                         self.hud.help_open = !self.hud.help_open;
                     }
+                    if icon_button(ui, icon::INFO, "Credits and licenses").clicked() {
+                        self.hud.credits_open = !self.hud.credits_open;
+                    }
                 });
             });
             ui.add_space(2.0);
@@ -269,6 +272,19 @@ impl App {
                 if k == 1 {
                     let cam = scen.camera;
                     self.focus_on_with_dist(cam.0.to_radians(), cam.1.to_radians(), cam.2);
+                }
+            }
+            if !self.start_menu.observer {
+                ui.add_space(6.0);
+                ui.label(eyebrow("Difficulty"));
+                ui.add_space(1.0);
+                let dlabels: Vec<String> = Difficulty::ALL.iter().map(|d| d.label().to_string()).collect();
+                let don = Difficulty::ALL.iter().position(|d| *d == self.start_menu.difficulty);
+                if let Some(k) = segmented_wide(ui, "start_difficulty", &dlabels, don) {
+                    self.start_menu.difficulty = Difficulty::ALL[k];
+                }
+                if roomy {
+                    ui.label(RichText::new(self.start_menu.difficulty.description()).small().color(TEXT_DIM));
                 }
             }
             ui.add_space(4.0);

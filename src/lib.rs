@@ -12,7 +12,9 @@
 //! * [`paths`]: executable-relative asset lookup and OS per-user data directories.
 //! * [`platform`]: crash log rotation, panic hook, and native OS error dialogs.
 //! * [`settings`]: persistent user settings (font sizes, UI scale, display, autosave, audio, map/HUD defaults).
+//! * [`sfx`]: low-latency pre-decoded sound effects playback (`assets/sfx/`).
 //! * [`telemetry`]: opt-in session logs (`runs/`), save / load / autosaves (`saves/`) and bug-report bundles.
+//! * [`tutorial`]: non-blocking guided field guide for first-time campaigns.
 
 pub mod alerts;
 pub mod campaign;
@@ -26,6 +28,8 @@ pub mod pathfind;
 pub mod paths;
 pub mod platform;
 pub mod settings;
+pub mod sfx;
 pub mod summary;
 pub mod tech;
 pub mod telemetry;
+pub mod tutorial;

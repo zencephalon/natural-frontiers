@@ -17,11 +17,11 @@ mod theme;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::glow;
 use glam::Vec3;
-use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, AlertTracker, Threat, ThreatKind};
+use natural_frontiers::alerts::{Alert, AlertKind, AlertLevel, AlertSite, AlertTracker, Threat, ThreatKind};
 use natural_frontiers::campaign::{
     destination, fmt_men, scenarios,
     stakes::{SUPREMACY_DAYS, SUPREMACY_RATIO, TREATY_MAX_CITIES},
-    warmup_substeps, Army, Campaign, City, ContactKind, DipState, NationPreview, OverlandTrunk, PeaceTerms,
+    warmup_substeps, Army, Campaign, City, ContactKind, Difficulty, DipState, NationPreview, OverlandTrunk, PeaceTerms,
     ProposalKind, PursuitTarget, RouteRiverCrossing, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
     ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
@@ -51,8 +51,10 @@ use natural_frontiers::settings::{
     DisplayMode, Settings, AUTOSAVE_PRESETS, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN,
     UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
 };
+use natural_frontiers::sfx::{SfxCue, SfxPlayer};
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
+use natural_frontiers::tutorial::{TutorialEvent, TutorialState};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -505,6 +507,7 @@ struct StartMenuState {
     nation_idx: usize,
     observer: bool,
     era: Era,
+    difficulty: Difficulty,
     load_open: bool,
     cached_saves: Vec<PathBuf>,
 }
@@ -517,6 +520,7 @@ impl StartMenuState {
             nation_idx: 0,
             observer: false,
             era,
+            difficulty: Difficulty::Standard,
             load_open: false,
             cached_saves: Vec::new(),
         }
@@ -553,6 +557,8 @@ struct HudState {
     settings_open: bool,
     /// Keyboard shortcut sheet (F1).
     help_open: bool,
+    /// Credits & third-party licenses modal.
+    credits_open: bool,
     /// Where the next top-center banner goes, so banners stack instead of overlapping.
     top_stack_y: f32,
     /// Last frame's rectangles of the bottom panels, so they can dodge each other.
@@ -628,6 +634,7 @@ impl Default for HudState {
             menu_section: None,
             settings_open: false,
             help_open: false,
+            credits_open: false,
             top_stack_y: 0.0,
             dock_rect: Rect::NOTHING,
             layers_rect: Rect::NOTHING,
@@ -739,6 +746,14 @@ struct App {
     auto_report: Option<(f32, bool)>,
     /// Adaptive orchestral score; `None` without assets / audio device or with `NF_MUSIC=0`.
     music: Option<MusicPlayer>,
+    /// Low-latency UI and map sound effects; `None` without assets / audio device or with `NF_SFX=0`.
+    sfx: Option<SfxPlayer>,
+    /// Edge-detection counters for passive campaign SFX triggers (tech unlocks, incoming dispatches, nearby battles).
+    sfx_prev_techs: usize,
+    sfx_prev_proposals: usize,
+    sfx_prev_pulses: usize,
+    /// Guided 5-step field guide for first-time campaigns.
+    tutorial: TutorialState,
     /// Persistent user settings (`<user_data_dir>/saves/settings.json`).
     settings: Settings,
     /// Last applied typography / UI scale / display mode so viewport updates fire only when changed.
@@ -988,6 +1003,11 @@ impl App {
             ref_cities: settings.show_place_names,
         };
         let music = start_music(settings.music_volume, settings.music_muted);
+        let sfx = start_sfx(settings.sfx_volume, settings.sfx_muted);
+        let force_tutorial = std::env::var("NF_TUTORIAL").is_ok_and(|v| !v.is_empty() && v != "0");
+        let tutorial = TutorialState::for_new_campaign(
+            !force_tutorial && (settings.tutorial_completed || platform::is_automated_run()),
+        );
         let applied_ui_font_scale = settings.ui_font_scale;
         let applied_ui_scale = settings.ui_scale;
         let applied_display_mode = settings.display_mode;
@@ -1055,6 +1075,11 @@ impl App {
             gpu_ms: 0.0,
             auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
             music,
+            sfx,
+            sfx_prev_techs: 0,
+            sfx_prev_proposals: 0,
+            sfx_prev_pulses: 0,
+            tutorial,
             settings,
             applied_ui_font_scale,
             applied_ui_scale,
@@ -1203,6 +1228,7 @@ impl App {
             }
             app.hud.settings_open = std::env::var("NF_SETTINGS").is_ok();
             app.hud.help_open = std::env::var("NF_HELP").is_ok();
+            app.hud.credits_open = std::env::var("NF_CREDITS").is_ok();
             if std::env::var("NF_DIPLOMACY").is_ok() {
                 app.hud.ledger_open = true;
                 app.hud.ledger_tab = LedgerTab::Diplomacy;
@@ -1534,6 +1560,182 @@ impl App {
         }
     }
 
+    /// Non-blocking 5-step field guide shown on a player's first campaign (or replayed from Settings).
+    fn tutorial_card(&mut self, ctx: &egui::Context) {
+        if !self.tutorial.active
+            || self.is_observer()
+            || self.campaign.awaiting_capital
+            || self.hud.summary.open
+            || self.pending_leave.is_some()
+        {
+            return;
+        }
+        // Observe live HUD/selection goals organically without extra wiring across panels.
+        match self.selection {
+            Selection::Fleet(_) => self.tutorial.record(TutorialEvent::SelectedSiteOrFleet),
+            Selection::City(id) => {
+                if self.campaign.cities.iter().any(|c| c.id == id && c.is_port()) {
+                    self.tutorial.record(TutorialEvent::SelectedSiteOrFleet);
+                }
+            }
+            _ => {}
+        }
+        if self.hud.tech_open || (self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Diplomacy) {
+            self.tutorial.record(TutorialEvent::OpenedDiplomacyOrTech);
+        }
+
+        let Some(step) = self.tutorial.current() else { return };
+        let s = self.settings.ui_font_scale.clamp(0.85, 1.45);
+        let screen = ctx.screen_rect();
+        let w = (390.0 * s).min(screen.width() - 40.0);
+        let y = (self.hud.top_stack_y + 4.0).max(58.0 * s);
+        let mut do_prev = false;
+        let mut do_next = false;
+        let mut do_skip = false;
+
+        egui::Area::new(egui::Id::new("field_guide_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, y))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.2_f32, if self.tutorial.goal_met { GOOD } else { BRASS }))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(14.0, 11.0))
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(iconed(
+                                    icon::BOOK_OPEN_TEXT,
+                                    &format!("FIELD GUIDE  ·  {} / {}", self.tutorial.step + 1, self.tutorial.total_steps()),
+                                ))
+                                .small()
+                                .bold()
+                                .color(BRASS),
+                            );
+                            if self.tutorial.goal_met {
+                                ui.label(RichText::new(iconed(icon::CHECK_CIRCLE, "Done")).small().bold().color(GOOD));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new(RichText::new("Skip").small().color(TEXT_DIM)).frame(false)).clicked() {
+                                    do_skip = true;
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(step.title).font(font_display(16.5 * s)).color(TEXT_HEAD));
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(step.body).color(TEXT_BODY));
+                        ui.add_space(5.0);
+                        well_frame(egui::Margin::symmetric(9.0, 6.0)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let col = if self.tutorial.goal_met { GOOD } else { BRASS_BRIGHT };
+                            ui.label(RichText::new(step.hint).small().color(col));
+                        });
+                        ui.add_space(7.0);
+                        ui.horizontal(|ui| {
+                            if self.tutorial.step > 0 && ui.add(option_button("Back", false)).clicked() {
+                                do_prev = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let next_lbl = if self.tutorial.is_last() { "Finish" } else { "Next" };
+                                let tint = if self.tutorial.goal_met || self.tutorial.is_last() { GOOD } else { BRASS };
+                                if ui.add(tinted_button(next_lbl, tint)).clicked() {
+                                    do_next = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if do_prev {
+            self.play_sfx(SfxCue::UiTab);
+            self.tutorial.prev();
+        } else if do_next {
+            self.play_sfx(SfxCue::UiClick);
+            if self.tutorial.next() {
+                self.settings.tutorial_completed = true;
+                self.persist_settings();
+                self.set_toast("Field guide complete — replay anytime from Settings.", true);
+            }
+        } else if do_skip {
+            self.play_sfx(SfxCue::UiClick);
+            self.tutorial.dismiss();
+            self.settings.tutorial_completed = true;
+            self.persist_settings();
+        }
+    }
+
+    /// Credits & third-party license attributions modal (accessible from Start Screen and Menu).
+    fn credits_window(&mut self, ctx: &egui::Context) {
+        if !self.hud.credits_open {
+            return;
+        }
+        let s = self.settings.ui_font_scale.clamp(0.8, 1.8);
+        let screen = ctx.screen_rect();
+        let w = (540.0 * s).min(screen.width() - 80.0);
+        let mut close = false;
+        modal("credits_window").show(ctx, |ui| {
+            ui.set_width(w);
+            close = modal_header(
+                ui,
+                icon::INFO,
+                &format!("Natural Frontiers  v{}", env!("CARGO_PKG_VERSION")),
+                None,
+            );
+            egui::ScrollArea::vertical()
+                .id_source("credits_scroll")
+                .max_height(screen.height() - 210.0 * s.max(1.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Design & Engineering").bold().color(BRASS));
+                    ui.label(RichText::new("Created by Matthew Bunday.").color(TEXT_BODY));
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Geographic Data Sources").bold().color(BRASS));
+                    well_frame(egui::Margin::symmetric(11.0, 8.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("NOAA NCEI — ETOPO 2022 Global Relief Model (Public Domain)").color(TEXT_HEAD));
+                        ui.label(RichText::new("Global 60 arc-second elevation and bathymetry raster.").small().color(TEXT_DIM));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Natural Earth — 1:50m Physical, Cultural & Populated Places (Public Domain)").color(TEXT_HEAD));
+                        ui.label(RichText::new("Shaded relief, coastlines, rivers, lakes, borders, and place names.").small().color(TEXT_DIM));
+                    });
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Typefaces & Icons").bold().color(BRASS));
+                    well_frame(egui::Margin::symmetric(11.0, 8.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Alegreya Sans — Huerta Tipográfica (SIL Open Font License 1.1)").color(TEXT_BODY));
+                        ui.label(RichText::new("Marcellus — Astigmatic / Brian J. Bonislawsky (SIL Open Font License 1.1)").color(TEXT_BODY));
+                        ui.label(RichText::new("Phosphor Icons — via egui-phosphor (MIT License)").color(TEXT_BODY));
+                    });
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Open-Source Software").bold().color(BRASS));
+                    well_frame(egui::Margin::symmetric(11.0, 8.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Built in Rust with eframe / egui, glow (OpenGL 3.3 Core), glam, rodio, iroh, tokio, serde, png, and flate2.",
+                            )
+                            .color(TEXT_BODY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Complete third-party notices and full SIL OFL license texts are distributed in THIRD_PARTY_LICENSES.txt beside the application.")
+                                .small()
+                                .color(TEXT_DIM),
+                        );
+                    });
+                });
+        });
+        if close {
+            self.hud.credits_open = false;
+        }
+    }
+
     /// Load a save or bug-report `state.json` (plus `.field` sidecar) into the
     /// live window. Loads start paused so the frozen moment can be inspected.
     fn load_from(&mut self, path: &Path) -> Result<(), String> {
@@ -1759,6 +1961,23 @@ impl App {
             player.set_volume(self.settings.music_volume);
             player.set_muted(self.settings.music_muted);
         }
+        if let Some(sfx) = self.sfx.as_ref() {
+            sfx.set_volume(self.settings.sfx_volume);
+            sfx.set_muted(self.settings.sfx_muted);
+        }
+    }
+
+    fn play_sfx(&mut self, cue: SfxCue) {
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.play(cue);
+        }
+    }
+
+    fn sync_sfx_baseline(&mut self) {
+        let me = self.player();
+        self.sfx_prev_techs = self.campaign.polities.get(me).map_or(0, |p| p.tech.unlocked.len());
+        self.sfx_prev_proposals = self.campaign.proposals.iter().filter(|p| p.to == me).count();
+        self.sfx_prev_pulses = self.campaign.pulses.len();
     }
 
     fn apply_all_settings(&mut self, ctx: &egui::Context) {
@@ -1840,15 +2059,44 @@ impl App {
         if self.speed != self.prev_speed {
             let (from, to) = (self.prev_speed, self.speed);
             self.prev_speed = self.speed;
+            self.play_sfx(SfxCue::SpeedTick);
             self.log_event("speed", json!({ "from": from, "to": to }));
         }
         if self.paused != self.prev_paused {
             self.prev_paused = self.paused;
             let paused = self.paused;
+            self.play_sfx(if paused { SfxCue::Pause } else { SfxCue::Resume });
+            if !paused {
+                self.tutorial.record(TutorialEvent::Unpaused);
+            }
             self.log_event("pause", json!({ "paused": paused }));
             if paused {
                 self.write_live_state_async();
             }
+        }
+        // Passive campaign SFX edge-detection (tech unlocked, incoming diplomatic dispatch, nearby battle).
+        if self.screen == Screen::Playing && !self.is_observer() && !self.campaign.awaiting_capital {
+            let me = self.player();
+            let techs = self.campaign.polities.get(me).map_or(0, |p| p.tech.unlocked.len());
+            if techs > self.sfx_prev_techs {
+                self.play_sfx(SfxCue::TechComplete);
+            }
+            self.sfx_prev_techs = techs;
+            let props = self.campaign.proposals.iter().filter(|p| p.to == me).count();
+            if props > self.sfx_prev_proposals {
+                self.play_sfx(SfxCue::Dispatch);
+            }
+            self.sfx_prev_proposals = props;
+            let pulses = self.campaign.pulses.len();
+            if pulses > self.sfx_prev_pulses && !self.paused {
+                let near_me = self.campaign.pulses.iter().any(|bp| {
+                    bp.age < 0.5 && self.campaign.vision_at(bp.lat, bp.lon) >= 0.35
+                });
+                if near_me {
+                    self.play_sfx(SfxCue::Battle);
+                }
+            }
+            self.sfx_prev_pulses = pulses;
         }
         if self.campaign.sim_days - self.last_state_day >= LIVE_STATE_PERIOD_DAYS
             && self.last_state_write.elapsed().as_secs_f32() >= LIVE_STATE_MIN_REAL_SECS
@@ -1910,6 +2158,20 @@ impl App {
         if res.is_ok() {
             if let CommandAction::DeclareWar { target } = action {
                 self.alert_tracker.note_war(target);
+            }
+            if actor == self.player() {
+                if let Some(cue) = sfx_for_command(&action) {
+                    self.play_sfx(cue);
+                }
+                if matches!(
+                    action,
+                    CommandAction::OrderArmy { .. }
+                        | CommandAction::OrderFleet { .. }
+                        | CommandAction::OrderScout { .. }
+                        | CommandAction::OrderPursue { .. }
+                ) {
+                    self.tutorial.record(TutorialEvent::OrderedUnit);
+                }
             }
         }
         res
@@ -2161,6 +2423,7 @@ impl App {
         }
         self.last_autosave_day = 0.0;
         self.last_saved_day = 0.0;
+        self.sync_sfx_baseline();
         self.start_session();
     }
 
@@ -2211,6 +2474,7 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         self.campaign = Campaign::new_for_player(&self.world, self.era, theater, player_idx);
+        self.campaign.difficulty = self.start_menu.difficulty;
         self.player_idx = self.campaign.player_id();
         self.paused = true;
         self.prev_paused = true;
@@ -2249,6 +2513,11 @@ impl App {
         // A restart is a new session folder (the old one keeps its final events).
         self.last_autosave_day = 0.0;
         self.last_saved_day = 0.0;
+        self.sync_sfx_baseline();
+        let force_tut = std::env::var("NF_TUTORIAL").is_ok_and(|v| !v.is_empty() && v != "0");
+        self.tutorial = TutorialState::for_new_campaign(
+            !force_tut && (self.settings.tutorial_completed || platform::is_automated_run() || self.is_mp()),
+        );
         self.start_session();
     }
 
@@ -3009,13 +3278,13 @@ impl App {
             let mut step_nation: i32 = 0;
             let mut close_settings = false;
             ctx.input(|i| {
-                if i.key_pressed(egui::Key::Escape) && self.hud.settings_open {
+                if i.key_pressed(egui::Key::Escape) && (self.hud.settings_open || self.hud.credits_open || self.hud.help_open) {
                     close_settings = true;
                 }
                 if i.key_pressed(egui::Key::F9) {
                     self.debug = !self.debug;
                 }
-                if !self.hud.settings_open {
+                if !self.hud.settings_open && !self.hud.credits_open && !self.hud.help_open {
                     if i.key_pressed(egui::Key::Enter) {
                         begin = true;
                     }
@@ -3028,6 +3297,8 @@ impl App {
             });
             if close_settings {
                 self.hud.settings_open = false;
+                self.hud.credits_open = false;
+                self.hud.help_open = false;
             }
             if step_nation != 0 {
                 let count = self.start_menu.current_scenario().nations.len();
@@ -3210,7 +3481,9 @@ impl App {
             }
         }
         if deselect {
-            if self.hud.help_open {
+            if self.hud.credits_open {
+                self.hud.credits_open = false;
+            } else if self.hud.help_open {
                 self.hud.help_open = false;
             } else if self.hud.settings_open {
                 self.hud.settings_open = false;
@@ -4796,6 +5069,10 @@ impl App {
                 self.hud.help_open = true;
                 ui.close_menu();
             }
+            if menu_row(ui, icon::INFO, "Credits and licenses", "", TEXT_BODY).clicked() {
+                self.hud.credits_open = true;
+                ui.close_menu();
+            }
 
             ui.add_space(5.0);
             ui.label(eyebrow("Diagnostics"));
@@ -5657,6 +5934,19 @@ impl App {
             self.hud.alert_cursor = seq;
             let mut pause_for: Option<Alert> = None;
             for a in fresh {
+                match a.kind {
+                    AlertKind::WarDeclared => self.play_sfx(SfxCue::WarHorn),
+                    AlertKind::SiegeBegun | AlertKind::SiegeCritical | AlertKind::EnemyApproaching => {
+                        self.play_sfx(SfxCue::SiegeBell)
+                    }
+                    AlertKind::SiteCaptured | AlertKind::SiteLost | AlertKind::CapitalLost => {
+                        self.play_sfx(SfxCue::CityCapture)
+                    }
+                    AlertKind::ArmyRouted | AlertKind::UnitDestroyed => self.play_sfx(SfxCue::Battle),
+                    AlertKind::SiegeLifted => self.play_sfx(SfxCue::TreatySeal),
+                    AlertKind::UnrestRising | AlertKind::SupremacyThreat => self.play_sfx(SfxCue::SiegeBell),
+                    AlertKind::SupremacyNews => self.play_sfx(SfxCue::Dispatch),
+                }
                 let wants_pause = (a.kind.is_emergency() && self.settings.pause_on_siege)
                     || (a.kind.is_invasion() && self.settings.pause_on_invasion);
                 if wants_pause && pause_for.as_ref().map_or(true, |p| a.level() > p.level()) {
@@ -9321,6 +9611,7 @@ impl eframe::App for App {
             self.central_start_preview(ctx);
             self.settings_window(ctx);
             self.help_window(ctx);
+            self.credits_window(ctx);
             self.debug_panel(ctx);
             self.autoshot(ctx);
             if self.bloom_left == 0 && self.hud.camera_target.is_none() && self.hud.camera_dist_target.is_none() {
@@ -9373,10 +9664,12 @@ impl eframe::App for App {
             self.treaty_window(ctx);
         }
         self.campaign_banners(ctx);
+        self.tutorial_card(ctx);
         self.mp_roster_window(ctx);
         self.mp_chat_window(ctx);
         self.settings_window(ctx);
         self.help_window(ctx);
+        self.credits_window(ctx);
         self.leave_confirm_window(ctx);
         self.debug_panel(ctx);
         if let Some((after, false)) = self.auto_report {
@@ -9429,6 +9722,55 @@ fn resolve_telemetry_enabled(settings: &Settings) -> bool {
         return true;
     }
     settings.session_telemetry || cfg!(debug_assertions)
+}
+
+/// Start SFX unless disabled (`NF_SFX=0` / `NF_MUSIC=0`) or running an automated capture.
+fn start_sfx(volume: f32, muted: bool) -> Option<SfxPlayer> {
+    let off = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
+    if std::env::var("NF_SFX").is_ok_and(|v| v == "0")
+        || std::env::var("NF_MUSIC").is_ok_and(|v| v == "0")
+        || off("NF_SCREENSHOT")
+        || off("NF_AUTO_REPORT")
+    {
+        return None;
+    }
+    SfxPlayer::start(&paths::assets_dir().join("sfx"), volume, muted)
+}
+
+fn sfx_for_command(action: &CommandAction) -> Option<SfxCue> {
+    match action {
+        CommandAction::OrderArmy { .. } => Some(SfxCue::OrderArmy),
+        CommandAction::OrderFleet { .. } => Some(SfxCue::OrderFleet),
+        CommandAction::OrderScout { .. } => Some(SfxCue::OrderScout),
+        CommandAction::OrderPursue { unit, .. } => match unit {
+            PursuitTarget::Army(_) => Some(SfxCue::OrderArmy),
+            PursuitTarget::Fleet(_) => Some(SfxCue::OrderFleet),
+            PursuitTarget::Scout(_) => Some(SfxCue::OrderScout),
+        },
+        CommandAction::FoundCity { .. }
+        | CommandAction::FoundCustomCapital { .. }
+        | CommandAction::BuildCityUpgrade { .. } => Some(SfxCue::BuildCity),
+        CommandAction::RaiseArmy { .. }
+        | CommandAction::BuildFleet { .. }
+        | CommandAction::RaiseScout { .. }
+        | CommandAction::DeployMusteringArmy { .. } => Some(SfxCue::Recruit),
+        CommandAction::BuildRoad { .. } => Some(SfxCue::BuildRoad),
+        CommandAction::DeclareWar { .. } | CommandAction::BreakAlliance { .. } => Some(SfxCue::WarHorn),
+        CommandAction::ProposeAlliance { .. }
+        | CommandAction::ProposeCoalition { .. }
+        | CommandAction::OfferPeace { .. }
+        | CommandAction::OfferTreaty { .. }
+        | CommandAction::AcceptProposal { .. }
+        | CommandAction::SendSubsidy { .. } => Some(SfxCue::TreatySeal),
+        CommandAction::SetActiveTech { .. }
+        | CommandAction::SetResearchFunding { .. }
+        | CommandAction::SetUnitPosture { .. }
+        | CommandAction::HaltUnit { .. }
+        | CommandAction::SplitArmy { .. }
+        | CommandAction::MergeArmy { .. }
+        | CommandAction::CombineArmies { .. } => Some(SfxCue::UiClick),
+        _ => None,
+    }
 }
 
 /// Start the score unless disabled (`NF_MUSIC=0`) or running an automated capture.

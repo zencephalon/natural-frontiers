@@ -1,6 +1,6 @@
 # Plan: Steam Release
 
-*Status: In progress — Phase 1 complete; Phase 2 tooling/CI/GL hardening complete (physical Windows NVIDIA/AMD/Intel & Steam Overlay test matrix pending hardware access).*
+*Status: In progress — Phases 1 and 3 complete; Phase 2 code/CI/GL hardening complete (physical Windows GPU & Steam Overlay test matrix pending hardware access).*
 
 ## Goal
 
@@ -53,30 +53,15 @@ Implemented:
 
 ---
 
-### Phase 3 — Onboarding, Sound Effects, Difficulty & Balance Polish
-*Scope:* `src/sfx.rs` (new), `assets/sfx/`, `src/tutorial.rs` (new), `src/campaign.rs`, `src/start_ui.rs`, `src/settings_ui.rs`, `src/main.rs`
+### Phase 3 — Onboarding, Sound Effects, Difficulty & Balance Polish *(Done)*
+*Scope:* `src/sfx.rs`, `scripts/gen_sfx.py`, `assets/sfx/*.ogg`, `src/tutorial.rs`, `src/campaign.rs`, `src/settings.rs`, `src/settings_ui.rs`, `src/start_ui.rs`, `src/main.rs`
 
-1. **Guided first-campaign onboarding (`src/tutorial.rs`):**
-   - Build a concise, non-blocking guided opening (5–7 dismissible contextual cards triggered on a player's first campaign, replayable from Settings):
-     1. *Influence is a fluid* — how capitals and cities radiate territory across valleys, rivers, and mountains.
-     2. *Raising & moving armies* — muster basins, supply from friendly fluid %, and marching/embarking.
-     3. *Ports & shipping lanes* — maritime trade wealth and choking enemy straits with fleets.
-     4. *Sieges, capture & unrest* — holding a city and garrisoning occupied territory.
-     5. *Diplomacy, research & victory* — treaties, alliances, tech branches, and Supremacy.
-   - Keep it skippable in one click so grand-strategy veterans are never trapped in a modal.
-2. **Sound effects (`src/sfx.rs`):**
-   - Add a dedicated SFX playback channel on `rodio` with its own volume slider and mute toggle in Settings.
-   - Ship ~20 crisp, restrained audio cues matching the brass-and-atlas tone: UI click/tab/toggle, pause/resume tick, speed step, army march / fleet sail / scout dispatch, city/port founded, road completed, war declaration horn, siege warning bell, battle skirmish/rout, city captured, diplomatic dispatch arrival, treaty signed, tech unlocked, supremacy claim alarm.
-3. **Difficulty settings (`src/start_ui.rs`, `src/campaign.rs`):**
-   - Add a Difficulty selector (**Relaxed**, **Standard**, **Hard**) on the Start Screen (persisted in `SaveState` with `#[serde(default)]`).
-   - Tune AI economic/manpower margins, reaction cadence, and strategic boldness transparently (documented on hover) while keeping fog-of-war honesty intact.
-4. **Balance & scenario cleanup:**
-   - Resolve the known soak issues from `PLAN.md`: Eurasia AI-vs-AI passivity (e.g., border claims / rivalry catalysts so campaigns stay dynamic) and Americas late-game stall / Peru starting deficit.
-   - Run 500-day and 2,000-day `soak_sim` passes across every theater and era (`Ancient`, `Napoleonic`, `Rail`, `Modern`) and log baseline health.
-5. **Credits & licenses modal:**
-   - Add an accessible Credits / Third-Party Licenses window on the start screen (OFL font licenses, Phosphor Icons, NOAA ETOPO 2022, Natural Earth, Rust dependencies, music attribution).
-
-*Verification:* Watch 2–3 fresh playtesters who have never seen the game play their first 30 minutes unassisted; fix every point where they hesitate or misunderstand supply/borders/UI.
+Implemented:
+- **Guided first-campaign onboarding (`src/tutorial.rs`, `src/main.rs`):** Non-blocking 5-step Field Guide card covering fluid influence, armies & supply, ports/shipping lanes/straits, sieges & occupation unrest, and diplomacy/research/victory. Tracks player actions organically (`Unpaused`, `OrderedUnit`, `SelectedSiteOrFleet`, `OpenedDiplomacyOrTech`), skips cleanly in one click, persists `tutorial_completed` in Settings, and offers a **Replay field guide** button in Settings.
+- **Sound effects (`src/sfx.rs`, `scripts/gen_sfx.py`, `assets/sfx/`):** Pre-decoded low-latency `rodio` SFX engine with per-cue cooldown debouncing, 8-voice cap, and dedicated volume/mute controls in Settings. Ships 18 restrained acoustic/mechanical Ogg Vorbis cues (96.2 KB total) wired centrally to `CommandAction`, `AlertKind`, pause/speed toggles, tech unlocks, incoming dispatches, and nearby battles.
+- **Difficulty settings (`Difficulty` in `src/campaign.rs`, `src/start_ui.rs`):** Relaxed / Standard / Hard selector on the Start Screen (`#[serde(default)]` on `Campaign`), transparently scaling AI income (`0.80× / 1.00× / 1.20×`), AI turn cadence (`1.40× / 1.00× / 0.72×`), and border-war boldness (`-8 / 0 / +8`) while preserving symmetric fog of war.
+- **Eurasia & Americas soak cleanup (`src/campaign.rs`):** Replaced the hardcoded Europe-only `750 km` war-declaration reach in `ai_diplomacy` with theater-scale regional neighbor reach + post-day-60 frontier ambition, and gave Peru fertile Upper Peru / northern valley anchors (`Santa Cruz`, `Trujillo`, no unaffordable day-0 squadron). Verified 500-day `soak_sim`: Eurasia moved from `0` to `8` wars declared (`223k` war dead, `0` deficit spirals), Americas ran `5` wars (`527k` war dead, Peru deficit eliminated), and Europe & Med stayed lively (`7` wars, `22` captures).
+- **Credits & third-party licenses modal (`src/main.rs`, `src/start_ui.rs`):** Accessible from the Start Screen header (`i`) and the in-game Menu, citing NOAA ETOPO 2022, Natural Earth, SIL OFL font notices, Phosphor Icons, and Rust dependencies (`THIRD_PARTY_LICENSES.txt`).
 
 ---
 

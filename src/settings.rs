@@ -106,6 +106,12 @@ pub struct Settings {
     pub music_volume: f32,
     /// Mute the orchestral score.
     pub music_muted: bool,
+    /// UI and campaign sound effects volume (`0.0..=1.0`).
+    pub sfx_volume: f32,
+    /// Mute UI and campaign sound effects.
+    pub sfx_muted: bool,
+    /// Whether the player has completed or dismissed the first-campaign field guide.
+    pub tutorial_completed: bool,
     /// Periodic rolling autosave cadence in simulated days (`0` = off).
     pub autosave_days: u32,
     /// Write an autosave when quitting or leaving an active campaign.
@@ -143,6 +149,9 @@ impl Default for Settings {
             ui_scale: 1.0,
             music_volume: 0.7,
             music_muted: false,
+            sfx_volume: 0.75,
+            sfx_muted: false,
+            tutorial_completed: false,
             autosave_days: 60,
             autosave_on_exit: true,
             session_telemetry: false,
@@ -170,6 +179,7 @@ impl Settings {
         self.map_font_scale = clamp_finite(self.map_font_scale, MAP_FONT_MIN, MAP_FONT_MAX, 1.0);
         self.ui_scale = clamp_finite(self.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX, 1.0);
         self.music_volume = clamp_finite(self.music_volume, 0.0, 1.0, 0.7);
+        self.sfx_volume = clamp_finite(self.sfx_volume, 0.0, 1.0, 0.75);
         if self.autosave_days > 0 {
             self.autosave_days = self.autosave_days.clamp(5, 365);
         }

@@ -1819,10 +1819,69 @@ pub struct OpinionBreakdown {
 // Campaign
 // ---------------------------------------------------------------------------
 
+/// Campaign difficulty setting. Keeps fog-of-war honesty symmetric while scaling
+/// AI economic efficiency, decision cadence, and border-war boldness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Difficulty {
+    Relaxed,
+    #[default]
+    Standard,
+    Hard,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 3] = [Difficulty::Relaxed, Difficulty::Standard, Difficulty::Hard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Difficulty::Relaxed => "Relaxed",
+            Difficulty::Standard => "Standard",
+            Difficulty::Hard => "Hard",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Difficulty::Relaxed => "AI realms earn 20% less income, react more slowly, and start fewer wars.",
+            Difficulty::Standard => "Symmetric rules. AI realms play on the same economy and fog of war as you.",
+            Difficulty::Hard => "AI realms earn 20% more income, react faster, and press border rivalries harder.",
+        }
+    }
+
+    #[inline]
+    pub fn ai_income_mult(self) -> f32 {
+        match self {
+            Difficulty::Relaxed => 0.80,
+            Difficulty::Standard => 1.00,
+            Difficulty::Hard => 1.20,
+        }
+    }
+
+    #[inline]
+    pub fn ai_cooldown_mult(self) -> f32 {
+        match self {
+            Difficulty::Relaxed => 1.40,
+            Difficulty::Standard => 1.00,
+            Difficulty::Hard => 0.72,
+        }
+    }
+
+    #[inline]
+    pub fn ai_war_score_bonus(self) -> f32 {
+        match self {
+            Difficulty::Relaxed => -8.0,
+            Difficulty::Standard => 0.0,
+            Difficulty::Hard => 8.0,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Campaign {
     pub era: Era,
     pub theater: String,
+    #[serde(default)]
+    pub difficulty: Difficulty,
     pub polities: Vec<Polity>,
     pub cities: Vec<City>,
     /// Legacy standalone ports from pre-merge saves (migrated into coastal `cities` on load).
@@ -2142,7 +2201,13 @@ const EURASIA: &[PolitySeed] = &[
     PolitySeed {
         name: "Persia",
         color: C_TEAL,
-        cities: &[("Tehran", 35.69, 51.39), ("Isfahan", 32.65, 51.67), ("Tabriz", 38.08, 46.29), ("Mashhad", 36.30, 59.60), ("Shiraz", 29.59, 52.58)],
+        cities: &[
+            ("Tehran", 35.69, 51.39),
+            ("Isfahan", 32.65, 51.67),
+            ("Tabriz", 38.08, 46.29),
+            ("Mashhad", 36.30, 59.60),
+            ("Shiraz", 29.59, 52.58),
+        ],
         ports: &[("Bushehr", 28.92, 50.84), ("Bandar Abbas", 27.18, 56.27)],
         armies: &[("Qizilbash Host", 37.20, 49.00)],
         fleets: &[],
@@ -2225,10 +2290,16 @@ const AMERICAS: &[PolitySeed] = &[
     PolitySeed {
         name: "Peru",
         color: C_ORANGE,
-        cities: &[("Lima", -12.05, -77.04), ("Cusco", -13.53, -71.97), ("Arequipa", -16.40, -71.54)],
+        cities: &[
+            ("Lima", -12.05, -77.04),
+            ("Cusco", -13.53, -71.97),
+            ("Arequipa", -16.40, -71.54),
+            ("Trujillo", -8.11, -79.03),
+            ("Santa Cruz", -17.78, -63.18),
+        ],
         ports: &[("Callao", -12.05, -77.15), ("Arica", -18.48, -70.32)],
         armies: &[("Army of Peru", -13.00, -75.50)],
-        fleets: &[("Pacific Squadron", -12.30, -77.60)],
+        fleets: &[],
     },
 ];
 
@@ -2994,6 +3065,7 @@ impl Campaign {
         Self {
             era,
             theater: theater.to_string(),
+            difficulty: Difficulty::Standard,
             polities: Vec::new(),
             cities: Vec::new(),
             legacy_ports: Vec::new(),
@@ -14085,10 +14157,11 @@ impl Campaign {
                 u += p.tech.funding.gold_per_day();
             }
             let mtax = market_tax[pid] * eff.market_mult;
+            let ai_mult = if p.is_player { 1.0 } else { self.difficulty.ai_income_mult() };
             p.soldiers_in_arms_k = soldiers[pid];
             p.sailors_at_sea_k = sailors[pid];
             p.upkeep = u;
-            p.gross_income = p.harvest_income + p.trade_income + mtax + stakes::CROWN_REVENUE;
+            p.gross_income = (p.harvest_income + p.trade_income + mtax + stakes::CROWN_REVENUE) * ai_mult;
             p.admin_cost = stakes::administration_cost(p.gross_income, eff.admin_mult);
             p.graft = stakes::GRAFT_RATE * (p.treasury - stakes::hoard_cap(p.gross_income)).max(0.0);
             p.net_income = p.gross_income - u - p.admin_cost - p.graft;
@@ -14342,7 +14415,7 @@ impl Campaign {
             if p.is_player || !p.alive || p.ai_cooldown > 0.0 {
                 continue;
             }
-            self.polities[pid].ai_cooldown = 2.5 + 1.5 * self.rand();
+            self.polities[pid].ai_cooldown = (2.5 + 1.5 * self.rand()) * self.difficulty.ai_cooldown_mult();
             self.ai_turn_rr = (pid + 1) % n;
             let sight_cache = self.ai_act_with_ctx(world, snap, pid);
             self.ai_scouting(world, snap, pid, sight_cache.as_ref());
@@ -14704,15 +14777,30 @@ impl Campaign {
                 continue;
             }
             // Pick the highest-tension peaceful neighbor we can attack.
+            // Scale neighbor reach to the theater's own geography so continental maps
+            // (Eurasia, Americas) still develop regional rivalries without altering Europe.
             let mut best: Option<(usize, f32)> = None;
-            let reach_km = if n > 12 { 950.0 } else { 750.0 };
+            let base_reach: f32 = if n > 12 { 950.0 } else { 750.0 };
+            let mut nearest_rival = f32::INFINITY;
+            for b in 0..n {
+                if a == b || !self.polities[b].alive || self.can_declare_war(a, b).is_err() {
+                    continue;
+                }
+                nearest_rival = nearest_rival.min(min_city_km(a, b));
+            }
+            let reach_km = if nearest_rival.is_finite() {
+                base_reach.max((nearest_rival * 1.75).min(2600.0))
+            } else {
+                base_reach
+            };
+            let prox_div = (reach_km / 34.0).max(25.0);
             for b in 0..n {
                 if a == b || !self.polities[b].alive || self.can_declare_war(a, b).is_err() {
                     continue;
                 }
                 let fr = self.border_friction(a, b);
                 let is_heg = heg == Some(b) || self.endgame_break_with_ctx(a, b, alive_realms, total_cities, &shares).is_some();
-                // Check nearest city-to-city distance so maritime neighbors (Britain-France, Ottomans-Egypt) also clash.
+                // Check nearest city-to-city distance so maritime and continental neighbors also clash.
                 let min_d = min_city_km(a, b);
                 if fr < 5.0 && min_d > reach_km && !is_heg {
                     continue;
@@ -14731,7 +14819,17 @@ impl Campaign {
                 if (my_armies + 0.5 * ally_men) < their_men * 0.70 && !is_heg {
                     continue;
                 }
-                let score = fr * 1.4 + ((reach_km + 50.0) - min_d).max(0.0) / 25.0 - op * 0.6 + if is_heg { 40.0 } else { 0.0 };
+                let frontier_ambition = if self.sim_days >= 60.0 && min_d <= nearest_rival * 1.25 + 150.0 {
+                    9.0
+                } else {
+                    0.0
+                };
+                let score = fr * 1.4
+                    + ((reach_km + 50.0) - min_d).max(0.0) / prox_div
+                    + frontier_ambition
+                    - op * 0.6
+                    + self.difficulty.ai_war_score_bonus()
+                    + if is_heg { 40.0 } else { 0.0 };
                 if best.map_or(true, |x| score > x.1) {
                     best = Some((b, score));
                 }

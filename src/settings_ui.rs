@@ -114,7 +114,7 @@ impl App {
                         RichText::new(format!("{modk} + and {modk} − change the text size anywhere. {modk} 0 resets it.")).small().color(TEXT_DIM),
                     );
                 });
-                group(ui, icon::MUSIC_NOTES, "Music", |ui| {
+                group(ui, icon::MUSIC_NOTES, "Audio", |ui| {
                     toolbar(ui, |ui| {
                         let mut on = !draft.music_muted;
                         if ui.checkbox(&mut on, "Play music").changed() {
@@ -135,6 +135,21 @@ impl App {
                         None => "Music is unavailable on this device.".to_string(),
                     };
                     ui.label(RichText::new(line).small().color(TEXT_DIM));
+                    ui.add_space(4.0);
+                    toolbar(ui, |ui| {
+                        let mut on = !draft.sfx_muted;
+                        if ui.checkbox(&mut on, "Sound effects").changed() {
+                            draft.sfx_muted = !on;
+                            changed = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut vol = (draft.sfx_volume * 100.0).round();
+                            if ui.add_enabled_ui(on, |ui| plain_slider(ui, &mut vol, 0.0, 100.0, 1.0)).inner.changed() {
+                                draft.sfx_volume = (vol / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                        });
+                    });
                 });
                 group(ui, icon::MAP_TRIFOLD, "On the map", |ui| {
                     ui.columns(2, |cols| {
@@ -206,6 +221,11 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.button("Reset text sizes").clicked() {
                     draft.reset_typography();
+                    changed = true;
+                }
+                if ui.button("Replay field guide").on_hover_text("Show the 5-step onboarding guide again").clicked() {
+                    draft.tutorial_completed = false;
+                    self.tutorial.restart();
                     changed = true;
                 }
                 if ui.button("Reset everything").on_hover_text("Restore every setting to its default").clicked() {
