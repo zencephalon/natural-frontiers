@@ -2936,36 +2936,6 @@ void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
     }
 }
 
-void acc_nb_single(
-    ivec2 c,
-    ivec2 o,
-    float kl,
-    usampler2D id_tex,
-    sampler2D val_tex,
-    inout uint sole_id,
-    inout float nb_sum,
-    inout bool multi
-) {
-    if (multi || kl <= 0.0) return;
-    int ny = c.y + o.y;
-    if (ny < 0 || ny >= SIM_H) return;
-    int nx = c.x + o.x;
-    if (nx < 0) nx += SIM_W; else if (nx >= SIM_W) nx -= SIM_W;
-    ivec2 q = ivec2(nx, ny);
-    vec4 nv = texelFetch(val_tex, q, 0);
-    if (nv.x <= 0.0) return;
-    if (nv.y > 0.0) { multi = true; return; }
-    uint nid = texelFetch(id_tex, q, 0).x;
-    if (nid >= EMPTY_ID) return;
-    if (sole_id == EMPTY_ID) {
-        sole_id = nid;
-    } else if (nid != sole_id) {
-        multi = true;
-        return;
-    }
-    nb_sum += kl * nv.x;
-}
-
 // Fold one neighbour into `nb` when every polity it holds is already one of
 // the cell's own four; otherwise flag the set as open.
 void acc_nb_closed(
@@ -3194,71 +3164,61 @@ void step_field(
     out_ids = uvec4(EMPTY_ID);
     out_vals = vec4(0.0);
 
-    vec4 cur_raw = texelFetch(val_tex, c, 0);
-    vec4 s_vals = (!is_land_pass || is_land_cell) ? texelFetch(src_val_tex, c, 0) : vec4(0.0);
-    bool is_active = (cur_raw.x > 0.0) || (s_vals.x > 0.0);
-    if (!is_active) {
-        for (int i = 0; i < 8; ++i) {
-            ivec2 o = NB[i];
-            int ny = c.y + o.y;
-            if (ny < 0 || ny >= SIM_H) continue;
-            int nx = c.x + o.x;
-            if (nx < 0) nx += SIM_W; else if (nx >= SIM_W) nx -= SIM_W;
-            if (texelFetch(val_tex, ivec2(nx, ny), 0).x > 0.0) { is_active = true; break; }
-        }
-    }
-    if (!is_active) return;
-
     vec4 k03 = texelFetch(k03_tex, c, 0);
     vec4 k47 = texelFetch(k47_tex, c, 0);
+    vec4 cur_raw = texelFetch(val_tex, c, 0);
+    vec4 s_vals = (!is_land_pass || is_land_cell) ? texelFetch(src_val_tex, c, 0) : vec4(0.0);
 
-    // Fast register-only 1-polity interior path (no local array spills; covers ~90% of active cells).
-    bool multi = (cur_raw.y > 0.0) || (s_vals.y > 0.0);
-    uint sole_id = EMPTY_ID;
-    float cur_v = 0.0;
-    float src_v = 0.0;
-    if (!multi) {
-        if (cur_raw.x > 0.0) {
-            uint cid0 = texelFetch(id_tex, c, 0).x;
-            if (cid0 < EMPTY_ID) {
-                sole_id = cid0;
-                cur_v = cur_raw.x * FIELD_MAX;
-            }
-        }
-        if (s_vals.x > 0.0) {
-            uint sid0 = texelFetch(src_id_tex, c, 0).x;
-            if (sid0 < EMPTY_ID) {
-                if (sole_id == EMPTY_ID) {
-                    sole_id = sid0;
-                } else if (sid0 != sole_id) {
-                    multi = true;
-                }
-                src_v = s_vals.x;
-            }
-        }
-    }
-    if (!multi) {
-        float nb_sum_norm = 0.0;
-        acc_nb_single(c, NB[0], k03.x, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[1], k03.y, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[2], k03.z, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[3], k03.w, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[4], k47.x, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[5], k47.y, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[6], k47.z, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        acc_nb_single(c, NB[7], k47.w, id_tex, val_tex, sole_id, nb_sum_norm, multi);
-        if (!multi) {
-            if (sole_id < EMPTY_ID) {
-                float sum_k = dot(k03, vec4(1.0)) + dot(k47, vec4(1.0));
-                vec4 pp = u_polity_params[min(sole_id, 63u)];
-                float diff = is_land_pass ? pp.x : pp.z;
-                float dec = is_land_pass ? (is_land_cell ? (pp.y * flag_val) : u_shelf_decay) : (pp.w * flag_val);
-                float den = 1.0 + u_dt * (diff * sum_k + src_v + dec);
-                float next_v = clamp((cur_v + u_dt * (diff * (nb_sum_norm * FIELD_MAX) + src_v * u_src_target)) / den, 0.0, FIELD_MAX);
-                if (next_v > 1e-5) {
-                    out_ids.x = sole_id;
-                    out_vals.x = next_v;
-                }
+    // Read all neighbours before branching on any of them, so the waits for memory
+    // overlap. Lists are sorted: x > 0 means "any influence", y > 0 "shared".
+    int xe = c.x + 1 == SIM_W ? 0 : c.x + 1;
+    int xw = c.x == 0 ? SIM_W - 1 : c.x - 1;
+    int ys = min(c.y + 1, SIM_H - 1);
+    int yn = max(c.y - 1, 0);
+    ivec2 q0 = ivec2(xe, c.y), q1 = ivec2(xw, c.y), q2 = ivec2(c.x, ys), q3 = ivec2(c.x, yn);
+    ivec2 q4 = ivec2(xe, ys), q5 = ivec2(xw, ys), q6 = ivec2(xe, yn), q7 = ivec2(xw, yn);
+    vec2 v0 = texelFetch(val_tex, q0, 0).xy;
+    vec2 v1 = texelFetch(val_tex, q1, 0).xy;
+    vec2 v2 = texelFetch(val_tex, q2, 0).xy;
+    vec2 v3 = texelFetch(val_tex, q3, 0).xy;
+    vec2 v4 = texelFetch(val_tex, q4, 0).xy;
+    vec2 v5 = texelFetch(val_tex, q5, 0).xy;
+    vec2 v6 = texelFetch(val_tex, q6, 0).xy;
+    vec2 v7 = texelFetch(val_tex, q7, 0).xy;
+    vec4 row = vec4(c.y + 1 < SIM_H ? 1.0 : 0.0, c.y > 0 ? 1.0 : 0.0, 0.0, 1.0);
+    vec4 on03 = vec4(greaterThan(k03, vec4(0.0))) * row.wwxy;
+    vec4 on47 = vec4(greaterThan(k47, vec4(0.0))) * row.xxyy;
+    vec4 x03 = vec4(v0.x, v1.x, v2.x, v3.x) * on03;
+    vec4 x47 = vec4(v4.x, v5.x, v6.x, v7.x) * on47;
+    vec4 any_x = max(x03, x47);
+    vec4 any_y = max(vec4(v0.y, v1.y, v2.y, v3.y) * on03, vec4(v4.y, v5.y, v6.y, v7.y) * on47);
+    if (max(max(cur_raw.x, s_vals.x), max(max(any_x.x, any_x.y), max(any_x.z, any_x.w))) <= 0.0) return;
+
+    // One polity here and all around: most of every realm's interior.
+    if (max(max(cur_raw.y, s_vals.y), max(max(any_y.x, any_y.y), max(any_y.z, any_y.w))) <= 0.0) {
+        uvec4 n03 = uvec4(texelFetch(id_tex, q0, 0).x, texelFetch(id_tex, q1, 0).x,
+                          texelFetch(id_tex, q2, 0).x, texelFetch(id_tex, q3, 0).x);
+        uvec4 n47 = uvec4(texelFetch(id_tex, q4, 0).x, texelFetch(id_tex, q5, 0).x,
+                          texelFetch(id_tex, q6, 0).x, texelFetch(id_tex, q7, 0).x);
+        uint cid = texelFetch(id_tex, c, 0).x;
+        uint sid = texelFetch(src_id_tex, c, 0).x;
+        bvec4 h03 = greaterThan(x03, vec4(0.0));
+        bvec4 h47 = greaterThan(x47, vec4(0.0));
+        uint sole = cur_raw.x > 0.0 ? cid : s_vals.x > 0.0 ? sid
+            : h03.x ? n03.x : h03.y ? n03.y : h03.z ? n03.z : h03.w ? n03.w
+            : h47.x ? n47.x : h47.y ? n47.y : h47.z ? n47.z : n47.w;
+        vec4 other = vec4(notEqual(n03, uvec4(sole))) * vec4(h03) + vec4(notEqual(n47, uvec4(sole))) * vec4(h47);
+        if (dot(other, vec4(1.0)) == 0.0 && (s_vals.x <= 0.0 || sid == sole)) {
+            float nb = dot(k03, x03) + dot(k47, x47);
+            float sum_k = dot(k03, vec4(1.0)) + dot(k47, vec4(1.0));
+            vec4 pp = u_polity_params[min(sole, 63u)];
+            float diff = is_land_pass ? pp.x : pp.z;
+            float dec = is_land_pass ? (is_land_cell ? (pp.y * flag_val) : u_shelf_decay) : (pp.w * flag_val);
+            float den = 1.0 + u_dt * (diff * sum_k + s_vals.x + dec);
+            float next_v = clamp((cur_raw.x * FIELD_MAX + u_dt * (diff * (nb * FIELD_MAX) + s_vals.x * u_src_target)) / den, 0.0, FIELD_MAX);
+            if (next_v > 1e-5) {
+                out_ids.x = sole;
+                out_vals.x = next_v;
             }
             return;
         }
