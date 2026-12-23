@@ -94,6 +94,8 @@ impl TextStyleSizes {
 pub struct Settings {
     /// Windowed or borderless fullscreen presentation.
     pub display_mode: DisplayMode,
+    /// Enable 4x MSAA on the OpenGL window context (applies on next launch; auto-disabled if driver fails).
+    pub msaa: bool,
     /// Multiplier for HUD, menus, modals, and Start Screen text (`0.80..=1.60`).
     pub ui_font_scale: f32,
     /// Multiplier for globe labels (cities, ports, world places, unit badges) (`0.75..=1.75`).
@@ -135,6 +137,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             display_mode: DisplayMode::Windowed,
+            msaa: true,
             ui_font_scale: 1.0,
             map_font_scale: 1.0,
             ui_scale: 1.0,

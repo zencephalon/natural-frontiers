@@ -674,7 +674,20 @@ fn framebuffer_from_id(id: i32) -> Option<glow::Framebuffer> {
     NonZeroU32::new(id as u32).map(glow::NativeFramebuffer)
 }
 
-/// Snapshot of the GL state the simulator touches, so egui never sees a change.
+/// Human-readable OpenGL driver summary for startup logs, crash reports, and F12 bundles.
+pub fn gl_driver_summary(gl: &glow::Context) -> String {
+    unsafe {
+        let vendor = gl.get_parameter_string(glow::VENDOR);
+        let renderer = gl.get_parameter_string(glow::RENDERER);
+        let version = gl.get_parameter_string(glow::VERSION);
+        let glsl = gl.get_parameter_string(glow::SHADING_LANGUAGE_VERSION);
+        let max_tex = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
+        let max_mrt = gl.get_parameter_i32(glow::MAX_DRAW_BUFFERS);
+        format!("{vendor} | {renderer} | GL {version} | GLSL {glsl} | max_tex={max_tex} max_mrt={max_mrt}")
+    }
+}
+
+/// Snapshot of the GL state the simulator touches, so egui and overlays (e.g. Steam) never see a change.
 pub(crate) struct SavedGlState {
     draw_fbo: i32,
     read_fbo: i32,
@@ -684,12 +697,16 @@ pub(crate) struct SavedGlState {
     blend: bool,
     depth: bool,
     cull: bool,
+    depth_mask: bool,
+    color_mask: [bool; 4],
 }
 
 impl SavedGlState {
     pub(crate) unsafe fn capture(gl: &glow::Context) -> Self {
         let mut viewport = [0i32; 4];
         gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        let mut cm = [1i32; 4];
+        gl.get_parameter_i32_slice(glow::COLOR_WRITEMASK, &mut cm);
         Self {
             draw_fbo: gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING),
             read_fbo: gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING),
@@ -699,6 +716,8 @@ impl SavedGlState {
             blend: gl.is_enabled(glow::BLEND),
             depth: gl.is_enabled(glow::DEPTH_TEST),
             cull: gl.is_enabled(glow::CULL_FACE),
+            depth_mask: gl.get_parameter_i32(glow::DEPTH_WRITEMASK) != 0,
+            color_mask: [cm[0] != 0, cm[1] != 0, cm[2] != 0, cm[3] != 0],
         }
     }
 
@@ -718,6 +737,8 @@ impl SavedGlState {
         toggle(glow::BLEND, self.blend);
         toggle(glow::DEPTH_TEST, self.depth);
         toggle(glow::CULL_FACE, self.cull);
+        gl.depth_mask(self.depth_mask);
+        gl.color_mask(self.color_mask[0], self.color_mask[1], self.color_mask[2], self.color_mask[3]);
         gl.bind_vertex_array(None);
         gl.use_program(None);
         gl.active_texture(self.active_texture as u32);
@@ -797,6 +818,7 @@ impl SparseMrtTarget {
     unsafe fn bind_draw(&self, gl: &glow::Context) {
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
         gl.draw_buffers(&DRAW_BUFFERS);
+        gl.color_mask(true, true, true, true);
         gl.viewport(0, 0, self.width as i32, self.height as i32);
     }
 
@@ -865,6 +887,7 @@ impl CondMrtTarget {
     unsafe fn bind_draw(&self, gl: &glow::Context) {
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
         gl.draw_buffers(&COND_DRAW_BUFFERS);
+        gl.color_mask(true, true, true, true);
         gl.viewport(0, 0, SIM_W as i32, SIM_H as i32);
     }
 

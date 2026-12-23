@@ -1,6 +1,6 @@
 # Plan: Steam Release
 
-*Status: In progress — Phase 1 complete.*
+*Status: In progress — Phase 1 complete; Phase 2 tooling/CI/GL hardening complete (physical Windows NVIDIA/AMD/Intel & Steam Overlay test matrix pending hardware access).*
 
 ## Goal
 
@@ -37,29 +37,19 @@ Implemented:
 
 ---
 
-### Phase 2 — Cross-Platform CI, Packaging & Real-GPU Matrix
-*Scope:* `.github/workflows/release.yml` (new), `scripts/package_*` (new), `src/gpu_sim.rs`, `src/continuum_globe.rs`, `src/main.rs`
+### Phase 2 — Cross-Platform CI, Packaging & Real-GPU Matrix *(Code & CI Done; Hardware Matrix Pending)*
+*Scope:* `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/gen_licenses.py`, `scripts/package_release.py`, `src/gpu_sim.rs`, `src/continuum_globe.rs`, `src/platform.rs`, `src/settings.rs`, `src/settings_ui.rs`, `src/main.rs`
 
-1. **Shippable payload (~78 MB uncompressed):**
-   - Binary (`natural-frontiers` / `natural-frontiers.exe`) — fonts are already embedded via `include_bytes!` in `src/theme.rs`.
-   - `data/continuum.bin` (14 MB), `data/visual_4k.bin` (48 MB), `data/overlays.bin` (216 KB), `data/places.bin` (28 KB).
-   - `assets/music/*.ogg` + `assets/music/manifest.json` (10 MB) and `assets/sfx/` (Phase 3).
-   - `THIRD_PARTY_LICENSES.txt` (generated via `cargo-about` + SIL OFL font notices + ETOPO/Natural Earth attributions).
-   - Never ship `data/raw/` (767 MB).
-2. **Automated release builds (GitHub Actions):**
-   - Build Windows (`x86_64-pc-windows-msvc`), macOS (`aarch64-apple-darwin`, optionally universal binary), and Linux (`x86_64-unknown-linux-gnu` against Steam Linux Runtime / glibc baseline).
-   - Strip release binaries while archiving PDB / dSYM debug symbols per build for crash triage.
-   - Set up Apple Developer ID signing and `notarytool` notarization for the macOS `.app` bundle so Gatekeeper allows launch without warnings.
-3. **Real-world GPU & driver verification:**
-   - Test `continuum_smoke` and full interactive play on at least one **NVIDIA**, one **AMD** (Windows Adrenalin OpenGL), and one **Intel** (UHD/Iris/Arc) GPU.
-   - Audit every `#version 330 core` shader in `src/gpu_sim.rs` and `src/continuum_globe.rs` for strict GLSL compliance (integer `usampler2D` / `RGBA8UI` + `RGBA32F` MRT attachments, implicit casts, uninitialized locals, loop bounds).
-   - Add graceful fallback if `multisampling: 4` fails context creation on integrated GPUs (retry with `0`).
-   - Test Windows fractional DPI scaling (`100%`, `125%`, `150%`, `200%`) and ultrawide / 1280×800 (Steam Deck) viewports.
-   - Verify the **Steam Overlay** hooks cleanly into `eframe`/`glow` OpenGL on Windows without freezing input or corrupting FBO state.
-4. **Performance floor check:**
-   - Benchmark `Europe & Med` and `Global 64` at 1×–4× speed on a mid-tier Windows laptop and Steam Deck-class hardware; fix any frame-pacing hitches or CPU spikes.
+Implemented:
+- **Shippable payload & license generation (`scripts/gen_licenses.py`, `scripts/package_release.py`):** Stages only the verified runtime payload (`continuum.bin`, `visual_4k.bin`, `overlays.bin`, `places.bin`, `assets/music/`, optional `assets/sfx/`, and generated `THIRD_PARTY_LICENSES.txt` combining NOAA ETOPO 2022, Natural Earth, Phosphor Icons, SIL OFL font notices, and every `Cargo.lock` crate). Explicitly excludes `data/raw/` and unused `data/world.bin`. Produces Windows `.zip`, Linux `.tar.gz`, and macOS `Natural Frontiers.app` (`Info.plist`, `AppIcon.icns`, optional `codesign` + `notarytool` + `stapler` hooks). Measured macOS arm64 bundle: ~101.7 MB staged (unstripped) / **50.5 MB** zipped.
+- **Cross-platform CI & release automation (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Automated `cargo check --all-targets` + data-independent tests across `windows-latest`, `macos-latest`, and `ubuntu-24.04` on every push/PR; tagged release workflow bakes/caches data, archives separate PDB / dSYM / `.debug` symbols, strips shipping binaries, runs optional macOS signing/notarization, and publishes draft GitHub Release bundles ready for `steamcmd`.
+- **GLSL 330 Core & GL state hardening (`src/gpu_sim.rs`, `src/continuum_globe.rs`):** Audited all 11 `#version 330 core` shaders (verified integer `usampler2D` `GL_NEAREST`, mandatory GL 3.3 renderable MRT formats, explicit `textureLod` in conditional branches); hardened `SavedGlState` and `ContinuumGlobeRenderer::paint` to save/restore full blend functions, color write masks, depth, cull, and active texture for egui and Steam Overlay coexistence; added `gl_driver_summary()` logged on startup and embedded in `F12` bug-report `summary.txt`.
+- **Automatic MSAA / safe-graphics fallback (`src/platform.rs`, `src/settings.rs`, `src/main.rs`):** Added `--safe-graphics`, `NF_MSAA=0`, Settings 4× MSAA toggle, and a `.gl_booting` crash sentinel so drivers that panic inside `glutin` 4× MSAA selection automatically recover into `multisampling: 0` on relaunch.
+- **Verified locally on Apple M1 Pro:** `continuum_smoke` (`0 failure(s)`, `glGetError = 0x0000`, Global 64 PDE `1.595 ms/substep`), packaged `.app` smoke tests from `/tmp` at `1280×800` (Steam Deck), `1024×660` (`1.2×` font scale), and `--safe-graphics` (`MSAA=0`).
 
-*Verification:* Green CI artifacts for every target OS; recorded pass on NVIDIA, AMD, and Intel GPUs; Steam Overlay opens and closes cleanly over the live 3D globe.
+*Remaining hardware-gated checks (before M1 sign-off):*
+- Run CI release builds on real Windows (`NVIDIA`, `AMD Adrenalin`, `Intel UHD/Arc`) and Linux/Steam Deck hardware; verify fractional Windows DPI scaling (`125%`, `150%`) and Steam OpenGL Overlay hook.
+- Configure Apple Developer signing/notarization GitHub secrets (`APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_*`) when ready to ship signed macOS builds.
 
 ---
 

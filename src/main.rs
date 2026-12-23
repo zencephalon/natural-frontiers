@@ -35,7 +35,7 @@ use natural_frontiers::continuum::{
 use natural_frontiers::continuum_globe::{
     Camera, CameraProjector, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT,
 };
-use natural_frontiers::gpu_sim::{FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
+use natural_frontiers::gpu_sim::{gl_driver_summary, FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
 use natural_frontiers::net::client::ClientSession;
 use natural_frontiers::net::host::{HostSession, HOST_PLAYER_ID, MAP_PING_TTL_SECS};
@@ -754,6 +754,8 @@ struct App {
     pending_leave: Option<LeaveAction>,
     /// Set true once a quit action has been confirmed so the OS close handler lets the window close.
     allow_close: bool,
+    /// OpenGL vendor/renderer/version summary captured at startup (logged in F12 reports).
+    gl_driver: String,
     /// Set true when the player explicitly chose "Quit without saving".
     skip_exit_autosave: bool,
 }
@@ -947,12 +949,16 @@ impl App {
         world: ContinuumWorld,
         visual: Option<VisualAtlas>,
         load: Option<PathBuf>,
+        safe_graphics_fallback: bool,
     ) -> Result<Self, String> {
         let gl = cc.gl.as_ref().ok_or("eframe glow context missing")?;
+        let gl_driver = gl_driver_summary(gl);
+        eprintln!("GPU: {gl_driver}");
         let sim = GpuFieldSim::new(gl, &world)?;
         // The 4K atlas lives on the GPU only; the CPU copy is dropped here.
         let globe = ContinuumGlobeRenderer::new(gl, &world, visual.as_ref())?;
         drop(visual);
+        platform::gl_boot_sentinel_clear();
         let era = Era::Ancient;
         let theater = THEATERS[0].to_string();
         let start_menu = StartMenuState::new(era);
@@ -1058,9 +1064,18 @@ impl App {
             autosave_worker: None,
             pending_leave: None,
             allow_close: false,
+            gl_driver,
             skip_exit_autosave: false,
         })
         .map(|mut app: Self| {
+            if safe_graphics_fallback {
+                app.settings.msaa = false;
+                app.persist_settings();
+                app.set_toast(
+                    "Started in safe graphics mode (MSAA off) after a previous graphics error.",
+                    false,
+                );
+            }
             let force_start_screen = std::env::var("NF_START_SCREEN").is_ok_and(|v| !v.is_empty() && v != "0");
             let env_speed = std::env::var("NF_SPEED").ok().and_then(|v| v.parse::<f32>().ok());
             if let Some(s) = env_speed {
@@ -1594,10 +1609,11 @@ impl App {
         let state = self.save_state();
         let sim_day = self.campaign.sim_days as f32;
         let extra = format!(
-            "frame      {:.1} ms  |  gpu_frame cpu {:.2} ms  |  bloom_left {}",
+            "frame      {:.1} ms  |  gpu_frame cpu {:.2} ms  |  bloom_left {}\ngpu        {}",
             self.frame_time * 1000.0,
             self.gpu_ms,
-            self.bloom_left
+            self.bloom_left,
+            self.gl_driver
         );
         let summary = telemetry::summarize(&state, &extra);
         let res = if let Some(rec) = self.recorder.as_mut() {
@@ -9695,6 +9711,11 @@ fn main() -> eframe::Result<()> {
 
     let capturing = platform::is_automated_run();
     let boot_settings = Settings::load();
+    let safe_arg = std::env::args().any(|a| a == "--safe-graphics")
+        || std::env::var("NF_MSAA").ok().is_some_and(|v| v.trim() == "0");
+    let prev_gl_crash = !capturing && platform::gl_boot_sentinel_begin();
+    let use_msaa = !safe_arg && !prev_gl_crash && boot_settings.msaa;
+    let multisampling = if use_msaa { 4 } else { 0 };
     let env_window = std::env::var("NF_WINDOW").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
         Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
@@ -9714,7 +9735,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         depth_buffer: 24,
-        multisampling: 4,
+        multisampling,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -9722,12 +9743,12 @@ fn main() -> eframe::Result<()> {
         "Natural Frontiers",
         options,
         Box::new(move |cc| {
-            match App::new(cc, world, visual, load) {
+            match App::new(cc, world, visual, load, prev_gl_crash) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(e) => {
                     platform::report_fatal_error(
                         "Natural Frontiers — Graphics Initialization Failed",
-                        "Natural Frontiers requires an OpenGL 3.3 Core compatible graphics driver.\nPlease update your graphics drivers and try again.",
+                        "Natural Frontiers requires an OpenGL 3.3 Core compatible graphics driver.\nPlease update your graphics drivers or relaunch with --safe-graphics.",
                         &e,
                     );
                     Err(format!("GPU init failed: {e}").into())
@@ -9738,7 +9759,7 @@ fn main() -> eframe::Result<()> {
     if let Err(ref e) = res {
         platform::report_fatal_error(
             "Natural Frontiers — Window Initialization Failed",
-            "Could not create the game window or OpenGL context.",
+            "Could not create the game window or OpenGL context.\nRelaunching will automatically try safe graphics mode (or pass --safe-graphics).",
             &e.to_string(),
         );
     }

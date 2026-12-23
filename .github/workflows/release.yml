@@ -1,0 +1,200 @@
+name: Release Bundles
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (defaults to Cargo.toml version)"
+        required: false
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bake-data:
+    name: Bake Earth data
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache baked data
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/continuum.bin
+            data/visual_4k.bin
+            data/overlays.bin
+            data/places.bin
+          key: baked-data-${{ hashFiles('scripts/bake_world.py', 'scripts/bake_continuum.py') }}
+
+      - name: Install uv
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        uses: astral-sh/setup-uv@v5
+
+      - name: Bake continuum and 4K visual atlas
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        run: |
+          uv run scripts/bake_world.py
+          uv run scripts/bake_continuum.py --verify
+
+      - name: Upload baked data artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baked-data
+          path: |
+            data/continuum.bin
+            data/visual_4k.bin
+            data/overlays.bin
+            data/places.bin
+          retention-days: 3
+
+  build-package:
+    name: Package (${{ matrix.platform }})
+    needs: bake-data
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+            binary: target/release/natural-frontiers.exe
+          - platform: macos
+            os: macos-latest
+            binary: target/release/natural-frontiers
+          - platform: linux
+            os: ubuntu-24.04
+            binary: target/release/natural-frontiers
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux graphics and audio dev libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libgl-dev libx11-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download baked data
+        uses: actions/download-artifact@v4
+        with:
+          name: baked-data
+          path: data
+
+      - name: Run full release test suite
+        run: cargo test --release --locked
+
+      - name: Build release binary with line-table debug symbols
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo build --release --locked --bin natural-frontiers
+
+      - name: Archive debug symbols and strip shipping binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/symbols
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            dsymutil "${{ matrix.binary }}" -o dist/symbols/natural-frontiers.dSYM
+            ditto -c -k --keepParent dist/symbols/natural-frontiers.dSYM dist/symbols/natural-frontiers-macos-dSYM.zip
+            rm -rf dist/symbols/natural-frontiers.dSYM
+            strip -x "${{ matrix.binary }}"
+          else
+            objcopy --only-keep-debug "${{ matrix.binary }}" dist/symbols/natural-frontiers-linux.debug
+            strip --strip-debug --strip-unneeded "${{ matrix.binary }}"
+          fi
+
+      - name: Archive PDB debug symbols (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/symbols | Out-Null
+          if (Test-Path target/release/natural_frontiers.pdb) {
+            Copy-Item target/release/natural_frontiers.pdb dist/symbols/natural-frontiers-windows.pdb
+          }
+
+      - name: Import macOS signing certificate (when configured)
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_P12 != ''
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          security create-keychain -p "temp-pass" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "temp-pass" "$KEYCHAIN"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-pass" "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Package distribution bundle
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        shell: bash
+        run: |
+          VER="${{ inputs.version }}"
+          if [ -z "$VER" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          ARGS=(--platform "${{ matrix.platform }}" --binary "${{ matrix.binary }}" --out-dir dist)
+          if [ -n "$VER" ]; then
+            ARGS+=(--version "$VER")
+          fi
+          if [ "${{ matrix.platform }}" = "macos" ] && [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
+            ARGS+=(--notarize)
+          fi
+          python3 scripts/package_release.py "${ARGS[@]}"
+
+      - name: Upload Steam-ready release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ matrix.platform }}
+          path: dist/symbols/*
+          if-no-files-found: ignore
+
+  draft-release:
+    name: Create Draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --draft \
+            --title "Natural Frontiers ${GITHUB_REF_NAME}" \
+            --generate-notes

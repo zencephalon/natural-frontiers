@@ -778,6 +778,17 @@ impl ContinuumGlobeRenderer {
 
         unsafe {
             let saved_active = gl.get_parameter_i32(glow::ACTIVE_TEXTURE);
+            let saved_blend = gl.is_enabled(glow::BLEND);
+            let saved_depth = gl.is_enabled(glow::DEPTH_TEST);
+            let saved_cull = gl.is_enabled(glow::CULL_FACE);
+            let saved_blend_src_rgb = gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32;
+            let saved_blend_dst_rgb = gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32;
+            let saved_blend_src_a = gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32;
+            let saved_blend_dst_a = gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32;
+            let mut cm = [1i32; 4];
+            gl.get_parameter_i32_slice(glow::COLOR_WRITEMASK, &mut cm);
+
+            gl.color_mask(true, true, true, true);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.depth_mask(true);
@@ -876,16 +887,19 @@ impl ContinuumGlobeRenderer {
                 gl.draw_arrays(glow::TRIANGLES, 0, layer.verts);
             }
 
-            // ---- Restore clean state for egui ----
+            // ---- Restore clean state for egui & overlays (e.g. Steam Overlay) ----
             for i in 0..units.len() as u32 {
                 bind_tex(gl, i, None);
             }
             gl.active_texture(saved_active as u32);
             gl.depth_mask(true);
+            gl.color_mask(cm[0] != 0, cm[1] != 0, cm[2] != 0, cm[3] != 0);
+            gl.blend_func_separate(saved_blend_src_rgb, saved_blend_dst_rgb, saved_blend_src_a, saved_blend_dst_a);
+            if saved_blend { gl.enable(glow::BLEND); } else { gl.disable(glow::BLEND); }
+            if saved_depth { gl.enable(glow::DEPTH_TEST); } else { gl.disable(glow::DEPTH_TEST); }
+            if saved_cull { gl.enable(glow::CULL_FACE); } else { gl.disable(glow::CULL_FACE); }
             gl.bind_vertex_array(None);
             gl.use_program(None);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::CULL_FACE);
         }
     }
 }
@@ -1322,7 +1336,7 @@ void main() {
     }
 
     // ---- Military fog of war: live vision (1) vs. rumor (0) ----
-    float vis = u_fog_enabled > 0.5 ? texture(u_vision, v_uv).r : 1.0;
+    float vis = u_fog_enabled > 0.5 ? textureLod(u_vision, v_uv, 0.0).r : 1.0;
     float fog = 1.0 - smoothstep(0.08, 0.92, vis);
     float land_alpha = u_land_alpha * mix(1.0, 0.42, fog);
     float sea_alpha = u_sea_overlay_alpha * mix(1.0, 0.28, fog);
@@ -1358,7 +1372,7 @@ void main() {
 
     // ---- Soil arability heatmap overlay (Found City mode) ----
     if (hm_active > 0.001) {
-        float arab = texture(u_terrain, v_uv).g;
+        float arab = textureLod(u_terrain, v_uv, 0.0).g;
         vec3 heat = arability_ramp(arab) * (0.48 + 0.62 * light);
         float in_zone = 1.0;
         float rim_line = 0.0;

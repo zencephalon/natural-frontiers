@@ -12,7 +12,33 @@ use std::path::{Path, PathBuf};
 
 const CRASH_LOG_FILE: &str = "crash.log";
 const CRASH_LOG_PREV: &str = "crash.prev.log";
+const GL_BOOT_SENTINEL: &str = ".gl_booting";
 const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
+
+/// Mark the start of OpenGL window/context initialization. Returns `true` if a
+/// previous launch crashed or panicked before [`gl_boot_sentinel_clear`] ran,
+/// signaling that this launch should fall back to safe graphics (`MSAA = 0`).
+pub fn gl_boot_sentinel_begin() -> bool {
+    gl_boot_sentinel_begin_in(&paths::logs_dir())
+}
+
+/// Clear the OpenGL boot sentinel once GPU initialization succeeds.
+pub fn gl_boot_sentinel_clear() {
+    gl_boot_sentinel_clear_in(&paths::logs_dir());
+}
+
+pub fn gl_boot_sentinel_begin_in(dir: &Path) -> bool {
+    let sentinel = dir.join(GL_BOOT_SENTINEL);
+    let prev_failed = sentinel.exists();
+    if fs::create_dir_all(dir).is_ok() {
+        let _ = fs::write(&sentinel, format!("{}\n", std::process::id()));
+    }
+    prev_failed
+}
+
+pub fn gl_boot_sentinel_clear_in(dir: &Path) {
+    let _ = fs::remove_file(dir.join(GL_BOOT_SENTINEL));
+}
 
 /// True when running under automated screenshot/report/headless env flags where
 /// blocking modal OS dialogs must never be shown.
@@ -187,6 +213,21 @@ mod tests {
         assert!(fresh.contains("Second Error"));
         assert!(fresh.len() < 4096);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gl_boot_sentinel_detects_interrupted_startup() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("nf_glboot_{stamp}_{}", std::process::id()));
+        // Clean first boot -> false.
+        assert!(!gl_boot_sentinel_begin_in(&dir));
+        // Simulated crash before clear -> second boot detects it.
+        assert!(gl_boot_sentinel_begin_in(&dir));
+        // Clear after healthy init -> subsequent boot is clean again.
+        gl_boot_sentinel_clear_in(&dir);
+        assert!(!gl_boot_sentinel_begin_in(&dir));
+        gl_boot_sentinel_clear_in(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

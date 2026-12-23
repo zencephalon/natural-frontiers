@@ -97,6 +97,11 @@ impl App {
                         draft.display_mode = DisplayMode::ALL[k];
                         changed = true;
                     }
+                    ui.add_space(4.0);
+                    changed |= ui
+                        .checkbox(&mut draft.msaa, "Anti-aliasing (4× MSAA, applies on restart)")
+                        .on_hover_text("Turn off if your graphics driver has trouble opening the window")
+                        .changed();
                     ui.add_space(6.0);
                     let tip = "Panels, menus and windows";
                     changed |= size_row(ui, "ui_font", "Interface text", tip, &mut draft.ui_font_scale, UI_FONT_MIN, UI_FONT_MAX, UI_FONT_PRESETS);
