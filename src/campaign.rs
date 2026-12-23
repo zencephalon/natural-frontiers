@@ -10947,6 +10947,20 @@ impl Campaign {
         a.entrenchment.clamp(0.0, 1.0) * self.polity_effects(a.owner).entrench_cap_def
     }
 
+    /// True when `army` can press or contest a siege on a site at `(site_lat, site_lon)`:
+    /// landed, unbroken, finished fording, inside `CAPTURE_KM`, and on the same bank of any river.
+    pub fn army_reaches_site(&self, world: &ContinuumWorld, army: &Army, site_lat: f32, site_lon: f32) -> bool {
+        if army.embarked || army.is_routing() || army.is_fording() {
+            return false;
+        }
+        const MAX_DLAT: f32 = (CAPTURE_KM / 111.2) * (std::f32::consts::PI / 180.0) + 0.01;
+        if (army.lat - site_lat).abs() > MAX_DLAT {
+            return false;
+        }
+        great_circle_km(army.lat, army.lon, site_lat, site_lon) < CAPTURE_KM
+            && !world.has_river_crossing_at_least((army.lat, army.lon), (site_lat, site_lon), 1)
+    }
+
     fn snap_army_target(&self, target_lat: f32, target_lon: f32) -> (f32, f32) {
         // Clicking near any City (<= 45 km, or <= 55 km for coastal port cities / 1-px islands
         // like Malta) snaps cleanly onto that site's exact center so marches/assaults never miss.
@@ -11944,7 +11958,7 @@ impl Campaign {
     /// - Enforces chase leashes on auto-latched pursuits (never clips explicit player chases).
     /// - Units in `UnitPosture::Engage` with no active pursuit automatically lock onto visible
     ///   wartime hostiles entering engagement distance (and slightly wider when idle on station).
-    fn update_posture_engagements(&mut self, _world: &ContinuumWorld, snap: &FieldSnapshot) {
+    fn update_posture_engagements(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot) {
         let me = self.live_player();
         // 1. Leash check on existing auto-latched pursuits.
         for f in &mut self.fleets {
@@ -11994,11 +12008,11 @@ impl Campaign {
         }
         let fleet_u: Vec<Vec3> = self.fleets.iter().map(|f| latlon_to_unit(f.lat, f.lon)).collect();
         let army_u: Vec<Vec3> = self.armies.iter().map(|a| latlon_to_unit(a.lat, a.lon)).collect();
-        let city_u: Vec<(usize, Vec3)> = self
+        let city_u: Vec<(usize, Vec3, (f32, f32))> = self
             .cities
             .iter()
             .filter(|c| c.owner < n_pol && war_mask[c.owner] != 0)
-            .map(|c| (c.owner, latlon_to_unit(c.lat, c.lon)))
+            .map(|c| (c.owner, latlon_to_unit(c.lat, c.lon), (c.lat, c.lon)))
             .collect();
         let cos_capture = (CAPTURE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_army_eng = (ARMY_ENGAGE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
@@ -12068,7 +12082,7 @@ impl Campaign {
 
         // 3. Auto-latch land armies in `Engage` posture onto visible wartime enemy armies inside engagement distance
         // (never pull an army off an active city/port siege or a pending rally-merge).
-        let army_cands: Vec<(u32, usize, (f32, f32), Vec3)> = self
+        let army_cands: Vec<(u32, usize, (f32, f32), Vec3, bool)> = self
             .armies
             .iter()
             .enumerate()
@@ -12083,15 +12097,20 @@ impl Campaign {
                     && a.owner < n_pol
                     && war_mask[a.owner] != 0
             })
-            .map(|(i, a)| (a.id, a.owner, (a.lat, a.lon), army_u[i]))
+            .map(|(i, a)| (a.id, a.owner, (a.lat, a.lon), army_u[i], a.is_fording()))
             .collect();
         let war_land_targets: Vec<usize> = (0..self.armies.len())
             .filter(|&i| !self.armies[i].embarked && self.armies[i].owner < n_pol && war_mask[self.armies[i].owner] != 0)
             .collect();
         let mut army_latches: Vec<(u32, PursuitTarget, (f32, f32))> = Vec::new();
-        for (aid, owner, pos, pos_u) in army_cands {
+        for (aid, owner, pos, pos_u, fording) in army_cands {
             let wm = war_mask[owner];
-            let besieging = city_u.iter().any(|&(co, cu)| (wm & (1u64 << co)) != 0 && pos_u.dot(cu) > cos_capture);
+            let besieging = !fording
+                && city_u.iter().any(|&(co, cu, cll)| {
+                    (wm & (1u64 << co)) != 0
+                        && pos_u.dot(cu) > cos_capture
+                        && !world.has_river_crossing_at_least(pos, cll, 1)
+                });
             if besieging {
                 continue;
             }
@@ -12479,7 +12498,7 @@ impl Campaign {
         self.resolve_combat(world, snapshot, dt, pulse_now);
         self.update_entrenchment(dt);
         self.resolve_scout_contacts(snapshot, dt);
-        self.resolve_captures(snapshot, dt);
+        self.resolve_captures(world, snapshot, dt);
         self.step_unrest(dt);
         self.step_morale(dt);
         self.step_construction(dt, world);
@@ -13652,7 +13671,10 @@ impl Campaign {
                     wm &= wm - 1;
                     for &(idx, au, routing) in &la_buf[la_off[att]..la_off[att + 1]] {
                         if !routing && cu.dot(au) > cos_capture {
-                            besiegers.push(idx);
+                            let a = &self.armies[idx];
+                            if !a.is_fording() && !world.has_river_crossing_at_least((a.lat, a.lon), (c.lat, c.lon), 1) {
+                                besiegers.push(idx);
+                            }
                         }
                     }
                 }
@@ -13820,7 +13842,7 @@ impl Campaign {
         }
     }
 
-    fn resolve_captures(&mut self, snap: &FieldSnapshot, dt: f32) {
+    fn resolve_captures(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, dt: f32) {
         // (kind 0 = city, 1 = port, index, new owner)
         let mut flips: Vec<(u8, usize, usize)> = Vec::new();
         let n = self.polities.len().min(MAX_POLITIES);
@@ -13854,11 +13876,11 @@ impl Campaign {
                 active_army_owners |= friend_mask[a] | war_mask[a];
             }
         }
-        // Bucket non-routing land armies by owner so every warring city scans ONLY its enemies and friends.
+        // Bucket non-routing, non-fording land armies by owner so every warring city scans ONLY its enemies and friends.
         let mut army_cnt = [0usize; MAX_POLITIES];
         if any_war {
             for a in &self.armies {
-                if !a.embarked && !a.is_routing() && a.owner < n && (active_army_owners & (1u64 << a.owner)) != 0 {
+                if !a.embarked && !a.is_routing() && !a.is_fording() && a.owner < n && (active_army_owners & (1u64 << a.owner)) != 0 {
                     army_cnt[a.owner] += 1;
                 }
             }
@@ -13867,12 +13889,12 @@ impl Campaign {
         for i in 0..n {
             army_off[i + 1] = army_off[i] + army_cnt[i];
         }
-        let mut land_armies = vec![(Vec3::ZERO, 0.0f32); army_off[n]];
+        let mut land_armies = vec![(Vec3::ZERO, 0.0f32, 0.0f32, 0.0f32); army_off[n]];
         if army_off[n] > 0 {
             let mut aw = army_off;
             for a in &self.armies {
-                if !a.embarked && !a.is_routing() && a.owner < n && (active_army_owners & (1u64 << a.owner)) != 0 {
-                    land_armies[aw[a.owner]] = (latlon_to_unit(a.lat, a.lon), a.men_k);
+                if !a.embarked && !a.is_routing() && !a.is_fording() && a.owner < n && (active_army_owners & (1u64 << a.owner)) != 0 {
+                    land_armies[aw[a.owner]] = (latlon_to_unit(a.lat, a.lon), a.lat, a.lon, a.men_k);
                     aw[a.owner] += 1;
                 }
             }
@@ -13896,8 +13918,8 @@ impl Campaign {
             while m != 0 {
                 let ao = m.trailing_zeros() as usize;
                 m &= m - 1;
-                for &(au, men) in &land_armies[army_off[ao]..army_off[ao + 1]] {
-                    if su.dot(au) > cos_capture {
+                for &(au, alat, alon, men) in &land_armies[army_off[ao]..army_off[ao + 1]] {
+                    if su.dot(au) > cos_capture && !world.has_river_crossing_at_least((alat, alon), (lat, lon), 1) {
                         attackers.push((ao, men));
                     }
                 }
@@ -13909,8 +13931,8 @@ impl Campaign {
                 while fm != 0 {
                     let fo = fm.trailing_zeros() as usize;
                     fm &= fm - 1;
-                    for &(au, _) in &land_armies[army_off[fo]..army_off[fo + 1]] {
-                        if su.dot(au) > cos_capture {
+                    for &(au, alat, alon, _) in &land_armies[army_off[fo]..army_off[fo + 1]] {
+                        if su.dot(au) > cos_capture && !world.has_river_crossing_at_least((alat, alon), (lat, lon), 1) {
                             defenders_mask |= 1u64 << fo;
                             break;
                         }
@@ -19584,9 +19606,9 @@ pub(crate) mod tests {
         c.seed_army(w, 2, "Siege Corps", (paris.lat, paris.lon));
         let enemy_snap = owned_snapshot(2, 1.0);
         // At 3x rate, unfortified falls in ~1.4d, Bastion (3.2x) holds > 3.5d!
-        c.resolve_captures(&enemy_snap, 2.0);
+        c.resolve_captures(w, &enemy_snap, 2.0);
         assert_eq!(c.city(paris_id).unwrap().owner, 0, "Bastion must still hold after 2d");
-        c.resolve_captures(&enemy_snap, 4.0);
+        c.resolve_captures(w, &enemy_snap, 4.0);
         let captured = c.city(paris_id).unwrap();
         assert_eq!(captured.owner, 2);
         assert!(!captured.has_building(CityBuilding::Bastion), "Bastion breached on capture");
@@ -20532,7 +20554,7 @@ pub(crate) mod tests {
         assert_eq!(approach.len(), 1, "invasion warned exactly once: {:?}", kinds(&c));
         assert_eq!(approach[0].site, Some(AlertSite::City(tid)));
         assert!(c
-            .player_threats(&snap)
+            .player_threats(w, &snap)
             .iter()
             .any(|t| t.site == AlertSite::City(tid) && matches!(t.kind, ThreatKind::Approach { .. })));
 
@@ -20541,7 +20563,7 @@ pub(crate) mod tests {
             let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
             a.waypoints.clear();
         }
-        assert!(!c.player_threats(&snap).iter().any(|t| t.site == AlertSite::City(tid)));
+        assert!(!c.player_threats(w, &snap).iter().any(|t| t.site == AlertSite::City(tid)));
 
         // It arrives: siege begins, then the city is about to fall, then it is lost.
         {
@@ -20550,7 +20572,7 @@ pub(crate) mod tests {
             a.lon = tlon;
         }
         for _ in 0..((CAPTURE_DAYS as usize) * 4 + 4) {
-            c.resolve_captures(&snap, 0.5);
+            c.resolve_captures(w, &snap, 0.5);
             c.scan_player_threats(&snap);
             if c.cities[ti].owner != me {
                 break;
@@ -20607,7 +20629,7 @@ pub(crate) mod tests {
 
         // Truced ally cannot act as an untouchable shield: France must progress and capture the city.
         for _ in 0..((CAPTURE_DAYS as usize) + 3) {
-            c.resolve_captures(&snap, 1.0);
+            c.resolve_captures(w, &snap, 1.0);
         }
         assert_eq!(
             c.cities[target_idx].owner, 0,
@@ -20620,7 +20642,7 @@ pub(crate) mod tests {
         c.cities[target_idx].siege_by = None;
         c.set_relation_state(0, ott, DipState::War, 0.0);
         for _ in 0..((CAPTURE_DAYS as usize) + 3) {
-            c.resolve_captures(&snap, 1.0);
+            c.resolve_captures(w, &snap, 1.0);
         }
         assert_eq!(c.cities[target_idx].owner, rus, "Warring ally must block enemy siege");
         assert_eq!(c.cities[target_idx].siege, 0.0, "Siege must not accumulate while warring ally defends");
@@ -21091,7 +21113,7 @@ pub(crate) mod tests {
         c.armies.retain(|a| a.owner != 0);
         c.seed_army(w, 2, "Raiders", (vla, vlo));
         let enemy_snap = owned_snapshot(2, 1.0);
-        c.resolve_captures(&enemy_snap, 2.0);
+        c.resolve_captures(w, &enemy_snap, 2.0);
         assert!(c.city(cid).is_none(), "Enemy besieging unfinished city should raze it");
 
         // Fresh coastal city also takes CITY_BUILD_DAYS before projecting sea/land sources or harbour works.
@@ -21146,7 +21168,7 @@ pub(crate) mod tests {
         c.armies.retain(|a| a.owner != 0);
         c.seed_army(w, 2, "Assault", (paris.lat, paris.lon));
         let enemy_snap = owned_snapshot(2, 1.0);
-        c.resolve_captures(&enemy_snap, 6.0);
+        c.resolve_captures(w, &enemy_snap, 6.0);
         let cap = c.city(paris_id).unwrap();
         assert_eq!(cap.owner, 2);
         assert!(cap.building_in_progress.is_none(), "Capture must cancel active upgrade construction");
@@ -21695,6 +21717,89 @@ pub(crate) mod tests {
         let legacy: Campaign = serde_json::from_value(v).unwrap();
         assert_eq!(legacy.armies[0].fording_days, 0.0);
         assert_eq!(legacy.armies[0].fording_rank, 0);
+    }
+
+    #[test]
+    fn siege_and_militia_require_same_river_bank_and_completed_ford() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let milan_idx = c.cities.iter().position(|x| x.name == "Milan").expect("Milan present");
+        let milan_owner = c.cities[milan_idx].owner;
+        let milan_pos = (c.cities[milan_idx].lat, c.cities[milan_idx].lon);
+        let attacker = (0..c.polities.len()).find(|&p| p != milan_owner).unwrap();
+        c.set_relation_state(attacker, milan_owner, DipState::War, 0.0);
+        c.armies.clear();
+        let snap = fake_snapshot(&c);
+
+        // Pick a land point south of the Po River within CAPTURE_KM of Milan.
+        let south_bank = (44.95_f32.to_radians(), 9.19_f32.to_radians());
+        let dist_km = great_circle_km(south_bank.0, south_bank.1, milan_pos.0, milan_pos.1);
+        assert!(dist_km < CAPTURE_KM, "south bank point must be inside CAPTURE_KM ({dist_km:.1} km)");
+        assert!(
+            w.has_river_crossing_at_least(south_bank, milan_pos, 1),
+            "south bank point must lie across the Po from Milan"
+        );
+
+        // 1. Army on the far bank of the Po cannot besiege Milan and does not take Milan's militia fire.
+        let aid = c.next_id();
+        c.armies.push(Army::new(aid, attacker, "South Bank Corps".into(), south_bank.0, south_bank.1, 25.0));
+        c.resolve_combat(w, &snap, 2.0, false);
+        c.resolve_captures(w, &snap, 2.0);
+        assert_eq!(c.cities[milan_idx].siege, 0.0, "far-bank army must not advance siege");
+        assert_eq!(c.cities[milan_idx].siege_by, None);
+        assert!(
+            (c.army(aid).unwrap().men_k - 25.0).abs() < 1e-4,
+            "city militia must not fire across the river at a non-besieging army"
+        );
+        assert!(!c.army_reaches_site(w, c.army(aid).unwrap(), milan_pos.0, milan_pos.1));
+
+        // 2. Army that just crossed onto Milan's bank but is still fording cannot besiege or take militia fire yet.
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.lat = milan_pos.0;
+            a.lon = milan_pos.1;
+            a.fording_days = 1.5;
+            a.fording_rank = 3;
+        }
+        c.resolve_combat(w, &snap, 1.0, false);
+        c.resolve_captures(w, &snap, 1.0);
+        assert_eq!(c.cities[milan_idx].siege, 0.0, "army still fording must not advance siege");
+        assert!(
+            (c.army(aid).unwrap().men_k - 25.0).abs() < 1e-4,
+            "city militia must not fire while army has not finished fording"
+        );
+
+        // 3. Once fording completes on Milan's bank, a defender parked across the Po cannot block the siege.
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.fording_days = 0.0;
+            a.fording_rank = 0;
+        }
+        let did = c.next_id();
+        c.armies.push(Army::new(did, milan_owner, "Far-Bank Guard".into(), south_bank.0, south_bank.1, 25.0));
+        c.resolve_captures(w, &snap, 1.0);
+        assert!(
+            c.cities[milan_idx].siege > 0.0 && c.cities[milan_idx].siege_by == Some(attacker),
+            "same-bank attacker must besiege Milan; far-bank defender must not contest"
+        );
+        c.resolve_combat(w, &snap, 1.0, false);
+        assert!(
+            c.army(aid).unwrap().men_k < 25.0,
+            "same-bank besieger must take city militia attrition"
+        );
+
+        // 4. Moving the defender onto Milan's bank properly contests and decays the siege.
+        let before_siege = c.cities[milan_idx].siege;
+        {
+            let d = c.armies.iter_mut().find(|a| a.id == did).unwrap();
+            d.lat = milan_pos.0;
+            d.lon = milan_pos.1;
+        }
+        c.resolve_captures(w, &snap, 0.5);
+        assert!(
+            c.cities[milan_idx].siege < before_siege,
+            "same-bank defender must contest and decay the siege"
+        );
     }
 
 }

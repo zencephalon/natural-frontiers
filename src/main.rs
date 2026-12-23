@@ -23,7 +23,7 @@ use natural_frontiers::campaign::{
     stakes::{SUPREMACY_DAYS, SUPREMACY_RATIO, TREATY_MAX_CITIES},
     warmup_substeps, Army, Campaign, City, ContactKind, Difficulty, DipState, NationPreview, OverlandTrunk, PeaceTerms,
     ProposalKind, PursuitTarget, RouteRiverCrossing, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
-    ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
+    ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
     SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
@@ -3532,12 +3532,8 @@ impl App {
         siege_by: Option<usize>,
     ) -> SiteAttackStatus {
         // Fast zero-alloc early exit for the 99% of sites that are calm.
-        let max_dlat = (CAPTURE_KM / 111.2).to_radians() + 0.01;
         let has_attacker = self.campaign.armies.iter().any(|a| {
-            !a.embarked
-                && (a.lat - lat).abs() <= max_dlat
-                && self.campaign.are_at_war(owner, a.owner)
-                && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM
+            self.campaign.are_at_war(owner, a.owner) && self.campaign.army_reaches_site(&self.world, a, lat, lon)
         });
         if !has_attacker && siege <= 0.05 {
             return SiteAttackStatus::Calm;
@@ -3546,14 +3542,14 @@ impl App {
             .campaign
             .armies
             .iter()
-            .filter(|a| !a.embarked && (a.lat - lat).abs() <= max_dlat && self.campaign.are_at_war(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .filter(|a| self.campaign.are_at_war(owner, a.owner) && self.campaign.army_reaches_site(&self.world, a, lat, lon))
             .map(|a| (a.owner, a.men_k))
             .collect();
         let all_defenders: Vec<usize> = self
             .campaign
             .armies
             .iter()
-            .filter(|a| !a.embarked && (a.lat - lat).abs() <= max_dlat && self.campaign.is_friendly(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .filter(|a| self.campaign.is_friendly(owner, a.owner) && self.campaign.army_reaches_site(&self.world, a, lat, lon))
             .map(|a| a.owner)
             .collect();
         let mut active_attackers: Vec<(usize, f32)> = all_attackers
@@ -5973,7 +5969,7 @@ impl App {
             }
         }
         self.hud.alert_toasts.retain(|(a, age)| *age < alert_toast_secs(a.level()));
-        self.hud.threats = AlertTracker::threats(&self.campaign, &self.snapshot, me);
+        self.hud.threats = AlertTracker::threats(&self.campaign, &self.world, &self.snapshot, me);
     }
 
     fn alert_selection(site: Option<AlertSite>) -> Option<Selection> {

@@ -6,7 +6,7 @@
 //! tails [`Campaign::alerts`] by `seq`, shows toasts, and may auto-pause.
 
 use crate::campaign::{Campaign, CAPTURE_KM};
-use crate::continuum::{great_circle_km, MAX_POLITIES};
+use crate::continuum::{great_circle_km, ContinuumWorld, MAX_POLITIES};
 use crate::gpu_sim::FieldSnapshot;
 use std::collections::HashMap;
 
@@ -263,13 +263,13 @@ impl Campaign {
         rate * self.polity_effects(att).siege_speed_mult
     }
 
-    /// Hostile, visible, landed armies at war with `me`: `(id, owner, lat, lon, men_k, heading_to)`.
-    fn hostile_armies(&self, me: usize) -> Vec<(u32, usize, f32, f32, f32, Option<(f32, f32)>)> {
+    /// Hostile, visible, landed armies at war with `me`: `(id, owner, lat, lon, men_k, heading_to, can_siege)`.
+    fn hostile_armies(&self, me: usize) -> Vec<(u32, usize, f32, f32, f32, Option<(f32, f32)>, bool)> {
         self.armies
             .iter()
             .filter(|a| !a.embarked && a.owner != me && self.are_at_war(me, a.owner))
             .filter(|a| self.is_visible_to_player(a.lat, a.lon))
-            .map(|a| (a.id, a.owner, a.lat, a.lon, a.men_k, a.waypoints.last().map(|w| (w.0, w.1))))
+            .map(|a| (a.id, a.owner, a.lat, a.lon, a.men_k, a.waypoints.last().map(|w| (w.0, w.1)), !a.is_routing() && !a.is_fording()))
             .collect()
     }
 
@@ -283,7 +283,7 @@ impl Campaign {
     }
 
     /// Live threats to the player's cities and ports, most urgent first.
-    pub fn player_threats(&self, snap: &FieldSnapshot) -> Vec<Threat> {
+    pub fn player_threats(&self, world: &ContinuumWorld, snap: &FieldSnapshot) -> Vec<Threat> {
         let Some(me) = self.live_player() else { return Vec::new() };
         let hostiles = self.hostile_armies(me);
         let mut out = Vec::new();
@@ -293,7 +293,12 @@ impl Campaign {
                 .map(|h| (h, great_circle_km(s.lat, s.lon, h.2, h.3)))
                 .collect();
             if let (Some(att), true) = (s.siege_by, s.siege > 0.0) {
-                let besiegers: Vec<_> = near.iter().filter(|(_, d)| *d < CAPTURE_KM).collect();
+                let besiegers: Vec<_> = near
+                    .iter()
+                    .filter(|(h, d)| {
+                        h.6 && *d < CAPTURE_KM && !world.has_river_crossing_at_least((h.2, h.3), (s.lat, s.lon), 1)
+                    })
+                    .collect();
                 let active = besiegers.iter().any(|(h, _)| h.1 == att) || !self.fog_active();
                 let rate = if active && !besiegers.is_empty() { self.siege_rate(snap, att, me, s.lat, s.lon) } else { 0.0 };
                 let remaining = (s.capture_days - s.siege).max(0.0);
@@ -313,7 +318,7 @@ impl Campaign {
                 });
                 continue;
             }
-            let mut marching: Vec<(&(u32, usize, f32, f32, f32, Option<(f32, f32)>), f32)> = Vec::new();
+            let mut marching: Vec<(&(u32, usize, f32, f32, f32, Option<(f32, f32)>, bool), f32)> = Vec::new();
             for &(h, d) in &near {
                 let speed = self.polity_effects(h.1).army_speed_km_per_day;
                 if d < approach_radius_km(speed) && Self::closing_on(h.5, (s.lat, s.lon), d) {
@@ -545,7 +550,7 @@ impl AlertTracker {
     }
 
     /// Compute live threats to `viewer_pid`'s cities using symmetric fog checks.
-    pub fn threats(campaign: &Campaign, snap: &FieldSnapshot, viewer_pid: usize) -> Vec<Threat> {
+    pub fn threats(campaign: &Campaign, world: &ContinuumWorld, snap: &FieldSnapshot, viewer_pid: usize) -> Vec<Threat> {
         if !campaign.polities.get(viewer_pid).is_some_and(|p| p.alive) {
             return Vec::new();
         }
@@ -557,7 +562,12 @@ impl AlertTracker {
                 .map(|h| (h, great_circle_km(s.lat, s.lon, h.2, h.3)))
                 .collect();
             if let (Some(att), true) = (s.siege_by, s.siege > 0.0) {
-                let besiegers: Vec<_> = near.iter().filter(|(_, d)| *d < CAPTURE_KM).collect();
+                let besiegers: Vec<_> = near
+                    .iter()
+                    .filter(|(h, d)| {
+                        h.6 && *d < CAPTURE_KM && !world.has_river_crossing_at_least((h.2, h.3), (s.lat, s.lon), 1)
+                    })
+                    .collect();
                 let active = besiegers.iter().any(|(h, _)| h.1 == att) || !campaign.fog_enabled;
                 let rate = if active && !besiegers.is_empty() {
                     campaign.siege_rate(snap, att, viewer_pid, s.lat, s.lon)
@@ -581,7 +591,7 @@ impl AlertTracker {
                 });
                 continue;
             }
-            let mut marching: Vec<(&(u32, usize, f32, f32, f32, Option<(f32, f32)>), f32)> = Vec::new();
+            let mut marching: Vec<(&(u32, usize, f32, f32, f32, Option<(f32, f32)>, bool), f32)> = Vec::new();
             for &(h, d) in &near {
                 let speed = campaign.polity_effects(h.1).army_speed_km_per_day;
                 if d < approach_radius_km(speed) && Campaign::closing_on(h.5, (s.lat, s.lon), d) {
@@ -854,13 +864,13 @@ fn hostile_armies_for(
     campaign: &Campaign,
     snap: &FieldSnapshot,
     viewer_pid: usize,
-) -> Vec<(u32, usize, f32, f32, f32, Option<(f32, f32)>)> {
+) -> Vec<(u32, usize, f32, f32, f32, Option<(f32, f32)>, bool)> {
     campaign
         .armies
         .iter()
         .filter(|a| !a.embarked && a.owner != viewer_pid && campaign.are_at_war(viewer_pid, a.owner))
         .filter(|a| campaign.polity_sees_point(snap, viewer_pid, a.lat, a.lon))
-        .map(|a| (a.id, a.owner, a.lat, a.lon, a.men_k, a.waypoints.last().map(|w| (w.0, w.1))))
+        .map(|a| (a.id, a.owner, a.lat, a.lon, a.men_k, a.waypoints.last().map(|w| (w.0, w.1)), !a.is_routing() && !a.is_fording()))
         .collect()
 }
 
