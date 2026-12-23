@@ -849,6 +849,20 @@ impl VisualAtlas {
         self.albedo_land_rgba[self.px(lat_rad, lon_rad) * 4 + 3]
     }
 
+    /// Whether every texel within `reach` rows of `dir` (and the matching
+    /// longitudes) is fully land.
+    pub fn is_inland(&self, dir: Vec3, reach: usize) -> bool {
+        let (lat, lon) = unit_to_latlon(dir);
+        let (u, v) = latlon_to_uv(lat, lon);
+        let (cx, cy) = ((u * self.width as f32) as i32, (v * self.height as f32) as i32);
+        let (w, ry) = (self.width as i32, reach as i32);
+        let rx = ((reach as f32 / lat.cos().max(0.05)).ceil() as i32).min(w / 2);
+        (cy - ry..=cy + ry).all(|y| {
+            let row = y.clamp(0, self.height as i32 - 1) * w;
+            (cx - rx..=cx + rx).all(|x| self.albedo_land_rgba[(row + x.rem_euclid(w)) as usize * 4 + 3] == 255)
+        })
+    }
+
     /// Mean land height (m, sea floor counted as 0) over the `[u0, u1) x
     /// [v0, v1)` texture-space box (u wraps, v clamps). The globe builds its
     /// displaced mesh from these box means so 4K peaks never alias into spikes.

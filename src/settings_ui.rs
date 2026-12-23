@@ -99,8 +99,8 @@ impl App {
                     }
                     ui.add_space(4.0);
                     changed |= ui
-                        .checkbox(&mut draft.msaa, "Anti-aliasing (4× MSAA, applies on restart)")
-                        .on_hover_text("Turn off if your graphics driver has trouble opening the window")
+                        .checkbox(&mut draft.globe_msaa, "Extra-smooth globe (4× MSAA)")
+                        .on_hover_text("Slightly cleaner ridgelines and distant rivers near the horizon, at a lower frame rate")
                         .changed();
                     ui.add_space(6.0);
                     let tip = "Panels, menus and windows";

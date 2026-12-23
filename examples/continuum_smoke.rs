@@ -12,7 +12,7 @@
 use natural_frontiers::{campaign, continuum, continuum_globe, gpu_sim};
 use campaign::{Campaign, City};
 use continuum::{great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas};
-use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath};
+use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, GlobeView, RibbonPath};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
 use gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams};
@@ -580,18 +580,17 @@ impl eframe::App for Smoke {
                 distance: 1.85,
                 ..Camera::default()
             };
-            let aspect = rect.width() / rect.height().max(1.0);
-            let colors = self.campaign.polity_colors();
+            let opts = GlobePaintOptions { time, ..GlobePaintOptions::default() };
+            let view = GlobeView::new(camera, rect, ctx.pixels_per_point(), opts);
+            {
+                let g = &mut *gpu.lock().unwrap();
+                g.globe.set_samples(4);
+                g.globe.render(&gl, &mut g.sim, &self.campaign.polity_colors(), &view);
+            }
             ui.painter().add(egui::PaintCallback {
                 rect,
                 callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                    let g = gpu.lock().unwrap();
-                    let opts = GlobePaintOptions {
-                        time,
-                        polity_colors: colors,
-                        ..GlobePaintOptions::default()
-                    };
-                    g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
+                    gpu.lock().unwrap().globe.composite(painter.gl());
                     if want_shot {
                         let vp = info.viewport_in_pixels();
                         let (w, h) = (vp.width_px as usize, vp.height_px as usize);
@@ -642,8 +641,8 @@ fn main() -> eframe::Result<()> {
     let visual = VisualAtlas::load(&data.join("visual_4k.bin")).ok();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 760.0]),
-        depth_buffer: 24,
-        multisampling: 4,
+        depth_buffer: 0,
+        multisampling: 0,
         ..Default::default()
     };
     eframe::run_native(

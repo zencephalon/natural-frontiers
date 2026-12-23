@@ -34,7 +34,7 @@ use natural_frontiers::continuum::{
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
 use natural_frontiers::continuum_globe::{
-    Camera, CameraProjector, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT,
+    Camera, CameraProjector, ContinuumGlobeRenderer, GlobePaintOptions, GlobeView, RibbonPath, RELIEF_LIFT,
 };
 use natural_frontiers::gpu_sim::{gl_driver_summary, FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
@@ -788,6 +788,10 @@ struct App {
     skip_exit_autosave: bool,
     /// `NF_BENCH=<frames>` frame-time benchmark, when requested.
     bench: Option<bench::Bench>,
+    /// The globe as laid out by this frame's UI, waiting to be drawn.
+    globe_view: Option<GlobeView>,
+    /// False in a `--safe-graphics` session, whatever the settings say.
+    msaa_allowed: bool,
 }
 
 /// Most alert toasts shown at once in the war room.
@@ -1109,10 +1113,12 @@ impl App {
             gl_driver,
             skip_exit_autosave: false,
             bench: bench::Bench::from_env(),
+            globe_view: None,
+            msaa_allowed: !safe_graphics_requested(),
         })
         .map(|mut app: Self| {
             if safe_graphics_fallback {
-                app.settings.msaa = false;
+                app.settings.globe_msaa = false;
                 app.persist_settings();
                 app.set_toast(
                     "Started in safe graphics mode (MSAA off) after a previous graphics error.",
@@ -8571,8 +8577,6 @@ impl App {
                     self.secondary_click(response.interact_pointer_pos(), rect, modifiers.shift);
                 }
 
-                let gpu = Arc::clone(&self.gpu);
-                let camera = self.camera;
                 let p = self.era.params();
                 let show_heatmap = self.tool == Tool::FoundCity || self.campaign.awaiting_capital;
                 let heatmap_player = if self.campaign.awaiting_capital || self.is_observer() {
@@ -8590,23 +8594,13 @@ impl App {
                     land_alpha: 0.72,
                     sea_overlay_alpha: if self.overlays.sea { 0.65 } else { 0.0 },
                     time: self.start.elapsed().as_secs_f32(),
-                    polity_colors: self.campaign.polity_colors(),
                     suez_open: p.suez_open,
                     panama_open: p.panama_open,
                     fog_enabled: self.campaign.fog_active(),
                     arability_heatmap_alpha: if show_heatmap { 1.0 } else { 0.0 },
                     heatmap_player_id: heatmap_player,
                 };
-                ui.painter().add(egui::PaintCallback {
-                    rect,
-                    callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                        if let Ok(g) = gpu.lock() {
-                            let _s = bench::scope("gl: globe paint");
-                            g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
-                            bench::gpu_fence(painter.gl());
-                        }
-                    })),
-                });
+                self.show_globe(ui, rect, opts);
 
                 let painter = ui.painter_at(rect);
                 let _s = bench::scope("ui: map markers");
@@ -8623,6 +8617,23 @@ impl App {
                     painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(3.0_f32, col));
                 }
             });
+    }
+
+    /// Put the globe behind whatever is painted next; it is drawn at the end of the
+    /// update, before egui's own rendering starts.
+    fn show_globe(&mut self, ui: &egui::Ui, rect: Rect, opts: GlobePaintOptions) {
+        self.globe_view = Some(GlobeView::new(self.camera, rect, ui.ctx().pixels_per_point(), opts));
+        let gpu = Arc::clone(&self.gpu);
+        ui.painter().add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                if let Ok(g) = gpu.lock() {
+                    let _s = bench::scope("gl: globe composite");
+                    g.globe.composite(painter.gl());
+                    bench::gpu_fence(painter.gl());
+                }
+            })),
+        });
     }
 
     /// Realm names lettered across their lands, as in a printed atlas. They fade
@@ -10381,32 +10392,8 @@ impl App {
         best_city.map(|(pid, _)| pid)
     }
 
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved_campaign() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.paused = true;
-            self.pending_leave = Some(LeaveAction::Quit);
-        }
-        let now = Instant::now();
-        let frame_dt = (now - self.last_frame).as_secs_f32();
-        let mut real_dt = frame_dt.min(0.1);
-        self.last_frame = now;
-        if self.bench_frame(ctx) {
-            real_dt = bench::FRAME_DT;
-        }
-        let _frame = bench::scope("update (all)");
-        self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
-        self.sync_theme_if_needed(ctx);
-        self.handle_screenshots(ctx);
-        self.handle_keys(ctx);
-        if let Some(gl) = frame.gl().cloned() {
-            let t = Instant::now();
-            self.gpu_frame(&gl, real_dt);
-            self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
-        }
+    /// Everything the current screen shows, panels to map markers.
+    fn ui_frame(&mut self, ctx: &egui::Context, real_dt: f32) {
         self.step_camera_focus(real_dt);
         if self.screen == Screen::Playing {
             let _s = bench::scope("ui: alerts");
@@ -10513,6 +10500,41 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved_campaign() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.paused = true;
+            self.pending_leave = Some(LeaveAction::Quit);
+        }
+        let now = Instant::now();
+        let frame_dt = (now - self.last_frame).as_secs_f32();
+        let mut real_dt = frame_dt.min(0.1);
+        self.last_frame = now;
+        if self.bench_frame(ctx) {
+            real_dt = bench::FRAME_DT;
+        }
+        let _frame = bench::scope("update (all)");
+        self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
+        self.sync_theme_if_needed(ctx);
+        self.handle_screenshots(ctx);
+        self.handle_keys(ctx);
+        if let Some(gl) = frame.gl().cloned() {
+            let t = Instant::now();
+            self.gpu_frame(&gl, real_dt);
+            self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
+        }
+        self.ui_frame(ctx, real_dt);
+        if let (Some(gl), Some(view)) = (frame.gl(), self.globe_view.take()) {
+            let _s = bench::scope("gl: globe render");
+            let gpu = &mut *self.gpu.lock().unwrap();
+            gpu.globe.set_samples(if self.settings.globe_msaa && self.msaa_allowed { 4 } else { 0 });
+            gpu.globe.render(gl, &mut gpu.sim, &self.campaign.polity_colors(), &view);
+            bench::gpu_fence(gl);
         }
     }
 
@@ -10873,6 +10895,10 @@ fn load_arg() -> Option<PathBuf> {
     std::env::var("NF_LOAD").ok().filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+fn safe_graphics_requested() -> bool {
+    std::env::args().any(|a| a == "--safe-graphics") || std::env::var("NF_MSAA").is_ok_and(|v| v.trim() == "0")
+}
+
 fn main() -> eframe::Result<()> {
     platform::install_panic_hook();
     paths::migrate_legacy_saves_if_needed();
@@ -10911,11 +10937,7 @@ fn main() -> eframe::Result<()> {
 
     let capturing = platform::is_automated_run();
     let boot_settings = Settings::load();
-    let safe_arg = std::env::args().any(|a| a == "--safe-graphics")
-        || std::env::var("NF_MSAA").ok().is_some_and(|v| v.trim() == "0");
     let prev_gl_crash = !capturing && platform::gl_boot_sentinel_begin();
-    let use_msaa = !safe_arg && !prev_gl_crash && boot_settings.msaa;
-    let multisampling = if use_msaa { 4 } else { 0 };
     let env_window = std::env::var("NF_WINDOW").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
         Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
@@ -10934,8 +10956,9 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
-        depth_buffer: 24,
-        multisampling,
+        // The globe brings its own multisampled, depth-tested target.
+        depth_buffer: 0,
+        multisampling: 0,
         renderer: eframe::Renderer::Glow,
         vsync: bench::requested().is_none(),
         ..Default::default()

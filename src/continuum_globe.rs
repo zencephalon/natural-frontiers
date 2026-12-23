@@ -6,7 +6,11 @@
 use crate::continuum::{
     latlon_to_unit, latlon_to_uv, unit_to_latlon, ContinuumWorld, OverlayPolyline, VisualAtlas, MAX_POLITIES,
 };
-use crate::gpu_sim::{bind_tex, compile_program, GpuFieldSim};
+use crate::gpu_sim::{
+    bind_tex, compile_program, create_texture, set_sampler, FULLSCREEN_VERT_SHADER, GpuFieldSim, SavedGlState, ACT_H, ACT_W,
+    SIM_H, SIM_W,
+};
+use crate::view_cull::{simplify_ribbon, Chunk, ViewCull};
 use bytemuck::{Pod, Zeroable};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
@@ -15,6 +19,8 @@ use glam::{Mat4, Vec3, Vec4};
 /// vertices for smooth mountain silhouettes and horizons on deep close-ups.
 pub const MESH_LON_SEGS: usize = 512;
 pub const MESH_LAT_SEGS: usize = 256;
+/// Mesh quads along each side of a culling patch.
+const MESH_PATCH: usize = 16;
 /// Radial lift of the highest land (6500 m) above the unit sphere.
 pub const RELIEF_LIFT: f32 = 0.025;
 const RELIEF_TOP_M: f32 = 6500.0;
@@ -178,7 +184,8 @@ struct RiverVertex {
     /// Signed offset vector scaled by local half-width multiplier (rank * taper * miter);
     /// end-cap tip vertices also include the outward tangent for circular caps.
     side: [f32; 3],
-    /// `[edge (-1|+1), cap (-1|0|+1), rank_norm (0..1), along_km / 1000]`
+    /// `[edge (-1|+1), cap (-1|0|+1), rank_norm (0..1), unwrapped map u]`;
+    /// `u` runs on past 0 and 1, so ribbons can cross the antimeridian.
     attr: [f32; 4],
 }
 
@@ -229,7 +236,6 @@ pub struct GlobePaintOptions {
     pub sea_overlay_alpha: f32,
     /// Seconds, for animation.
     pub time: f32,
-    pub polity_colors: [[f32; 3]; MAX_POLITIES],
     pub suez_open: bool,
     pub panama_open: bool,
     /// Military fog of war: veil terrain and rival washes outside the live
@@ -242,6 +248,31 @@ pub struct GlobePaintOptions {
     pub heatmap_player_id: i32,
 }
 
+/// Everything needed to draw one frame of the globe.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobeView {
+    pub camera: Camera,
+    /// Width over height of the area the globe is shown in.
+    pub aspect: f32,
+    /// That area in physical pixels.
+    pub size: [i32; 2],
+    pub opts: GlobePaintOptions,
+}
+
+impl GlobeView {
+    /// The view filling `rect` (points) on a display with `pixels_per_point`.
+    pub fn new(camera: Camera, rect: eframe::egui::Rect, pixels_per_point: f32, opts: GlobePaintOptions) -> Self {
+        // Edges are rounded separately, as egui does for paint callbacks.
+        let px = |a: f32, b: f32| ((b * pixels_per_point).round() - (a * pixels_per_point).round()).max(1.0) as i32;
+        Self {
+            camera,
+            aspect: rect.width() / rect.height().max(1.0),
+            size: [px(rect.left(), rect.right()), px(rect.top(), rect.bottom())],
+            opts,
+        }
+    }
+}
+
 impl Default for GlobePaintOptions {
     fn default() -> Self {
         Self {
@@ -251,7 +282,6 @@ impl Default for GlobePaintOptions {
             land_alpha: 0.72,
             sea_overlay_alpha: 0.55,
             time: 0.0,
-            polity_colors: default_polity_colors(),
             suez_open: false,
             panama_open: false,
             fog_enabled: false,
@@ -349,15 +379,14 @@ impl DynamicRibbons {
 
     unsafe fn upload(&mut self, gl: &glow::Context, verts: &[RibbonVertex]) {
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-        if verts.len() > self.capacity {
-            self.capacity = verts.len().next_power_of_two();
+        if !verts.is_empty() {
+            // Fresh storage every time: the last frame may still be drawing the old one.
+            self.capacity = self.capacity.max(verts.len().next_power_of_two());
             gl.buffer_data_size(
                 glow::ARRAY_BUFFER,
                 (self.capacity * std::mem::size_of::<RibbonVertex>()) as i32,
                 glow::DYNAMIC_DRAW,
             );
-        }
-        if !verts.is_empty() {
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck::cast_slice(verts));
         }
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -374,19 +403,44 @@ struct StaticRivers {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
-    indices: i32,
+    lods: [Vec<RiverRun>; RIVER_LOD_TOL.len()],
+}
+
+/// Chunks drawn with one program, in buffer order.
+struct RiverRun {
+    /// Near water: masked per pixel against the coastline.
+    shore: bool,
+    chunks: Vec<Chunk>,
+}
+
+/// Largest shape error of each river level of detail (globe radii). The
+/// coarsest level whose error stays below [`RIVER_LOD_PX`] on screen is drawn.
+const RIVER_LOD_TOL: [f32; 4] = [0.0, 0.00006, 0.00014, 0.00030];
+const RIVER_LOD_PX: f32 = 0.33;
+/// 4K texels that must be land in every direction for a river to skip the
+/// shoreline mask (more than the widest ribbon drawn from the farthest camera).
+const RIVER_INLAND_TEXELS: usize = 5;
+/// Ribbon quads per culling chunk.
+const RIVER_CHUNK_QUADS: usize = 32;
+
+/// River ribbon geometry at every level of detail, sharing one vertex and index buffer.
+struct RiverMesh {
+    verts: Vec<RiverVertex>,
+    indices: Vec<u32>,
+    lods: [Vec<RiverRun>; RIVER_LOD_TOL.len()],
 }
 
 impl StaticRivers {
-    unsafe fn new(gl: &glow::Context, verts: &[RiverVertex], indices: &[u32]) -> Result<Self, String> {
+    unsafe fn new(gl: &glow::Context, mesh: RiverMesh) -> Result<Self, String> {
+        let RiverMesh { verts, indices, lods } = mesh;
         let vao = gl.create_vertex_array()?;
         let vbo = gl.create_buffer()?;
         let ebo = gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(verts), glow::STATIC_DRAW);
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&verts), glow::STATIC_DRAW);
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(indices), glow::STATIC_DRAW);
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&indices), glow::STATIC_DRAW);
         let stride = std::mem::size_of::<RiverVertex>() as i32;
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
@@ -401,15 +455,19 @@ impl StaticRivers {
             vao,
             vbo,
             ebo,
-            indices: indices.len() as i32,
+            lods,
         })
     }
 
-    unsafe fn draw(&self, gl: &glow::Context) {
-        if self.indices > 0 {
-            gl.bind_vertex_array(Some(self.vao));
-            gl.draw_elements(glow::TRIANGLES, self.indices, glow::UNSIGNED_INT, 0);
-        }
+    /// Index ranges to draw for a view whose nearest pixels span `px` globe radii.
+    /// Each entry says whether its ranges need the shoreline program.
+    fn visible(&self, cull: &ViewCull, px: f32, half_width: f32) -> Vec<(bool, Vec<(i32, i32)>)> {
+        let lod = RIVER_LOD_TOL.iter().rposition(|&t| t <= px * RIVER_LOD_PX).unwrap_or(0);
+        self.lods[lod]
+            .iter()
+            .map(|run| (run.shore, cull.ranges(&run.chunks, half_width * 3.0, 2 * (RIVER_CHUNK_QUADS * 6) as i32)))
+            .filter(|(_, ranges)| !ranges.is_empty())
+            .collect()
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
@@ -419,38 +477,69 @@ impl StaticRivers {
     }
 }
 
+unsafe fn draw_index_ranges(gl: &glow::Context, ranges: &[(i32, i32)]) {
+    for &(start, count) in ranges {
+        gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, start * 4);
+    }
+}
+
 struct StaticLines {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    verts: i32,
+    chunks: Vec<Chunk>,
 }
+
+/// One-pixel lines drawn as one feathered quad per segment, since `GL_LINES`
+/// are jagged without multisampling. Line segments per culling chunk:
+const LINE_CHUNK_SEGS: usize = 48;
 
 impl StaticLines {
     unsafe fn new(gl: &glow::Context, data: &[LineVertex]) -> Result<Self, String> {
+        // Reorder the segments so each part of the globe is contiguous.
+        let bound = |start: usize, segs: &[LineVertex]| {
+            Chunk::new(start, segs.len(), segs.iter().map(|v| Vec3::from_array(v.pos)))
+        };
+        let mut runs: Vec<&[LineVertex]> = data.chunks(LINE_CHUNK_SEGS * 2).collect();
+        runs.sort_by_cached_key(|r| bound(0, r).locality_key());
+        let data: Vec<LineVertex> = runs.concat();
+        let mut chunks = Vec::with_capacity(runs.len());
+        let mut start = 0;
+        for r in &runs {
+            chunks.push(bound(start, r));
+            start += r.len();
+        }
         let vao = gl.create_vertex_array()?;
         let vbo = gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(data), glow::STATIC_DRAW);
-        let stride = std::mem::size_of::<LineVertex>() as i32;
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 12);
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&data), glow::STATIC_DRAW);
+        for i in 0..4 {
+            gl.enable_vertex_attrib_array(i);
+            gl.vertex_attrib_divisor(i, 1);
+        }
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
         Ok(Self {
             vao,
             vbo,
-            verts: data.len() as i32,
+            chunks,
         })
     }
 
-    unsafe fn draw(&self, gl: &glow::Context) {
-        if self.verts > 0 {
-            gl.bind_vertex_array(Some(self.vao));
-            gl.draw_arrays(glow::LINES, 0, self.verts);
+    unsafe fn draw(&self, gl: &glow::Context, cull: &ViewCull) {
+        gl.bind_vertex_array(Some(self.vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        for (start, count) in cull.ranges(&self.chunks, 0.002, 4 * LINE_CHUNK_SEGS as i32) {
+            // Both ends of a segment are attributes of its quad.
+            let vertex = std::mem::size_of::<LineVertex>() as i32;
+            for end in 0..2 {
+                let at = (start + end as i32) * vertex;
+                gl.vertex_attrib_pointer_f32(end * 2, 3, glow::FLOAT, false, 2 * vertex, at);
+                gl.vertex_attrib_pointer_f32(end * 2 + 1, 4, glow::FLOAT, false, 2 * vertex, at + 12);
+            }
+            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count / 2);
         }
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
@@ -544,7 +633,6 @@ struct GlobeUniforms {
     u_vp: Option<glow::UniformLocation>,
     u_eye: Option<glow::UniformLocation>,
     u_sun: Option<glow::UniformLocation>,
-    u_polity_colors: Option<glow::UniformLocation>,
     u_land_alpha: Option<glow::UniformLocation>,
     u_sea_overlay_alpha: Option<glow::UniformLocation>,
     u_time: Option<glow::UniformLocation>,
@@ -561,9 +649,11 @@ struct LineUniforms {
     u_vp: Option<glow::UniformLocation>,
     u_eye: Option<glow::UniformLocation>,
     u_alpha_mul: Option<glow::UniformLocation>,
+    u_viewport: Option<glow::UniformLocation>,
 }
 
-struct RiverUniforms {
+struct RiverProgram {
+    program: glow::Program,
     u_vp: Option<glow::UniformLocation>,
     u_eye: Option<glow::UniformLocation>,
     u_sun: Option<glow::UniformLocation>,
@@ -576,6 +666,33 @@ struct RiverUniforms {
     u_tributary_fade: Option<glow::UniformLocation>,
 }
 
+impl RiverProgram {
+    /// `shore`: mask each pixel against the coastline.
+    unsafe fn new(gl: &glow::Context, shore: bool) -> Result<Self, String> {
+        let source = |src: &str| if shore { src.replacen("core\n", "core\n#define SHORE\n", 1) } else { src.to_owned() };
+        let program = compile_program(gl, &source(RIVER_VERT_SHADER), &source(RIVER_FRAG_SHADER))
+            .map_err(|e| format!("river program: {e}"))?;
+        gl.use_program(Some(program));
+        for (name, unit) in [("u_meta", 1), ("u_albedo", 2), ("u_vision", 7)] {
+            crate::gpu_sim::set_sampler(gl, program, name, unit);
+        }
+        let at = |name| gl.get_uniform_location(program, name);
+        Ok(Self {
+            program,
+            u_vp: at("u_vp"),
+            u_eye: at("u_eye"),
+            u_sun: at("u_sun"),
+            u_half_width: at("u_half_width"),
+            u_pass: at("u_pass"),
+            u_has_4k_mask: at("u_has_4k_mask"),
+            u_fog_enabled: at("u_fog_enabled"),
+            u_suez_open: at("u_suez_open"),
+            u_panama_open: at("u_panama_open"),
+            u_tributary_fade: at("u_tributary_fade"),
+        })
+    }
+}
+
 struct RibbonUniforms {
     u_vp: Option<glow::UniformLocation>,
     u_eye: Option<glow::UniformLocation>,
@@ -584,21 +701,193 @@ struct RibbonUniforms {
     u_half_width: Option<glow::UniformLocation>,
 }
 
+/// The influence field pre-blended for display, one texel per `2x2` quad of field
+/// cells. Screen pixels vastly outnumber field cells, so merging the sparse
+/// polity lists once per field update beats doing it in every pixel.
+///
+/// Three textures for land, then the same three for sea:
+/// * `RGBA16F`: `(sum of colour * influence, total influence)` of the cell
+/// * `RGBA8`: the quad's strongest polity at its four corners, `/ WASH_MAX`
+/// * `RGBA8`: the quad's second strongest polity, likewise
+struct WashTarget {
+    fbo: glow::Framebuffer,
+    tex: [glow::Texture; 6],
+}
+
+const WASH_BUFFERS: [u32; 6] = [
+    glow::COLOR_ATTACHMENT0,
+    glow::COLOR_ATTACHMENT1,
+    glow::COLOR_ATTACHMENT2,
+    glow::COLOR_ATTACHMENT3,
+    glow::COLOR_ATTACHMENT4,
+    glow::COLOR_ATTACHMENT5,
+];
+
+impl WashTarget {
+    unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
+        let sum = || create_texture(gl, SIM_W, SIM_H, glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT, glow::LINEAR, None);
+        let top = || create_texture(gl, SIM_W, SIM_H, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, glow::NEAREST, None);
+        let tex = [sum()?, top()?, top()?, sum()?, top()?, top()?];
+        let fbo = gl.create_framebuffer()?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        for (t, att) in tex.iter().zip(WASH_BUFFERS) {
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, att, glow::TEXTURE_2D, Some(*t), 0);
+        }
+        gl.draw_buffers(&WASH_BUFFERS);
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(format!("wash framebuffer incomplete: 0x{status:04X}"));
+        }
+        Ok(Self { fbo, tex })
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        for t in self.tex {
+            gl.delete_texture(t);
+        }
+    }
+}
+
+/// The image the globe is drawn into (premultiplied alpha). Multisampling it on
+/// its own, rather than the whole window, spares the rest of the frame that cost,
+/// and averaging the samples while compositing saves a separate resolve pass.
+struct GlobeTarget {
+    size: [i32; 2],
+    samples: i32,
+    fbo: glow::Framebuffer,
+    /// `TEXTURE_2D_MULTISAMPLE` when `samples > 0`, else `TEXTURE_2D`.
+    tex: glow::Texture,
+    depth: glow::Renderbuffer,
+}
+
+impl GlobeTarget {
+    unsafe fn new(gl: &glow::Context, size: [i32; 2], samples: i32) -> Result<Self, String> {
+        let [w, h] = size;
+        let kind = Self::kind(samples);
+        let tex = if samples > 0 {
+            let tex = gl.create_texture()?;
+            gl.bind_texture(kind, Some(tex));
+            gl.tex_image_2d_multisample(kind, samples, glow::RGBA8 as i32, w, h, true);
+            gl.bind_texture(kind, None);
+            tex
+        } else {
+            create_texture(gl, w as usize, h as usize, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, glow::NEAREST, None)?
+        };
+        let depth = gl.create_renderbuffer()?;
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
+        gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, glow::DEPTH_COMPONENT24, w, h);
+        gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+        let fbo = gl.create_framebuffer()?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, kind, Some(tex), 0);
+        gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth));
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        let target = Self { size, samples, fbo, tex, depth };
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            target.destroy(gl);
+            return Err(format!("{w}x{h} globe framebuffer ({samples} samples) incomplete: 0x{status:04X}"));
+        }
+        Ok(target)
+    }
+
+    fn kind(samples: i32) -> u32 {
+        if samples > 0 { glow::TEXTURE_2D_MULTISAMPLE } else { glow::TEXTURE_2D }
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_texture(self.tex);
+        gl.delete_renderbuffer(self.depth);
+    }
+}
+
+struct CompositeProgram {
+    program: glow::Program,
+    u_origin: Option<glow::UniformLocation>,
+    u_samples: Option<glow::UniformLocation>,
+}
+
+impl CompositeProgram {
+    unsafe fn new(gl: &glow::Context, multisampled: bool) -> Result<Self, String> {
+        let define = if multisampled { "core\n#define MULTISAMPLED\n" } else { "core\n" };
+        let program = compile_program(gl, FULLSCREEN_VERT_SHADER, &COMPOSITE_FRAG_SHADER.replacen("core\n", define, 1))
+            .map_err(|e| format!("composite program: {e}"))?;
+        gl.use_program(Some(program));
+        set_sampler(gl, program, "u_globe", 0);
+        Ok(Self {
+            program,
+            u_origin: gl.get_uniform_location(program, "u_origin"),
+            u_samples: gl.get_uniform_location(program, "u_samples"),
+        })
+    }
+}
+
+/// What the contents of a [`WashTarget`] were made from.
+struct WashKey {
+    field: u64,
+    colors: [[f32; 3]; MAX_POLITIES],
+    /// The part of the globe that was filled in: within `reach` radians of `center`.
+    center: Vec3,
+    reach: f32,
+}
+
+/// How far past the visible cap to fill the wash (radians), so that small camera
+/// moves stay covered.
+const WASH_MARGIN: f32 = 0.12;
+
+/// Radius (radians) of the cap of the globe a camera at `eye` can see, counting
+/// relief that peeks over the horizon.
+fn visible_cap(eye: Vec3) -> f32 {
+    let over = |r: f32| (1.0 / r.max(1.0)).acos();
+    over(eye.length()) + over(1.03)
+}
+
+/// Which field cells are land, for each `2x2` quad (RGBA8, corner order
+/// `(0,0) (1,0) (0,1) (1,1)`), so washes can stop at the coast.
+fn quad_land_mask(world: &ContinuumWorld) -> Vec<u8> {
+    let land = |x: usize, y: usize| {
+        let class = world.water_class[y.min(SIM_H - 1) * SIM_W + x % SIM_W];
+        if class == 0 || class >= 5 { 255u8 } else { 0 }
+    };
+    let mut out = Vec::with_capacity(SIM_W * SIM_H * 4);
+    for y in 0..SIM_H {
+        for x in 0..SIM_W {
+            out.extend([land(x, y), land(x + 1, y), land(x, y + 1), land(x + 1, y + 1)]);
+        }
+    }
+    out
+}
+
 pub struct ContinuumGlobeRenderer {
+    wash_program: glow::Program,
+    wash_u_colors: Option<glow::UniformLocation>,
+    wash_u_cap: Option<glow::UniformLocation>,
+    target: Option<GlobeTarget>,
+    samples: i32,
+    /// `[plain, multisampled]`
+    composite_programs: [CompositeProgram; 2],
+    wash: WashTarget,
+    /// Field version and palette the washes were blended from.
+    wash_key: Option<WashKey>,
+    quad_land_tex: glow::Texture,
+
     globe_program: glow::Program,
     globe_uniforms: GlobeUniforms,
     globe_vao: glow::VertexArray,
     globe_vbo: glow::Buffer,
     globe_ebo: glow::Buffer,
-    globe_index_count: i32,
+    globe_chunks: Vec<Chunk>,
 
     line_program: glow::Program,
     line_uniforms: LineUniforms,
     coasts: StaticLines,
     borders: StaticLines,
 
-    river_program: glow::Program,
-    river_uniforms: RiverUniforms,
+    /// `[inland, shore]`
+    river_programs: [RiverProgram; 2],
     rivers: StaticRivers,
 
     ribbon_program: glow::Program,
@@ -608,7 +897,10 @@ pub struct ContinuumGlobeRenderer {
     paths: DynamicRibbons,
 
     /// Player's live vision (`VISION_W x VISION_H`, R8, linear).
-    vision_tex: glow::Texture,
+    /// Rotated on every change: rewriting a texture the GPU is still reading
+    /// blocks until the previous frame finishes.
+    vision_tex: [glow::Texture; VISION_RING],
+    vision_at: usize,
     /// Reusable staging buffer for zero-alloc vision uploads.
     vision_buf: Vec<u8>,
     /// Reusable vertex staging buffer for ribbon builds.
@@ -620,6 +912,8 @@ pub struct ContinuumGlobeRenderer {
     radius_grid: RadiusGrid,
 }
 
+/// One more than the number of frames that can be in flight.
+const VISION_RING: usize = 4;
 /// Vision mask resolution (matches the campaign's snapshot grid).
 pub const VISION_W: usize = crate::gpu_sim::SNAP_W;
 pub const VISION_H: usize = crate::gpu_sim::SNAP_H;
@@ -632,10 +926,11 @@ impl ContinuumGlobeRenderer {
             .map_err(|e| format!("globe program: {e}"))?;
         let line_program = compile_program(gl, LINE_VERT_SHADER, LINE_FRAG_SHADER)
             .map_err(|e| format!("line program: {e}"))?;
-        let river_program = compile_program(gl, RIVER_VERT_SHADER, RIVER_FRAG_SHADER)
-            .map_err(|e| format!("river program: {e}"))?;
         let ribbon_program = compile_program(gl, RIBBON_VERT_SHADER, RIBBON_FRAG_SHADER)
             .map_err(|e| format!("ribbon program: {e}"))?;
+
+        let wash_program = compile_program(gl, WASH_VERT_SHADER, WASH_FRAG_SHADER)
+            .map_err(|e| format!("wash program: {e}"))?;
 
         // UV sphere: seam duplicated at u = 0 and u = 1; vertex = (u, v, radius).
         let radius_grid = RadiusGrid::new(world, visual_4k);
@@ -648,19 +943,32 @@ impl ContinuumGlobeRenderer {
         }
         let row = (MESH_LON_SEGS + 1) as u32;
         let mut indices: Vec<u32> = Vec::with_capacity(MESH_LON_SEGS * MESH_LAT_SEGS * 6);
-        for j in 0..MESH_LAT_SEGS as u32 {
-            for i in 0..MESH_LON_SEGS as u32 {
-                let a = j * row + i; // (u, v)
-                let b = a + row; // one row south
-                let c = a + 1; // one column east
-                let d = b + 1;
-                // south x east = up -> CCW seen from outside.
-                indices.extend_from_slice(&[a, b, c, c, b, d]);
+        // Emitted in square patches, so off-screen and far-side ones can be skipped.
+        let mut globe_chunks = Vec::with_capacity(MESH_LON_SEGS * MESH_LAT_SEGS / (MESH_PATCH * MESH_PATCH));
+        for pj in (0..MESH_LAT_SEGS).step_by(MESH_PATCH) {
+            for pi in (0..MESH_LON_SEGS).step_by(MESH_PATCH) {
+                let start = indices.len();
+                for j in pj as u32..(pj + MESH_PATCH) as u32 {
+                    for i in pi as u32..(pi + MESH_PATCH) as u32 {
+                        let a = j * row + i; // (u, v)
+                        let b = a + row; // one row south
+                        let c = a + 1; // one column east
+                        let d = b + 1;
+                        // south x east = up -> CCW seen from outside.
+                        indices.extend_from_slice(&[a, b, c, c, b, d]);
+                    }
+                }
+                let corners = indices[start..].iter().map(|&i| {
+                    let [u, v, r] = uvs[i as usize];
+                    let (lat, lon) = crate::continuum::uv_to_latlon(u, v);
+                    latlon_to_unit(lat, lon) * r
+                });
+                globe_chunks.push(Chunk::new(start, indices.len() - start, corners));
             }
         }
 
         let coast_data = build_static_lines(&radius_grid, &world.overlays.coastlines, [0.10, 0.14, 0.20, 0.70], 0.0025);
-        let (river_verts, river_indices) = build_river_ribbons(&radius_grid, world);
+        let river_mesh = build_river_ribbons(&radius_grid, world, visual_4k);
         let border_data = build_static_lines(&radius_grid, &world.overlays.borders, [0.98, 0.80, 0.42, 0.65], 0.0035);
 
         unsafe {
@@ -689,10 +997,15 @@ impl ContinuumGlobeRenderer {
                 ("u_albedo", 2),
                 ("u_land_ids", 3),
                 ("u_land_vals", 4),
-                ("u_sea_ids", 5),
-                ("u_sea_vals", 6),
+                ("u_quad_land", 5),
                 ("u_vision", 7),
                 ("u_terrain", 8),
+                ("u_land_wash", 9),
+                ("u_land_top1", 10),
+                ("u_land_top2", 11),
+                ("u_sea_wash", 12),
+                ("u_sea_top1", 13),
+                ("u_sea_top2", 14),
             ] {
                 crate::gpu_sim::set_sampler(gl, globe_program, name, unit);
             }
@@ -700,7 +1013,6 @@ impl ContinuumGlobeRenderer {
                 u_vp: gl.get_uniform_location(globe_program, "u_vp"),
                 u_eye: gl.get_uniform_location(globe_program, "u_eye"),
                 u_sun: gl.get_uniform_location(globe_program, "u_sun"),
-                u_polity_colors: gl.get_uniform_location(globe_program, "u_polity_colors"),
                 u_land_alpha: gl.get_uniform_location(globe_program, "u_land_alpha"),
                 u_sea_overlay_alpha: gl.get_uniform_location(globe_program, "u_sea_overlay_alpha"),
                 u_time: gl.get_uniform_location(globe_program, "u_time"),
@@ -716,23 +1028,23 @@ impl ContinuumGlobeRenderer {
                 u_vp: gl.get_uniform_location(line_program, "u_vp"),
                 u_eye: gl.get_uniform_location(line_program, "u_eye"),
                 u_alpha_mul: gl.get_uniform_location(line_program, "u_alpha_mul"),
+                u_viewport: gl.get_uniform_location(line_program, "u_viewport"),
             };
-            gl.use_program(Some(river_program));
-            for (name, unit) in [("u_meta", 1), ("u_albedo", 2), ("u_vision", 7)] {
-                crate::gpu_sim::set_sampler(gl, river_program, name, unit);
+            gl.use_program(Some(wash_program));
+            for (name, unit) in [("u_land_ids", 0), ("u_land_vals", 1), ("u_sea_ids", 2), ("u_sea_vals", 3), ("u_act", 4)] {
+                set_sampler(gl, wash_program, name, unit);
             }
-            let river_uniforms = RiverUniforms {
-                u_vp: gl.get_uniform_location(river_program, "u_vp"),
-                u_eye: gl.get_uniform_location(river_program, "u_eye"),
-                u_sun: gl.get_uniform_location(river_program, "u_sun"),
-                u_half_width: gl.get_uniform_location(river_program, "u_half_width"),
-                u_pass: gl.get_uniform_location(river_program, "u_pass"),
-                u_has_4k_mask: gl.get_uniform_location(river_program, "u_has_4k_mask"),
-                u_fog_enabled: gl.get_uniform_location(river_program, "u_fog_enabled"),
-                u_suez_open: gl.get_uniform_location(river_program, "u_suez_open"),
-                u_panama_open: gl.get_uniform_location(river_program, "u_panama_open"),
-                u_tributary_fade: gl.get_uniform_location(river_program, "u_tributary_fade"),
-            };
+            let quad_land_tex = create_texture(
+                gl,
+                SIM_W,
+                SIM_H,
+                glow::RGBA8,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::NEAREST,
+                Some(&quad_land_mask(world)),
+            )?;
+            let river_programs = [RiverProgram::new(gl, false)?, RiverProgram::new(gl, true)?];
             let ribbon_uniforms = RibbonUniforms {
                 u_vp: gl.get_uniform_location(ribbon_program, "u_vp"),
                 u_eye: gl.get_uniform_location(ribbon_program, "u_eye"),
@@ -742,41 +1054,50 @@ impl ContinuumGlobeRenderer {
             };
 
             gl.use_program(None);
-            let vision_tex = crate::gpu_sim::create_texture(
-                gl,
-                VISION_W,
-                VISION_H,
-                glow::R8,
-                glow::RED,
-                glow::UNSIGNED_BYTE,
-                glow::LINEAR,
-                Some(&vec![255u8; VISION_W * VISION_H]),
-            )?;
+            let lit = vec![255u8; VISION_W * VISION_H];
+            let vision = || {
+                crate::gpu_sim::create_texture(
+                    gl, VISION_W, VISION_H, glow::R8, glow::RED, glow::UNSIGNED_BYTE, glow::LINEAR, Some(&lit),
+                )
+            };
+            let vision_tex = [vision()?, vision()?, vision()?, vision()?];
             let visual_4k = match visual_4k {
                 Some(a) => Some(upload_visual_4k(gl, a)?),
                 None => None,
             };
 
+            let composite_programs = [CompositeProgram::new(gl, false)?, CompositeProgram::new(gl, true)?];
+            gl.use_program(None);
+
             Ok(Self {
+                target: None,
+                samples: 0,
+                composite_programs,
+                wash_program,
+                wash_u_colors: gl.get_uniform_location(wash_program, "u_polity_colors"),
+                wash_u_cap: gl.get_uniform_location(wash_program, "u_cap"),
+                wash: WashTarget::new(gl)?,
+                wash_key: None,
+                quad_land_tex,
                 globe_program,
                 globe_uniforms,
                 globe_vao,
                 globe_vbo,
                 globe_ebo,
-                globe_index_count: indices.len() as i32,
+                globe_chunks,
                 line_program,
                 line_uniforms,
                 coasts: StaticLines::new(gl, &coast_data)?,
                 borders: StaticLines::new(gl, &border_data)?,
-                river_program,
-                river_uniforms,
-                rivers: StaticRivers::new(gl, &river_verts, &river_indices)?,
+                river_programs,
+                rivers: StaticRivers::new(gl, river_mesh)?,
                 ribbon_program,
                 ribbon_uniforms,
                 lanes: DynamicRibbons::new(gl)?,
                 roads: DynamicRibbons::new(gl)?,
                 paths: DynamicRibbons::new(gl)?,
                 vision_tex,
+                vision_at: 0,
                 vision_buf: vec![255u8; VISION_W * VISION_H],
                 ribbon_scratch: Vec::with_capacity(4096),
                 visual_4k,
@@ -787,9 +1108,20 @@ impl ContinuumGlobeRenderer {
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
+            gl.delete_program(self.wash_program);
+            self.wash.destroy(gl);
+            if let Some(t) = &self.target {
+                t.destroy(gl);
+            }
+            for p in &self.composite_programs {
+                gl.delete_program(p.program);
+            }
+            gl.delete_texture(self.quad_land_tex);
             gl.delete_program(self.globe_program);
             gl.delete_program(self.line_program);
-            gl.delete_program(self.river_program);
+            for p in &self.river_programs {
+                gl.delete_program(p.program);
+            }
             gl.delete_program(self.ribbon_program);
             gl.delete_vertex_array(self.globe_vao);
             gl.delete_buffer(self.globe_vbo);
@@ -800,7 +1132,9 @@ impl ContinuumGlobeRenderer {
             self.lanes.destroy(gl);
             self.roads.destroy(gl);
             self.paths.destroy(gl);
-            gl.delete_texture(self.vision_tex);
+            for t in self.vision_tex {
+                gl.delete_texture(t);
+            }
             if let Some((albedo, elev)) = self.visual_4k {
                 gl.delete_texture(albedo);
                 gl.delete_texture(elev);
@@ -819,12 +1153,18 @@ impl ContinuumGlobeRenderer {
         if vision.len() != VISION_W * VISION_H {
             return;
         }
-        self.vision_buf.resize(VISION_W * VISION_H, 0);
+        let mut changed = false;
         for (dst, &v) in self.vision_buf.iter_mut().zip(vision.iter()) {
-            *dst = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let q = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            changed |= *dst != q;
+            *dst = q;
         }
+        if !changed {
+            return;
+        }
+        self.vision_at = (self.vision_at + 1) % VISION_RING;
         unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.vision_tex));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.vision_tex[self.vision_at]));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
@@ -892,9 +1232,138 @@ impl ContinuumGlobeRenderer {
         unsafe { self.paths.upload(gl, &self.ribbon_scratch) };
     }
 
-    pub fn paint(&self, gl: &glow::Context, sim: &GpuFieldSim, camera: &Camera, aspect: f32, opts: &GlobePaintOptions) {
+    /// Samples per pixel for [`Self::render`]; 0 turns multisampling off.
+    pub fn set_samples(&mut self, samples: i32) {
+        self.samples = samples;
+    }
+
+    /// Draw the globe off screen, ready for [`Self::composite`]. Call outside the
+    /// window's own render pass, which would otherwise have to be split in two.
+    pub fn render(
+        &mut self,
+        gl: &glow::Context,
+        sim: &mut GpuFieldSim,
+        colors: &[[f32; 3]; MAX_POLITIES],
+        view: &GlobeView,
+    ) {
+        self.prepare(gl, sim, colors, &view.camera);
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            if self.target.as_ref().is_none_or(|t| t.size != view.size || t.samples != self.samples) {
+                if let Some(old) = self.target.take() {
+                    old.destroy(gl);
+                }
+                self.target = match GlobeTarget::new(gl, view.size, self.samples) {
+                    Ok(t) => Some(t),
+                    Err(e) if self.samples > 0 => {
+                        eprintln!("{e}; continuing without anti-aliasing");
+                        self.samples = 0;
+                        GlobeTarget::new(gl, view.size, 0).map_err(|e| eprintln!("{e}")).ok()
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        None
+                    }
+                };
+            }
+            if let Some(t) = &self.target {
+                let [w, h] = t.size;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
+                gl.viewport(0, 0, w, h);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.color_mask(true, true, true, true);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                self.paint(gl, sim, &view.camera, view.aspect, &view.opts);
+            }
+            saved.restore(gl);
+        }
+    }
+
+    /// Lay the image from [`Self::render`] over what the current viewport shows.
+    pub fn composite(&self, gl: &glow::Context) {
+        let Some(t) = &self.target else {
+            return;
+        };
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            let blend = [glow::BLEND_SRC_RGB, glow::BLEND_DST_RGB, glow::BLEND_SRC_ALPHA, glow::BLEND_DST_ALPHA]
+                .map(|p| gl.get_parameter_i32(p) as u32);
+            let mut view = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            let p = &self.composite_programs[(t.samples > 0) as usize];
+            gl.use_program(Some(p.program));
+            gl.uniform_2_i32(p.u_origin.as_ref(), view[0], view[1]);
+            gl.uniform_1_i32(p.u_samples.as_ref(), t.samples);
+            let kind = GlobeTarget::kind(t.samples);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(kind, Some(t.tex));
+            gl.bind_vertex_array(Some(self.globe_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_texture(kind, None);
+            gl.blend_func_separate(blend[0], blend[1], blend[2], blend[3]);
+            saved.restore(gl);
+        }
+    }
+
+    /// Blend the current field for display around `camera`; free when field,
+    /// palette and view are unchanged. [`Self::render`] does this itself.
+    pub fn prepare(
+        &mut self,
+        gl: &glow::Context,
+        sim: &mut GpuFieldSim,
+        colors: &[[f32; 3]; MAX_POLITIES],
+        camera: &Camera,
+    ) {
+        let eye = camera.eye();
+        let (center, cap) = (eye.normalize(), visible_cap(eye));
+        let field = sim.version();
+        if self.wash_key.as_ref().is_some_and(|k| {
+            k.field == field && k.colors == *colors && k.center.angle_between(center) + cap <= k.reach
+        }) {
+            return;
+        }
+        let reach = cap + WASH_MARGIN;
+        self.wash_key = Some(WashKey { field, colors: *colors, center, reach });
+        let act = sim.activity_tex(gl);
+        let ([land_ids, land_vals], [sea_ids, sea_vals]) = (sim.current_land_textures(), sim.current_sea_textures());
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.color_mask(true, true, true, true);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.wash.fbo));
+            gl.draw_buffers(&WASH_BUFFERS);
+            gl.viewport(0, 0, SIM_W as i32, SIM_H as i32);
+            gl.use_program(Some(self.wash_program));
+            gl.uniform_3_f32_slice(self.wash_u_colors.as_ref(), bytemuck::cast_slice(colors));
+            // A tile reaches at most 1.5 degrees from its centre.
+            let edge = (reach + 0.027).min(std::f32::consts::PI).cos();
+            gl.uniform_4_f32(self.wash_u_cap.as_ref(), center.x, center.y, center.z, edge);
+            let units = [land_ids, land_vals, sea_ids, sea_vals, act];
+            for (i, t) in units.iter().enumerate() {
+                bind_tex(gl, i as u32, Some(*t));
+            }
+            gl.bind_vertex_array(Some(self.globe_vao));
+            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (ACT_W * ACT_H) as i32);
+            for i in 0..units.len() as u32 {
+                bind_tex(gl, i, None);
+            }
+            saved.restore(gl);
+        }
+    }
+
+    /// Draw into the current framebuffer and viewport.
+    fn paint(&self, gl: &glow::Context, sim: &GpuFieldSim, camera: &Camera, aspect: f32, opts: &GlobePaintOptions) {
         let vp = camera.view_proj(aspect);
         let eye = camera.eye();
+        let cull = ViewCull::new(vp, eye);
         let sun_dir = (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize();
 
         unsafe {
@@ -925,9 +1394,6 @@ impl ContinuumGlobeRenderer {
             if let Some(loc) = &gu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
             if let Some(loc) = &gu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
             if let Some(loc) = &gu.u_sun { gl.uniform_3_f32(Some(loc), sun_dir.x, sun_dir.y, sun_dir.z); }
-            if let Some(loc) = &gu.u_polity_colors {
-                gl.uniform_3_f32_slice(Some(loc), bytemuck::cast_slice(&opts.polity_colors));
-            }
             if let Some(loc) = &gu.u_land_alpha { gl.uniform_1_f32(Some(loc), opts.land_alpha.clamp(0.0, 1.0)); }
             if let Some(loc) = &gu.u_sea_overlay_alpha { gl.uniform_1_f32(Some(loc), opts.sea_overlay_alpha.clamp(0.0, 1.0)); }
             if let Some(loc) = &gu.u_time { gl.uniform_1_f32(Some(loc), opts.time); }
@@ -945,7 +1411,8 @@ impl ContinuumGlobeRenderer {
             }
 
             let [l03, l47] = sim.current_land_textures();
-            let [s03, s47] = sim.current_sea_textures();
+            let [land_wash, land_top1, land_top2, sea_wash, sea_top1, sea_top2] = self.wash.tex;
+            let vision_tex = self.vision_tex[self.vision_at];
             let (albedo_tex, elev_tex) = self.visual_4k.unwrap_or((sim.albedo_tex(), sim.terrain_tex()));
             let units = [
                 elev_tex,
@@ -953,44 +1420,60 @@ impl ContinuumGlobeRenderer {
                 albedo_tex,
                 l03,
                 l47,
-                s03,
-                s47,
-                self.vision_tex,
+                self.quad_land_tex,
+                vision_tex, // unit 6 is free
+                vision_tex,
                 sim.terrain_tex(),
+                land_wash,
+                land_top1,
+                land_top2,
+                sea_wash,
+                sea_top1,
+                sea_top2,
             ];
             for (i, t) in units.iter().enumerate() {
                 bind_tex(gl, i as u32, Some(*t));
             }
             gl.bind_vertex_array(Some(self.globe_vao));
-            gl.draw_elements(glow::TRIANGLES, self.globe_index_count, glow::UNSIGNED_INT, 0);
+            draw_index_ranges(gl, &cull.ranges(&self.globe_chunks, 0.0, 0));
 
             // ---- 2. Rivers (two-pass smooth cased cartographic ribbons) ----
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            // Alpha accumulates as coverage, so the result can be composited (see `render`).
+            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.depth_mask(false);
             let alt = (camera.distance - 1.0).max(0.05);
-            if opts.show_rivers && self.rivers.indices > 0 {
-                gl.use_program(Some(self.river_program));
-                let rvu = &self.river_uniforms;
-                if let Some(loc) = &rvu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
-                if let Some(loc) = &rvu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
-                if let Some(loc) = &rvu.u_sun { gl.uniform_3_f32(Some(loc), sun_dir.x, sun_dir.y, sun_dir.z); }
-                // Sublinear altitude curve: refined from orbit, crisp regionally, gently wider close-up.
-                let river_hw = 0.00180 * alt.powf(0.75);
-                if let Some(loc) = &rvu.u_half_width { gl.uniform_1_f32(Some(loc), river_hw); }
-                if let Some(loc) = &rvu.u_has_4k_mask { gl.uniform_1_f32(Some(loc), if has_4k { 1.0 } else { 0.0 }); }
-                if let Some(loc) = &rvu.u_fog_enabled { gl.uniform_1_f32(Some(loc), if opts.fog_enabled { 1.0 } else { 0.0 }); }
-                if let Some(loc) = &rvu.u_suez_open { gl.uniform_1_i32(Some(loc), opts.suez_open as i32); }
-                if let Some(loc) = &rvu.u_panama_open { gl.uniform_1_i32(Some(loc), opts.panama_open as i32); }
+            let mut view = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+            if opts.show_rivers {
+                let river_hw = river_half_width(alt);
                 // Subtle orbital decluttering for minor rank-2 tributaries while keeping major rivers bold.
                 let trib_fade = 0.62 + 0.38 * (1.0 - smoothstep(1.05, 2.35, alt));
-                if let Some(loc) = &rvu.u_tributary_fade { gl.uniform_1_f32(Some(loc), trib_fade); }
+                for p in &self.river_programs {
+                    gl.use_program(Some(p.program));
+                    gl.uniform_matrix_4_f32_slice(p.u_vp.as_ref(), false, vp.as_ref());
+                    gl.uniform_3_f32(p.u_eye.as_ref(), eye.x, eye.y, eye.z);
+                    gl.uniform_3_f32(p.u_sun.as_ref(), sun_dir.x, sun_dir.y, sun_dir.z);
+                    gl.uniform_1_f32(p.u_half_width.as_ref(), river_hw);
+                    gl.uniform_1_f32(p.u_has_4k_mask.as_ref(), if has_4k { 1.0 } else { 0.0 });
+                    gl.uniform_1_f32(p.u_fog_enabled.as_ref(), if opts.fog_enabled { 1.0 } else { 0.0 });
+                    gl.uniform_1_i32(p.u_suez_open.as_ref(), opts.suez_open as i32);
+                    gl.uniform_1_i32(p.u_panama_open.as_ref(), opts.panama_open as i32);
+                    gl.uniform_1_f32(p.u_tributary_fade.as_ref(), trib_fade);
+                }
+                let px = 2.0 * alt * (0.5 * camera.fov_y).tan() / view[3].max(1) as f32;
+                let runs = self.rivers.visible(&cull, px, river_hw);
+                gl.bind_vertex_array(Some(self.rivers.vao));
                 // Pass 0: unified dark riverbank casing; Pass 1: luminous water channel on top
                 // so every confluence merges liquid-to-liquid with an unbroken bank outline.
                 for pass in 0..2 {
-                    if let Some(loc) = &rvu.u_pass { gl.uniform_1_i32(Some(loc), pass); }
-                    self.rivers.draw(gl);
+                    for (shore, ranges) in &runs {
+                        let p = &self.river_programs[*shore as usize];
+                        gl.use_program(Some(p.program));
+                        gl.uniform_1_i32(p.u_pass.as_ref(), pass);
+                        draw_index_ranges(gl, ranges);
+                    }
                 }
             }
 
@@ -1001,16 +1484,17 @@ impl ContinuumGlobeRenderer {
                 if let Some(loc) = &lu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
                 if let Some(loc) = &lu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
                 if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
+                gl.uniform_2_f32(lu.u_viewport.as_ref(), view[2] as f32, view[3] as f32);
                 if opts.show_coasts {
                     // The 4K mask draws its own crisp coast: fade the simplified
                     // vector coastline as the camera closes in.
                     let coast_mul = if has_4k { 0.12 + 0.88 * smoothstep(0.12, 0.60, alt) } else { 1.0 };
                     if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), coast_mul); }
-                    self.coasts.draw(gl);
+                    self.coasts.draw(gl, &cull);
                     if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
                 }
                 if opts.show_borders {
-                    self.borders.draw(gl);
+                    self.borders.draw(gl, &cull);
                 }
             }
 
@@ -1363,8 +1847,8 @@ fn near_world_water(world: &ContinuumWorld, dir: Vec3) -> bool {
 }
 
 /// Build smooth, mitered, round-capped indexed river ribbons sorted from minor
-/// tributaries up to major trunks.
-fn build_river_ribbons(grid: &RadiusGrid, world: &ContinuumWorld) -> (Vec<RiverVertex>, Vec<u32>) {
+/// tributaries up to major trunks, at every level of detail.
+fn build_river_ribbons(grid: &RadiusGrid, world: &ContinuumWorld, visual: Option<&VisualAtlas>) -> RiverMesh {
     // 1. Convert polylines to 3D chains, splitting at antimeridian jumps.
     let mut raw_chains: Vec<(u8, Vec<Vec3>)> = Vec::with_capacity(world.overlays.rivers.len());
     for line in &world.overlays.rivers {
@@ -1429,6 +1913,8 @@ fn build_river_ribbons(grid: &RadiusGrid, world: &ContinuumWorld) -> (Vec<RiverV
     let mut verts: Vec<RiverVertex> = Vec::with_capacity(180_000);
     let mut indices: Vec<u32> = Vec::with_capacity(540_000);
     let lift = 0.0015_f32;
+    // `(rank, near shore, chunk)` of every chunk, per level of detail.
+    let mut runs: [Vec<(u8, bool, Chunk)>; RIVER_LOD_TOL.len()] = Default::default();
 
     for (ci, (rank, pts)) in chains.iter().enumerate() {
         let start_kind = if near_world_water(world, pts[0]) {
@@ -1476,9 +1962,19 @@ fn build_river_ribbons(grid: &RadiusGrid, world: &ContinuumWorld) -> (Vec<RiverV
             }
         };
 
-        let mut positions = Vec::with_capacity(n);
+        let widths: Vec<f32> = along
+            .iter()
+            .map(|&a| base_width * end_taper(a, start_kind) * end_taper(total - a, end_kind))
+            .collect();
+        let positions: Vec<Vec3> = dense.iter().map(|&d| d * (grid.mesh_radius(d) + lift)).collect();
+        let mut us: Vec<f32> = Vec::with_capacity(n);
+        for &d in &dense {
+            let (lat, lon) = unit_to_latlon(d);
+            let u = latlon_to_uv(lat, lon).0;
+            us.push(us.last().map_or(u, |&prev| u + (prev - u).round()));
+        }
+        let inland: Vec<bool> = dense.iter().map(|&d| visual.is_some_and(|a| a.is_inland(d, RIVER_INLAND_TEXELS))).collect();
         let mut miters = Vec::with_capacity(n);
-        let mut widths = Vec::with_capacity(n);
         let mut end_tan_start = Vec3::ZERO;
         let mut end_tan_finish = Vec3::ZERO;
 
@@ -1520,70 +2016,113 @@ fn build_river_ribbons(grid: &RadiusGrid, world: &ContinuumWorld) -> (Vec<RiverV
             if i == n - 1 {
                 end_tan_finish = t_in;
             }
-            let w = base_width
-                * end_taper(along[i], start_kind)
-                * end_taper(total - along[i], end_kind);
-            positions.push(d * (grid.mesh_radius(d) + lift));
             miters.push(miter);
-            widths.push(w);
         }
 
-        let base_idx = verts.len() as u32;
-        // Start semicircular cap row (cap = -1).
-        let (p0, m0, w0) = (positions[0], miters[0], widths[0]);
-        verts.push(RiverVertex {
-            pos: p0.to_array(),
-            side: ((-m0 - end_tan_start) * w0).to_array(),
-            attr: [-1.0, -1.0, rank_norm, 0.0],
-        });
-        verts.push(RiverVertex {
-            pos: p0.to_array(),
-            side: ((m0 - end_tan_start) * w0).to_array(),
-            attr: [1.0, -1.0, rank_norm, 0.0],
-        });
+        for (lod, &tol) in RIVER_LOD_TOL.iter().enumerate() {
+            // Judge the outline at the width it has when this level comes into use.
+            let hw = river_half_width(tol / (RIVER_LOD_PX * 4.0e-4));
+            let banks: Vec<[Vec3; 2]> = (0..n)
+                .map(|i| {
+                    let side = miters[i] * (widths[i] * hw);
+                    [positions[i] - side, positions[i] + side]
+                })
+                .collect();
+            let rows = simplify_ribbon(&banks, tol);
+            let place = |k: usize| us[rows[k]];
+            let (first_place, last_place) = (place(0), place(rows.len() - 1));
 
-        // Ribbon body rows (cap = 0).
-        for i in 0..n {
-            let p = positions[i].to_array();
-            let svec = miters[i] * widths[i];
-            let akm = along[i] / 1000.0;
+            let base_idx = verts.len() as u32;
+            // Start semicircular cap row (cap = -1).
+            let (p0, m0, w0) = (positions[0], miters[0], widths[0]);
             verts.push(RiverVertex {
-                pos: p,
-                side: (-svec).to_array(),
-                attr: [-1.0, 0.0, rank_norm, akm],
+                pos: p0.to_array(),
+                side: ((-m0 - end_tan_start) * w0).to_array(),
+                attr: [-1.0, -1.0, rank_norm, first_place],
             });
             verts.push(RiverVertex {
-                pos: p,
-                side: svec.to_array(),
-                attr: [1.0, 0.0, rank_norm, akm],
+                pos: p0.to_array(),
+                side: ((m0 - end_tan_start) * w0).to_array(),
+                attr: [1.0, -1.0, rank_norm, first_place],
             });
-        }
 
-        // End semicircular cap row (cap = +1).
-        let (pn, mn, wn) = (positions[n - 1], miters[n - 1], widths[n - 1]);
-        let akm_end = total / 1000.0;
-        verts.push(RiverVertex {
-            pos: pn.to_array(),
-            side: ((-mn + end_tan_finish) * wn).to_array(),
-            attr: [-1.0, 1.0, rank_norm, akm_end],
-        });
-        verts.push(RiverVertex {
-            pos: pn.to_array(),
-            side: ((mn + end_tan_finish) * wn).to_array(),
-            attr: [1.0, 1.0, rank_norm, akm_end],
-        });
+            // Ribbon body rows (cap = 0).
+            for (k, &i) in rows.iter().enumerate() {
+                let p = positions[i].to_array();
+                let svec = miters[i] * widths[i];
+                let at = place(k);
+                verts.push(RiverVertex {
+                    pos: p,
+                    side: (-svec).to_array(),
+                    attr: [-1.0, 0.0, rank_norm, at],
+                });
+                verts.push(RiverVertex {
+                    pos: p,
+                    side: svec.to_array(),
+                    attr: [1.0, 0.0, rank_norm, at],
+                });
+            }
 
-        // Total rows = n + 2 (start cap + n body rows + end cap) -> n + 1 quads.
-        let total_rows = n + 2;
-        for r in 0..total_rows - 1 {
-            let a0 = base_idx + (r * 2) as u32;
-            let a1 = a0 + 1;
-            let b0 = a0 + 2;
-            let b1 = a0 + 3;
-            indices.extend_from_slice(&[a0, a1, b0, b0, a1, b1]);
+            // End semicircular cap row (cap = +1).
+            let (pn, mn, wn) = (positions[n - 1], miters[n - 1], widths[n - 1]);
+            verts.push(RiverVertex {
+                pos: pn.to_array(),
+                side: ((-mn + end_tan_finish) * wn).to_array(),
+                attr: [-1.0, 1.0, rank_norm, last_place],
+            });
+            verts.push(RiverVertex {
+                pos: pn.to_array(),
+                side: ((mn + end_tan_finish) * wn).to_array(),
+                attr: [1.0, 1.0, rank_norm, last_place],
+            });
+
+            // Start cap + body rows + end cap -> one quad between each pair.
+            let quads = rows.len() + 1;
+            let near_shore = |q: usize| {
+                let (a, b) = (rows[q.saturating_sub(1)], rows[q.min(rows.len() - 1)]);
+                !inland[a..=b].iter().all(|&x| x)
+            };
+            let mut first = 0;
+            while first < quads {
+                let shore = near_shore(first);
+                let start = indices.len();
+                let limit = (first + RIVER_CHUNK_QUADS).min(quads);
+                while first < limit && near_shore(first) == shore {
+                    let a0 = base_idx + (first * 2) as u32;
+                    let (a1, b0, b1) = (a0 + 1, a0 + 2, a0 + 3);
+                    indices.extend_from_slice(&[a0, a1, b0, b0, a1, b1]);
+                    first += 1;
+                }
+                let bounds = indices[start..].iter().map(|&i| Vec3::from_array(verts[i as usize].pos));
+                runs[lod].push((*rank, shore, Chunk::new(start, indices.len() - start, bounds)));
+            }
         }
     }
-    (verts, indices)
+
+    // 5. Within each rank and program, order the chunks so every part of the globe is contiguous.
+    let mut sorted: Vec<u32> = Vec::with_capacity(indices.len());
+    let lods = runs.map(|mut list| {
+        list.sort_by_cached_key(|(rank, shore, c)| (*rank, *shore, c.locality_key()));
+        list.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+            .map(|run| RiverRun {
+                shore: run[0].1,
+                chunks: run
+                    .iter()
+                    .map(|(_, _, c)| {
+                        let start = sorted.len() as i32;
+                        sorted.extend_from_slice(&indices[c.start as usize..(c.start + c.count) as usize]);
+                        Chunk { start, ..*c }
+                    })
+                    .collect(),
+            })
+            .collect()
+    });
+    RiverMesh { verts, indices: sorted, lods }
+}
+
+/// Sublinear altitude curve: refined from orbit, crisp regionally, gently wider close-up.
+fn river_half_width(alt: f32) -> f32 {
+    0.00180 * alt.powf(0.75)
 }
 
 // ---------------------------------------------------------------------------
@@ -1617,6 +2156,160 @@ void main() {
 }
 "#;
 
+/// Copy the finished globe into the window pixel for pixel, averaging its samples.
+const COMPOSITE_FRAG_SHADER: &str = r#"#version 330 core
+uniform ivec2 u_origin;
+uniform int u_samples;
+out vec4 f_color;
+
+#ifdef MULTISAMPLED
+uniform sampler2DMS u_globe;
+#else
+uniform sampler2D u_globe;
+#endif
+
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy) - u_origin;
+#ifdef MULTISAMPLED
+    at = min(at, textureSize(u_globe) - 1);
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < u_samples; ++i) sum += texelFetch(u_globe, at, i);
+    f_color = sum / float(u_samples);
+#else
+    ivec2 last = textureSize(u_globe, 0) - 1;
+    f_color = texelFetch(u_globe, min(at, last), 0);
+    float a = f_color.a;
+    vec4 beside = vec4(texelFetch(u_globe, clamp(at + ivec2(-1, 0), ivec2(0), last), 0).a,
+                       texelFetch(u_globe, clamp(at + ivec2(1, 0), ivec2(0), last), 0).a,
+                       texelFetch(u_globe, clamp(at + ivec2(0, -1), ivec2(0), last), 0).a,
+                       texelFetch(u_globe, clamp(at + ivec2(0, 1), ivec2(0), last), 0).a);
+    if (all(lessThan(abs(beside - a), vec4(0.5)))) return;
+
+    // The globe's outline, the one hard edge in the image. Fit a straight edge to
+    // the 5x5 neighbourhood and use the share of this pixel that lies inside it.
+    vec4 sum = vec4(0.0);
+    vec2 toward = vec2(0.0);
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            vec4 c = texelFetch(u_globe, clamp(at + ivec2(x, y), ivec2(0), last), 0);
+            sum += c;
+            toward += c.a * vec2(x, y);
+        }
+    }
+    vec2 n = abs(toward) / max(length(toward), 1e-4);
+    float inside = (sum.a / 25.0 - 0.5) * 5.0 * max(n.x, n.y);
+    vec4 edge = sum / max(sum.a, 1e-4);
+    f_color = (a > 0.5 ? f_color / a : edge) * clamp(0.5 + inside, 0.0, 1.0);
+#endif
+}
+"#;
+
+/// One quad per activity tile near the camera, idle ones included so that nothing
+/// has to be cleared; the rest collapse outside the clip volume and are never sampled.
+const WASH_VERT_SHADER: &str = r#"#version 330 core
+uniform usampler2D u_act;
+uniform vec4 u_cap;            // centre of the visible cap, cosine of its radius
+flat out uint v_act;
+
+const float PI = 3.14159265358979;
+
+void main() {
+    ivec2 tiles = textureSize(u_act, 0);
+    ivec2 t = ivec2(gl_InstanceID % tiles.x, gl_InstanceID / tiles.x);
+    v_act = texelFetch(u_act, t, 0).r & 3u;
+    vec2 mid = (vec2(t) + 0.5) / vec2(tiles);
+    float lon = (mid.x * 2.0 - 1.0) * PI;
+    float lat = (0.5 - mid.y) * PI;
+    vec3 dir = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+    vec2 corner = vec2(t + ivec2(gl_VertexID & 1, gl_VertexID >> 1));
+    gl_Position = dot(dir, u_cap.xyz) < u_cap.w
+        ? vec4(2.0, 2.0, 2.0, 1.0)
+        : vec4(corner / vec2(tiles) * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+/// Merge each `2x2` quad of sparse top-4 cells into a [`WashTarget`] texel.
+const WASH_FRAG_SHADER: &str = r#"#version 330 core
+uniform usampler2D u_land_ids;
+uniform sampler2D u_land_vals;
+uniform usampler2D u_sea_ids;
+uniform sampler2D u_sea_vals;
+uniform vec3 u_polity_colors[64];
+flat in uint v_act;
+
+layout(location = 0) out vec4 o_land_wash;
+layout(location = 1) out vec4 o_land_top1;
+layout(location = 2) out vec4 o_land_top2;
+layout(location = 3) out vec4 o_sea_wash;
+layout(location = 4) out vec4 o_sea_top1;
+layout(location = 5) out vec4 o_sea_top2;
+
+const float FIELD_MAX = 1.5;
+const uint EMPTY_ID = 255u;
+
+vec3 color_of(uint id) { return u_polity_colors[min(id, 63u)]; }
+
+void blend_quad(usampler2D ids, sampler2D vals, out vec4 o_wash, out vec4 o_top1, out vec4 o_top2) {
+    o_wash = vec4(0.0);
+    o_top1 = vec4(0.0);
+    o_top2 = vec4(0.0);
+
+    ivec2 size = textureSize(vals, 0);
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    int x1 = c.x + 1 == size.x ? 0 : c.x + 1;
+    int y1 = min(c.y + 1, size.y - 1);
+    vec4 v0 = texelFetch(vals, c, 0);
+    vec4 v1 = texelFetch(vals, ivec2(x1, c.y), 0);
+    vec4 v2 = texelFetch(vals, ivec2(c.x, y1), 0);
+    vec4 v3 = texelFetch(vals, ivec2(x1, y1), 0);
+    if (max(max(v0.x, v1.x), max(v2.x, v3.x)) <= 0.0) return;
+    uvec4 i0 = texelFetch(ids, c, 0);
+    uvec4 i1 = texelFetch(ids, ivec2(x1, c.y), 0);
+    uvec4 i2 = texelFetch(ids, ivec2(c.x, y1), 0);
+    uvec4 i3 = texelFetch(ids, ivec2(x1, y1), 0);
+
+    float total = v0.x + v0.y + v0.z + v0.w;
+    if (total > 0.0) {
+        vec3 col = color_of(i0.x) * v0.x + color_of(i0.y) * v0.y + color_of(i0.z) * v0.z + color_of(i0.w) * v0.w;
+        o_wash = vec4(col, total) * FIELD_MAX;
+    }
+
+    // The two polities with the most influence over the quad, from each corner's top two.
+    uvec4 lead = uvec4(i0.x, i1.x, i2.x, i3.x);
+    uvec4 next = uvec4(i0.y, i1.y, i2.y, i3.y);
+    float s1 = 0.0;
+    float s2 = 0.0;
+    uint id1 = EMPTY_ID;
+    uint id2 = EMPTY_ID;
+    for (int k = 0; k < 8; ++k) {
+        uint id = k < 4 ? lead.x : next.x;
+        if (k < 4) lead = lead.yzwx; else next = next.yzwx;
+        if (id >= EMPTY_ID || id == id1 || id == id2) continue;
+        uvec4 want = uvec4(id);
+        vec4 corners = vec4(dot(vec4(equal(i0, want)), v0), dot(vec4(equal(i1, want)), v1),
+                            dot(vec4(equal(i2, want)), v2), dot(vec4(equal(i3, want)), v3));
+        float s = dot(corners, vec4(1.0));
+        if (s > s1) {
+            o_top2 = o_top1; s2 = s1; id2 = id1;
+            o_top1 = corners; s1 = s; id1 = id;
+        } else if (s > s2) {
+            o_top2 = corners; s2 = s; id2 = id;
+        }
+    }
+}
+
+void main() {
+    o_land_wash = vec4(0.0);
+    o_land_top1 = vec4(0.0);
+    o_land_top2 = vec4(0.0);
+    o_sea_wash = vec4(0.0);
+    o_sea_top1 = vec4(0.0);
+    o_sea_top2 = vec4(0.0);
+    if ((v_act & 1u) != 0u) blend_quad(u_land_ids, u_land_vals, o_land_wash, o_land_top1, o_land_top2);
+    if ((v_act & 2u) != 0u) blend_quad(u_sea_ids, u_sea_vals, o_sea_wash, o_sea_top1, o_sea_top2);
+}
+"#;
+
 const GLOBE_FRAG_SHADER: &str = r#"#version 330 core
 in vec2 v_uv;
 in vec3 v_unit_pos;
@@ -1628,15 +2321,20 @@ uniform sampler2D u_meta;
 uniform sampler2D u_albedo;
 uniform usampler2D u_land_ids;
 uniform sampler2D u_land_vals;
-uniform usampler2D u_sea_ids;
-uniform sampler2D u_sea_vals;
+// Pre-blended influence (see `WashTarget`) and the land / water class of each quad.
+uniform sampler2D u_land_wash;
+uniform sampler2D u_land_top1;
+uniform sampler2D u_land_top2;
+uniform sampler2D u_sea_wash;
+uniform sampler2D u_sea_top1;
+uniform sampler2D u_sea_top2;
+uniform sampler2D u_quad_land;
 uniform sampler2D u_vision;
 // Static sim terrain (0.25 deg): R elev/6000, G arability (0..1), B land_cond, A ruggedness.
 uniform sampler2D u_terrain;
 
 uniform vec3 u_eye;
 uniform vec3 u_sun;
-uniform vec3 u_polity_colors[64];
 uniform float u_land_alpha;
 uniform float u_sea_overlay_alpha;
 uniform float u_time;
@@ -1652,94 +2350,65 @@ uniform float u_relief_exag;
 out vec4 f_color;
 
 const float PI = 3.14159265358979;
-const uint EMPTY_ID = 255u;
+const float WASH_MAX = 1.5;
 
-float height_m(vec2 uv) {
-    return max(texture(u_elev, uv).r * 6000.0, 0.0);
+float height_m(vec2 uv, float lod) {
+    return max(textureLod(u_elev, uv, lod).r * 6000.0, 0.0);
 }
 
-// Sparse top-4 manual 2x2 bilinear sampling keyed by `polity_id`, with
-// coast-masked renormalization when the 4K visual atlas is active.
-void sample_sparse_field(
+// Bilinear influence at `uv`: total, blended colour, and the two strongest
+// polities. With the 4K visual atlas, cells across the coast are masked out and
+// the rest renormalized, so washes hug the shoreline.
+void sample_wash(
     vec2 uv,
     bool want_land,
     bool mask_coast,
-    usampler2D id_tex,
-    sampler2D val_tex,
+    sampler2D wash_tex,
+    sampler2D top1_tex,
+    sampler2D top2_tex,
     out float sum_v,
     out vec3 col,
     out float m1,
     out float m2
 ) {
-    ivec2 size = textureSize(id_tex, 0);
+    const ivec2 size = ivec2(1440, 720);
     vec2 f = uv * vec2(size) - 0.5;
     vec2 fl = floor(f);
     vec2 t = f - fl;
-    ivec2 i0 = ivec2(fl);
+    ivec2 q = ivec2(fl);
+    if (q.y < 0) { q.y = 0; t.y = 0.0; }
+    q.y = min(q.y, size.y - 1);
+    q.x = (q.x + size.x) % size.x;
 
-    ivec2 cc[4];
-    float bw[4];
-    float cm[4];
-    float w_mask = 0.0;
-    for (int k = 0; k < 4; ++k) {
-        ivec2 o = ivec2(k & 1, k >> 1);
-        ivec2 c = ivec2(((i0.x + o.x) % size.x + size.x) % size.x, clamp(i0.y + o.y, 0, size.y - 1));
-        float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
-        cc[k] = c;
-        bw[k] = w;
-        if (mask_coast) {
-            int cls = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
-            float is_land = (cls == 0 || cls >= 5) ? 1.0 : 0.0;
-            float m = want_land ? is_land : (1.0 - is_land);
-            cm[k] = m;
-            w_mask += w * m;
-        } else {
-            cm[k] = 1.0;
-        }
+    vec4 w = vec4((1.0 - t.x) * (1.0 - t.y), t.x * (1.0 - t.y), (1.0 - t.x) * t.y, t.x * t.y);
+    vec4 s;
+    vec4 cm = vec4(1.0);
+    if (mask_coast) {
+        vec4 land = texelFetch(u_quad_land, q, 0);
+        cm = want_land ? land : 1.0 - land;
     }
-    float km = mask_coast ? smoothstep(0.0, 0.2, w_mask) : 0.0;
-    float inv_wm = 1.0 / max(w_mask, 1e-4);
-
-    uint aid[8];
-    float aval[8];
-    int an = 0;
-    for (int k = 0; k < 4; ++k) {
-        float ew = mix(bw[k], bw[k] * cm[k] * inv_wm, km);
-        if (ew <= 1e-6) continue;
-        vec4 vs = texelFetch(val_tex, cc[k], 0) * 1.5;
-        if (vs.x <= 0.0) continue;
-        uvec4 is_ = texelFetch(id_tex, cc[k], 0);
-        for (int s = 0; s < 4; ++s) {
-            float v = vs[s];
-            uint id = is_[s];
-            if (v <= 0.0 || id >= EMPTY_ID) break;
-            float contrib = ew * v;
-            int found = -1;
-            for (int j = 0; j < an; ++j) {
-                if (aid[j] == id) { found = j; break; }
-            }
-            if (found >= 0) {
-                aval[found] += contrib;
-            } else if (an < 8) {
-                aid[an] = id;
-                aval[an] = contrib;
-                an += 1;
-            }
-        }
+    if (dot(cm, vec4(1.0)) > 3.5) {
+        s = textureLod(wash_tex, uv, 0.0);
+    } else {
+        float w_mask = dot(w, cm);
+        w = mix(w, w * cm / max(w_mask, 1e-4), smoothstep(0.0, 0.2, w_mask));
+        int x1 = q.x + 1 == size.x ? 0 : q.x + 1;
+        int y1 = min(q.y + 1, size.y - 1);
+        s = w.x * texelFetch(wash_tex, q, 0)
+          + w.y * texelFetch(wash_tex, ivec2(x1, q.y), 0)
+          + w.z * texelFetch(wash_tex, ivec2(q.x, y1), 0)
+          + w.w * texelFetch(wash_tex, ivec2(x1, y1), 0);
     }
-
-    sum_v = 0.0;
+    sum_v = s.a;
     col = vec3(0.0);
     m1 = 0.0;
     m2 = 0.0;
-    for (int j = 0; j < an; ++j) {
-        float x = max(aval[j], 0.0);
-        sum_v += x;
-        col += u_polity_colors[min(aid[j], 63u)] * x;
-        if (x > m1) { m2 = m1; m1 = x; }
-        else if (x > m2) { m2 = x; }
-    }
-    col = sum_v > 1e-5 ? col / sum_v : vec3(0.0);
+    if (sum_v <= 1e-3) return;
+    col = s.rgb / s.a;
+    float a = dot(texelFetch(top1_tex, q, 0), w) * WASH_MAX;
+    float b = dot(texelFetch(top2_tex, q, 0), w) * WASH_MAX;
+    m1 = max(a, b);
+    m2 = min(a, b);
 }
 
 // Bilinearly sample one polity's land influence for the arability founding-zone highlight.
@@ -1838,28 +2507,29 @@ void main() {
     // ---- Sobel heightfield normal in the local tangent frame ----
     // Step = on-screen texel footprint (>= 1 texel), so the mipmapped 4K
     // relief keeps the same contrast zoomed out and turns razor-sharp up close.
-    float step_tx = clamp(foot, 1.0, 8.0);
-    vec2 ts = step_tx / tex_size;
-    float h00 = height_m(v_uv + ts * vec2(-1.0, -1.0));
-    float h10 = height_m(v_uv + ts * vec2( 0.0, -1.0));
-    float h20 = height_m(v_uv + ts * vec2( 1.0, -1.0));
-    float h01 = height_m(v_uv + ts * vec2(-1.0,  0.0));
-    float h21 = height_m(v_uv + ts * vec2( 1.0,  0.0));
-    float h02 = height_m(v_uv + ts * vec2(-1.0,  1.0));
-    float h12 = height_m(v_uv + ts * vec2( 0.0,  1.0));
-    float h22 = height_m(v_uv + ts * vec2( 1.0,  1.0));
-    float dh_du = ((h20 + 2.0 * h21 + h22) - (h00 + 2.0 * h01 + h02)) / 8.0;   // per texel east
-    float dh_dv = ((h02 + 2.0 * h12 + h22) - (h00 + 2.0 * h10 + h20)) / 8.0;   // per texel south
-
-    float lat = 0.5 * PI - v_uv.y * PI;
-    float lon = v_uv.x * 2.0 * PI - PI;
-    vec3 east = vec3(cos(lon), 0.0, -sin(lon));
+    vec3 east = normalize(vec3(up.z, 0.0, -up.x));
     vec3 north = cross(up, east);
-    float texel_m = step_tx * 6371000.0 * PI / tex_size.y;
-    float exag = u_relief_exag;
-    float slope_e = exag * dh_du / (texel_m * max(cos(lat), 0.15));
-    float slope_n = -exag * dh_dv / texel_m;
-    vec3 N = normalize(mix(up - slope_e * east - slope_n * north, up, water_f));
+    vec3 N = up;
+    if (water_f < 1.0) {
+        float step_tx = clamp(foot, 1.0, 8.0);
+        vec2 ts = step_tx / tex_size;
+        float lod = log2(max(foot, 1.0));
+        float h00 = height_m(v_uv + ts * vec2(-1.0, -1.0), lod);
+        float h10 = height_m(v_uv + ts * vec2( 0.0, -1.0), lod);
+        float h20 = height_m(v_uv + ts * vec2( 1.0, -1.0), lod);
+        float h01 = height_m(v_uv + ts * vec2(-1.0,  0.0), lod);
+        float h21 = height_m(v_uv + ts * vec2( 1.0,  0.0), lod);
+        float h02 = height_m(v_uv + ts * vec2(-1.0,  1.0), lod);
+        float h12 = height_m(v_uv + ts * vec2( 0.0,  1.0), lod);
+        float h22 = height_m(v_uv + ts * vec2( 1.0,  1.0), lod);
+        float dh_du = ((h20 + 2.0 * h21 + h22) - (h00 + 2.0 * h01 + h02)) / 8.0;   // per texel east
+        float dh_dv = ((h02 + 2.0 * h12 + h22) - (h00 + 2.0 * h10 + h20)) / 8.0;   // per texel south
+
+        float texel_m = step_tx * 6371000.0 * PI / tex_size.y;
+        float slope_e = u_relief_exag * dh_du / (texel_m * max(length(up.xz), 0.15));
+        float slope_n = -u_relief_exag * dh_dv / texel_m;
+        N = normalize(mix(up - slope_e * east - slope_n * north, up, water_f));
+    }
 
     // ---- Physical base: albedo, sun + cartographic NW hillshade ----
     float ndl = max(dot(N, L), 0.0);
@@ -1886,7 +2556,7 @@ void main() {
     if (eff_land_alpha > 0.0 && land_mask > 0.0) {
         float sumL, m1, m2;
         vec3 pcol;
-        sample_sparse_field(v_uv, true, hi_res, u_land_ids, u_land_vals, sumL, pcol, m1, m2);
+        sample_wash(v_uv, true, hi_res, u_land_wash, u_land_top1, u_land_top2, sumL, pcol, m1, m2);
         if (sumL > 1e-3) {
             float wash = smoothstep(0.02, 0.75, sumL) * eff_land_alpha * land_mask;
             vec3 lit_pol = pcol * (0.50 + 0.55 * light);
@@ -1936,7 +2606,7 @@ void main() {
     if (sea_px && sea_alpha > 0.0) {
         float sumS, s1, s2;
         vec3 scol;
-        sample_sparse_field(v_uv, false, hi_res, u_sea_ids, u_sea_vals, sumS, scol, s1, s2);
+        sample_wash(v_uv, false, hi_res, u_sea_wash, u_sea_top1, u_sea_top2, sumS, scol, s1, s2);
         if (sumS > 1e-3) {
             float a = smoothstep(0.02, 0.6, sumS) * sea_alpha * hi_sea;
             float flow = 0.5 + 0.5 * sin(u_time * 1.3 + (v_uv.x * 900.0 + v_uv.y * 450.0) + s1 * 4.0);
@@ -1971,152 +2641,166 @@ void main() {
 "#;
 
 const LINE_VERT_SHADER: &str = r#"#version 330 core
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec4 a_color;
+layout(location = 0) in vec3 a_pos0;
+layout(location = 1) in vec4 a_color0;
+layout(location = 2) in vec3 a_pos1;
+layout(location = 3) in vec4 a_color1;
 uniform mat4 u_vp;
 uniform vec3 u_eye;
+uniform vec2 u_viewport;       // pixels
 uniform float u_alpha_mul;
 out vec4 v_color;
+noperspective out float v_off; // pixels from the centre line
+
 void main() {
+    bool far_end = gl_VertexID >= 2;
+    vec3 pos = far_end ? a_pos1 : a_pos0;
+    vec4 color = far_end ? a_color1 : a_color0;
     // Fade lines on the limb so they never shimmer against the horizon.
-    float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
-    v_color = vec4(a_color.rgb, a_color.a * u_alpha_mul * smoothstep(0.0, 0.25, facing));
-    gl_Position = u_vp * vec4(a_pos, 1.0);
+    float facing = dot(normalize(pos), normalize(u_eye - pos));
+    v_color = vec4(color.rgb, color.a * u_alpha_mul * smoothstep(0.0, 0.25, facing));
+
+    vec4 c0 = u_vp * vec4(a_pos0, 1.0);
+    vec4 c1 = u_vp * vec4(a_pos1, 1.0);
+    vec2 along = (c1.xy / c1.w - c0.xy / c0.w) * u_viewport;
+    vec2 n = dot(along, along) > 0.0 ? normalize(vec2(-along.y, along.x)) : vec2(0.0);
+    v_off = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
+    gl_Position = far_end ? c1 : c0;
+    gl_Position.xy += n * v_off * 2.0 / u_viewport * gl_Position.w;
 }
 "#;
 
 const LINE_FRAG_SHADER: &str = r#"#version 330 core
 in vec4 v_color;
+noperspective in float v_off;
 out vec4 f_color;
-void main() { f_color = v_color; }
+// How much of the pixel a one-pixel-wide line at this distance covers.
+void main() { f_color = vec4(v_color.rgb, v_color.a * max(1.0 - abs(v_off), 0.0)); }
 "#;
 
+/// Light, fog and colour vary over hundreds of kilometres, so they are worked out
+/// per vertex: the ribbons are mostly tiny triangles, and doing that work per
+/// pixel used to cost more than the globe itself.
 const RIVER_VERT_SHADER: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_side;
-layout(location = 2) in vec4 a_attr;   // edge (-1..+1), cap (-1..+1), rank_norm (0..1), along_km/1000
+layout(location = 2) in vec4 a_attr;   // edge (-1..+1), cap (-1..+1), rank_norm (0..1), unwrapped u
 
 uniform mat4 u_vp;
 uniform vec3 u_eye;
+uniform vec3 u_sun;
 uniform float u_half_width;
-
-out vec3 v_world_pos;
-out vec3 v_unit_pos;
-out float v_edge;
-out float v_cap;
-out float v_rank;
-out float v_limb;
-
-void main() {
-    vec3 p = a_pos + a_side * u_half_width;
-    float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
-    v_world_pos = p;
-    v_unit_pos = normalize(p);
-    v_edge = a_attr.x;
-    v_cap = a_attr.y;
-    v_rank = a_attr.z;
-    v_limb = smoothstep(0.0, 0.24, facing);
-    gl_Position = u_vp * vec4(p, 1.0);
-}
-"#;
-
-const RIVER_FRAG_SHADER: &str = r#"#version 330 core
-in vec3 v_world_pos;
-in vec3 v_unit_pos;
-in float v_edge;
-in float v_cap;
-in float v_rank;
-in float v_limb;
-
-uniform sampler2D u_meta;
-uniform sampler2D u_albedo;
+uniform float u_fog_enabled;
+uniform float u_tributary_fade;
+uniform int u_pass;          // 0 = dark riverbank casing, 1 = luminous water channel
 uniform sampler2D u_vision;
 
-uniform vec3 u_eye;
-uniform vec3 u_sun;
-uniform int u_pass;          // 0 = dark riverbank casing, 1 = luminous water channel
-uniform float u_has_4k_mask;
-uniform float u_fog_enabled;
-uniform int u_suez_open;
-uniform int u_panama_open;
-uniform float u_tributary_fade;
-
-out vec4 f_color;
+out vec2 v_shape;       // edge, cap
+#ifdef SHORE
+out vec2 v_uv;
+#endif
+flat out float v_alpha;
+flat out float v_core_r;
+// Colour = base + bank-to-thalweg shading + sun glint.
+flat out vec3 v_base;
+flat out vec3 v_core;
+flat out vec3 v_glint;
 
 const float PI = 3.14159265358979;
 const float TAU = 6.28318530717959;
 
 void main() {
-    float d = length(vec2(v_edge, v_cap));
-    float aa = max(fwidth(d), 0.055);
-    float core_r = mix(0.62, 0.72, v_rank);
+    vec3 p = a_pos + a_side * u_half_width;
+    vec3 up = normalize(p);
+    float rank = a_attr.z;
+    v_shape = a_attr.xy;
+    v_core_r = mix(0.62, 0.72, rank);
 
-    float shape_mask = (u_pass == 0)
-        ? (1.0 - smoothstep(0.95 - aa, 1.0 + aa, d))
-        : (1.0 - smoothstep(core_r - aa, core_r + aa, d));
-    if (shape_mask <= 0.002) discard;
-
-    // Exact spherical UV in fragment shader (no antimeridian seam interpolation artifacts).
-    vec3 up = normalize(v_unit_pos);
-    float lat = asin(clamp(up.y, -1.0, 1.0));
-    float lon = atan(up.x, up.z);
-    vec2 uv = vec2(lon / TAU + 0.5, 0.5 - lat / PI);
-
-    // Mask cleanly at the 4K land/lake/ocean shoreline so river mouths dissolve
-    // into seas and lakes (and lake centerlines never streak across open lakes).
-    float land_mask;
-    if (u_has_4k_mask > 0.5) {
-        float cov = textureLod(u_albedo, uv, 0.0).a;
-        land_mask = smoothstep(0.08, 0.44, cov);
-    } else {
-        int wc = int(textureLod(u_meta, uv, 0.0).r * 255.0 + 0.5);
-        bool open_canal = (wc == 5 && u_suez_open != 0) || (wc == 6 && u_panama_open != 0);
-        land_mask = (wc == 0 || ((wc == 5 || wc == 6) && !open_canal)) ? 1.0 : 0.0;
-    }
-    if (land_mask <= 0.005) discard;
+    float u = atan(up.x, up.z) / TAU + 0.5;
+    vec2 uv = vec2(u + round(a_attr.w - u), 0.5 - asin(clamp(up.y, -1.0, 1.0)) / PI);
+#ifdef SHORE
+    v_uv = uv;
+#endif
 
     vec3 L = normalize(u_sun);
-    vec3 V = normalize(u_eye - v_world_pos);
-    float ndl = max(dot(up, L), 0.0);
-    float light = 0.56 + 0.46 * ndl;
+    vec3 V = normalize(u_eye - p);
+    float light = 0.56 + 0.46 * max(dot(up, L), 0.0);
+    float spec = pow(max(dot(up, normalize(L + V)), 0.0), 56.0);
+    float fog = u_fog_enabled > 0.5 ? 1.0 - smoothstep(0.08, 0.92, textureLod(u_vision, uv, 0.0).r) : 0.0;
 
     // Minor tributaries soften gently at far orbital zoom; major rivers stay bold.
-    float rank_zoom = mix(u_tributary_fade, 1.0, smoothstep(0.15, 0.70, v_rank));
+    float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
+    v_alpha = smoothstep(0.0, 0.24, facing) * mix(u_tributary_fade, 1.0, smoothstep(0.15, 0.70, rank));
 
-    vec3 col;
-    float base_alpha;
     if (u_pass == 0) {
         // Delicate engraved Prussian-navy riverbank casing: separates rivers cleanly
         // from bright washes (yellow, cyan, desert, snow) without looking heavy.
-        col = mix(vec3(0.08, 0.21, 0.32), vec3(0.05, 0.16, 0.27), v_rank) * light;
-        base_alpha = mix(0.58, 0.78, v_rank);
+        v_base = mix(vec3(0.08, 0.21, 0.32), vec3(0.05, 0.16, 0.27), rank) * light;
+        v_core = vec3(0.0);
+        v_glint = vec3(0.0);
+        v_alpha *= mix(0.58, 0.78, rank);
     } else {
         // Natural atlas water channel harmonized with the ocean/lake palette:
         // rich cerulean-teal banks shading to a clear sky-aqua thalweg + sun glint.
-        float t_center = clamp(1.0 - d / max(core_r, 0.01), 0.0, 1.0);
-        vec3 bank_water = mix(vec3(0.16, 0.47, 0.68), vec3(0.15, 0.50, 0.74), v_rank);
-        vec3 core_water = mix(vec3(0.38, 0.74, 0.90), vec3(0.48, 0.83, 0.96), v_rank);
-        col = mix(bank_water, core_water, smoothstep(0.0, 0.85, t_center)) * light;
-        vec3 H = normalize(L + V);
-        float spec = pow(max(dot(up, H), 0.0), 56.0);
-        col += vec3(0.85, 0.94, 1.0) * spec * 0.22 * (0.45 + 0.55 * t_center);
-        base_alpha = mix(0.84, 0.95, v_rank);
+        vec3 bank_water = mix(vec3(0.16, 0.47, 0.68), vec3(0.15, 0.50, 0.74), rank);
+        vec3 core_water = mix(vec3(0.38, 0.74, 0.90), vec3(0.48, 0.83, 0.96), rank);
+        vec3 glint = vec3(0.85, 0.94, 1.0) * spec * 0.22;
+        v_base = bank_water * light + glint * 0.45;
+        v_core = (core_water - bank_water) * light;
+        v_glint = glint * 0.55;
+        v_alpha *= mix(0.84, 0.95, rank);
     }
 
     // Harmonize with military fog of war: cool and veil rivers outside live sight
     // while keeping them readable as physical geography.
-    if (u_fog_enabled > 0.5) {
-        float vis = textureLod(u_vision, uv, 0.0).r;
-        float fog = 1.0 - smoothstep(0.08, 0.92, vis);
-        if (fog > 0.001) {
-            float luma = dot(col, vec3(0.299, 0.587, 0.114));
-            vec3 veiled = mix(vec3(luma), vec3(0.32, 0.42, 0.50) * light, 0.35);
-            col = mix(col, veiled, 0.52 * fog);
-            base_alpha *= mix(1.0, 0.80, fog);
-        }
-    }
+    const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+    float veil = 0.52 * fog;
+    v_base = mix(v_base, mix(vec3(dot(v_base, LUMA)), vec3(0.32, 0.42, 0.50) * light, 0.35), veil);
+    v_core = mix(v_core, vec3(dot(v_core, LUMA)) * 0.65, veil);
+    v_glint = mix(v_glint, vec3(dot(v_glint, LUMA)) * 0.65, veil);
+    v_alpha *= mix(1.0, 0.80, fog);
 
-    f_color = vec4(col, base_alpha * shape_mask * land_mask * v_limb * rank_zoom);
+    gl_Position = u_vp * vec4(p, 1.0);
+}
+"#;
+
+const RIVER_FRAG_SHADER: &str = r#"#version 330 core
+in vec2 v_shape;
+flat in float v_alpha;
+flat in float v_core_r;
+flat in vec3 v_base;
+flat in vec3 v_core;
+flat in vec3 v_glint;
+#ifdef SHORE
+in vec2 v_uv;
+uniform sampler2D u_meta;
+uniform sampler2D u_albedo;
+uniform float u_has_4k_mask;
+uniform int u_suez_open;
+uniform int u_panama_open;
+#endif
+uniform int u_pass;
+
+out vec4 f_color;
+
+void main() {
+    float d = length(v_shape);
+    float aa = max(fwidth(d), 0.055);
+    float alpha = v_alpha * (u_pass == 0 ? 1.0 - smoothstep(0.95 - aa, 1.0 + aa, d)
+                                         : 1.0 - smoothstep(v_core_r - aa, v_core_r + aa, d));
+#ifdef SHORE
+    // Mask cleanly at the 4K land/lake/ocean shoreline so river mouths dissolve
+    // into seas and lakes (and lake centerlines never streak across open lakes).
+    if (u_has_4k_mask > 0.5) {
+        alpha *= smoothstep(0.08, 0.44, textureLod(u_albedo, v_uv, 0.0).a);
+    } else {
+        int wc = int(textureLod(u_meta, v_uv, 0.0).r * 255.0 + 0.5);
+        bool open_canal = (wc == 5 && u_suez_open != 0) || (wc == 6 && u_panama_open != 0);
+        alpha *= (wc == 0 || ((wc == 5 || wc == 6) && !open_canal)) ? 1.0 : 0.0;
+    }
+#endif
+    float t = clamp(1.0 - d / v_core_r, 0.0, 1.0);
+    f_color = vec4(v_base + v_core * smoothstep(0.0, 0.85, t) + v_glint * t, alpha);
 }
 "#;
 

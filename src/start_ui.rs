@@ -544,8 +544,6 @@ impl App {
                 }
             }
 
-            let gpu = Arc::clone(&self.gpu);
-            let camera = self.camera;
             let p = self.start_menu.era.params();
             let opts = GlobePaintOptions {
                 show_coasts: true,
@@ -554,21 +552,13 @@ impl App {
                 land_alpha: 0.78,
                 sea_overlay_alpha: 0.50,
                 time: self.start.elapsed().as_secs_f32(),
-                polity_colors: self.campaign.polity_colors(),
                 suez_open: p.suez_open,
                 panama_open: p.panama_open,
                 fog_enabled: false,
                 arability_heatmap_alpha: 0.0,
                 heatmap_player_id: -1,
             };
-            ui.painter().add(egui::PaintCallback {
-                rect,
-                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                    if let Ok(g) = gpu.lock() {
-                        g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
-                    }
-                })),
-            });
+            self.show_globe(ui, rect, opts);
 
             let painter = ui.painter_at(rect);
             self.paint_start_preview_markers(&painter, rect, response.hover_pos(), hovered_nation);

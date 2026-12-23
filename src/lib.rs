@@ -14,6 +14,7 @@
 //! * [`settings`]: persistent user settings (font sizes, UI scale, display, autosave, audio, map/HUD defaults).
 //! * [`sfx`]: low-latency pre-decoded sound effects playback (`assets/sfx/`).
 //! * [`telemetry`]: opt-in session logs (`runs/`), save / load / autosaves (`saves/`) and bug-report bundles.
+//! * [`view_cull`]: horizon / frustum culling and level of detail for the globe's static geometry.
 //! * [`tutorial`]: non-blocking guided field guide for first-time campaigns.
 
 pub mod alerts;
@@ -33,3 +34,4 @@ pub mod summary;
 pub mod tech;
 pub mod telemetry;
 pub mod tutorial;
+pub mod view_cull;
