@@ -36,7 +36,7 @@ The prototype that used an H3 hex grid is preserved at the git tag `hex-v1`.
 | **F12 / F9** | Save a bug-report bundle to `runs/latest/reports/` (`F12`), live GPU pixel inspector (`F9`) |
 | **Esc** | Back to Command, close a window, or clear the selection |
 
-The app opens on a **start screen** beside a live globe. Pick a map (**Europe & Med**, **Eurasia**, **Americas**, **Ancient Med**, **World Powers**, **Global 64** or **Custom Start**), an era, and a realm (from the list or on the globe), or watch the AI fight it out. Saved campaigns and multiplayer have their own tabs. Playable games begin **paused** at Day 0 so you can survey your frontier and give opening orders. Observer games start live at 2× with full map visibility, speeds up to 16× (keys `1`–`5`), world standings, a jump to the next front, and mid-game **Take command** (or **Switch to Observer Mode** from the menu).
+The app opens on a **start screen** beside a live globe. Pick a map (**Europe & Med**, **Eurasia**, **Americas**, **Ancient Med**, **World Powers**, **Global 64**, **Custom Start**, or the 10-stage interactive **Tutorial**), an era, and a realm (from the list or on the globe), or watch the AI fight it out. Saved campaigns and multiplayer have their own tabs. Playable games begin **paused** at Day 0 so you can survey your frontier and give opening orders. Observer games start live at 2× with full map visibility, speeds up to 16× (keys `1`–`5`), world standings, a jump to the next front, and mid-game **Take command** (or **Switch to Observer Mode** from the menu).
 
 The top bar shows your realm, treasury, manpower, research and forces, with breakdowns on hover, then the clock, the main screens and the menu. Sieges, blockades and treaty offers appear just below it and jump to the trouble when clicked. The strip at the bottom right switches fog, sea control, shipping lanes, roads, place names and the event log. In **Custom Start**, click any land on Earth to found your capital; rival realms rise around it.
 
@@ -85,6 +85,7 @@ Declaring war, breaking an alliance and leaving a multiplayer table each ask for
 | `src/table_ui.rs` | Multiplayer lobby, player list, chat and map pings |
 | `src/settings_ui.rs` | Settings window |
 | `src/summary_ui.rs` | End-of-campaign summary |
+| `src/tutorial.rs` | 5-step quick field guide and the 10-stage interactive Tutorial scenario curriculum |
 
 ## Development
 
@@ -96,7 +97,7 @@ cargo run --release --example continuum_smoke       # real-GPU PDE calibration +
 
 `continuum_smoke` measures how far influence blooms on open plains in every era, down the Nile, Danube and Mississippi, and against the Alps, Himalaya and Sahara. It then runs the Europe & Med preset for 200 days, checks who holds which capital and sea, and writes `continuum_smoke.ppm`.
 
-To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_OBSERVER=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, `NF_SELECT_CITY=1`, `NF_TOOL=1..6`, `NF_OPEN_TECH=1`, `NF_LEDGER=diplomacy|relations|cities|powers|trade|chronicle`, `NF_SETTINGS=1`, `NF_HELP=1`, `NF_HOVER=x,y` (fractions of the map), `NF_START_PAGE=saves|online`, `NF_DEMO_TABLE=lobby|play`, `NF_DEMO_SUMMARY=overview|timeline|military|economy|tech|chronicle`, `NF_DEMO_STAKES=treaty|city|army|claim` (stages a war, an occupied city and a supremacy bid), and `NF_DEMO_SCOUT=lat,lon`. Check layouts at `NF_FONT_SCALE=1.0` and `1.4`, and at the smallest window with `NF_WINDOW=1024x660`. Set `NF_MUSIC=0` to start without music (automated captures are always silent). See `PLAN.md` for the full living roadmap and phase notes.
+To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_OBSERVER=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, `NF_SELECT_CITY=1`, `NF_TOOL=1..6`, `NF_OPEN_TECH=1`, `NF_LEDGER=diplomacy|relations|cities|powers|trade|chronicle`, `NF_SETTINGS=1`, `NF_HELP=1`, `NF_HOVER=x,y` (fractions of the map), `NF_START_PAGE=saves|online`, `NF_DEMO_TABLE=lobby|play`, `NF_DEMO_SUMMARY=overview|timeline|military|economy|tech|chronicle`, `NF_DEMO_STAKES=treaty|city|army|claim` (stages a war, an occupied city and a supremacy bid), `NF_DEMO_SCOUT=lat,lon`, and `NF_TUTORIAL_STAGE=1..10`. Check layouts at `NF_FONT_SCALE=1.0` and `1.4`, and at the smallest window with `NF_WINDOW=1024x660`. Set `NF_MUSIC=0` to start without music (automated captures are always silent). See `PLAN.md` for the full living roadmap and phase notes.
 
 ## License
 

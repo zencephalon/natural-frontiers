@@ -66,7 +66,9 @@ fn era_blurb(era: Era) -> &'static str {
 }
 
 fn powers_text(scen: &ScenarioInfo) -> String {
-    if scen.id == "Global 64" {
+    if scen.is_tutorial {
+        "10 stages".to_string()
+    } else if scen.id == "Global 64" {
         "64 powers".to_string()
     } else if scen.is_custom {
         "start anywhere".to_string()
@@ -204,6 +206,30 @@ impl App {
         // Short windows drop the explanations (still on hover) to keep the realms in view.
         let roomy = scroll_h > 440.0 * s;
         egui::ScrollArea::vertical().id_source("start_new_game").max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
+            let tut_idx = self.start_menu.scenarios.iter().position(|sc| sc.is_tutorial);
+            if let Some(tidx) = tut_idx {
+                if self.start_menu.scenario_idx != tidx {
+                    let banner = well_frame(egui::Margin::symmetric(10.0, 7.0))
+                        .stroke(Stroke::new(1.0_f32, BRASS_DIM))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon::BOOK_OPEN_TEXT).font(font_icon(15.0 * s)).color(BRASS_BRIGHT));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.label(RichText::new("First time here?").bold().color(TEXT_HEAD));
+                                    ui.label(RichText::new("Learn every mechanic in 10 calm stages.").small().color(TEXT_DIM));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(tinted_button("Tutorial", BRASS)).clicked() {
+                                        pick_scenario = Some(tidx);
+                                    }
+                                });
+                            });
+                        });
+                    let _ = banner;
+                    ui.add_space(7.0);
+                }
+            }
             // Scenario
             ui.label(eyebrow("Scenario"));
             ui.add_space(1.0);
@@ -224,6 +250,8 @@ impl App {
                     (BRASS_WASH, BRASS)
                 } else if resp.hovered() {
                     (PILL_HOVER, BRASS_DIM)
+                } else if scen.is_tutorial {
+                    (PILL_BG, BRASS_DIM)
                 } else {
                     (PILL_BG, EDGE_DIM)
                 };
@@ -249,62 +277,87 @@ impl App {
                 ui.label(RichText::new(scen.description).small().color(TEXT_DIM));
             }
 
-            // Era
-            ui.add_space(8.0);
-            ui.label(eyebrow("Era"));
-            ui.add_space(1.0);
-            let labels: Vec<String> = Era::ALL.iter().map(|e| era_short(*e).to_string()).collect();
-            let on = Era::ALL.iter().position(|e| *e == self.start_menu.era);
-            if let Some(k) = segmented_wide(ui, "start_era", &labels, on) {
-                pick_era = Some(Era::ALL[k]);
-            }
-            if roomy {
-                ui.label(RichText::new(era_blurb(self.start_menu.era)).small().color(TEXT_DIM));
-            }
-
-            // Realm
-            ui.add_space(8.0);
-            ui.label(eyebrow("Your part"));
-            ui.add_space(1.0);
-            let labels = [iconed(icon::CROWN, "Lead a realm"), iconed(icon::EYE, "Watch the AI")];
-            if let Some(k) = segmented_wide(ui, "start_mode", &labels, Some(self.start_menu.observer as usize)) {
-                self.start_menu.observer = k == 1;
-                if k == 1 {
-                    let cam = scen.camera;
-                    self.focus_on_with_dist(cam.0.to_radians(), cam.1.to_radians(), cam.2);
-                }
-            }
-            if !self.start_menu.observer {
-                ui.add_space(6.0);
-                ui.label(eyebrow("Difficulty"));
+            // Era, mode & realm (the Tutorial presets Napoleonic + Relaxed + France so a new player can jump straight in)
+            if scen.is_tutorial {
+                ui.add_space(8.0);
+                ui.label(eyebrow("What you will learn"));
+                ui.add_space(2.0);
+                well_frame(egui::Margin::symmetric(11.0, 9.0)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Lead France on a compact 3-power Western Europe map alongside friendly Britain and rival Spain.").color(TEXT_HEAD));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Ten guided stages walk through fluid influence, supply & rivers, army maneuvers, cities & roads, ports & sea lanes, research & economy, scouts & fog of war, alliances, sieges & unrest, and peace treaties. Neighbours stay peaceful until you are ready for war.",
+                        )
+                        .small()
+                        .color(TEXT_BODY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Napoleonic era · Relaxed AI · Pause anytime with Space")
+                            .small()
+                            .color(BRASS_BRIGHT),
+                    );
+                });
+            } else {
+                // Era
+                ui.add_space(8.0);
+                ui.label(eyebrow("Era"));
                 ui.add_space(1.0);
-                let dlabels: Vec<String> = Difficulty::ALL.iter().map(|d| d.label().to_string()).collect();
-                let don = Difficulty::ALL.iter().position(|d| *d == self.start_menu.difficulty);
-                if let Some(k) = segmented_wide(ui, "start_difficulty", &dlabels, don) {
-                    self.start_menu.difficulty = Difficulty::ALL[k];
+                let labels: Vec<String> = Era::ALL.iter().map(|e| era_short(*e).to_string()).collect();
+                let on = Era::ALL.iter().position(|e| *e == self.start_menu.era);
+                if let Some(k) = segmented_wide(ui, "start_era", &labels, on) {
+                    pick_era = Some(Era::ALL[k]);
                 }
                 if roomy {
-                    ui.label(RichText::new(self.start_menu.difficulty.description()).small().color(TEXT_DIM));
+                    ui.label(RichText::new(era_blurb(self.start_menu.era)).small().color(TEXT_DIM));
                 }
-            }
-            ui.add_space(4.0);
-            let brief = |ui: &mut egui::Ui, text: &str| {
-                well_frame(egui::Margin::symmetric(11.0, 8.0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(text).color(TEXT_BODY));
-                });
-            };
-            match (self.start_menu.observer, scen.id == "Global 64", scen.is_custom) {
-                (true, true, _) => brief(ui, "Sixty-four AI empires fight it out across every continent. You see the whole map and can run at up to 16 times speed."),
-                (true, _, true) => brief(ui, "Begin, then click any land on Earth. Six AI powers will rise around that spot and fight for supremacy."),
-                (true, ..) => brief(ui, "The AI leads every realm. You see the whole map, can run at up to 16 times speed, and may take command of any realm along the way."),
-                (_, true, _) => brief(ui, "Begin, then click any land on Earth to found your capital. Sixty-three AI powers will rise across the globe."),
-                (_, _, true) => brief(ui, "Begin, then click any land on Earth to found your capital. Four or five AI powers will rise around you."),
-                _ => {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for n in &scen.nations {
-                        if nation_row(ui, n, n.index == self.start_menu.nation_idx, None) {
-                            pick_nation = Some(n.index);
+
+                // Realm
+                ui.add_space(8.0);
+                ui.label(eyebrow("Your part"));
+                ui.add_space(1.0);
+                let labels = [iconed(icon::CROWN, "Lead a realm"), iconed(icon::EYE, "Watch the AI")];
+                if let Some(k) = segmented_wide(ui, "start_mode", &labels, Some(self.start_menu.observer as usize)) {
+                    self.start_menu.observer = k == 1;
+                    if k == 1 {
+                        let cam = scen.camera;
+                        self.focus_on_with_dist(cam.0.to_radians(), cam.1.to_radians(), cam.2);
+                    }
+                }
+                if !self.start_menu.observer {
+                    ui.add_space(6.0);
+                    ui.label(eyebrow("Difficulty"));
+                    ui.add_space(1.0);
+                    let dlabels: Vec<String> = Difficulty::ALL.iter().map(|d| d.label().to_string()).collect();
+                    let don = Difficulty::ALL.iter().position(|d| *d == self.start_menu.difficulty);
+                    if let Some(k) = segmented_wide(ui, "start_difficulty", &dlabels, don) {
+                        self.start_menu.difficulty = Difficulty::ALL[k];
+                    }
+                    if roomy {
+                        ui.label(RichText::new(self.start_menu.difficulty.description()).small().color(TEXT_DIM));
+                    }
+                }
+                ui.add_space(4.0);
+                let brief = |ui: &mut egui::Ui, text: &str| {
+                    well_frame(egui::Margin::symmetric(11.0, 8.0)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(text).color(TEXT_BODY));
+                    });
+                };
+                match (self.start_menu.observer, scen.id == "Global 64", scen.is_custom) {
+                    (true, true, _) => brief(ui, "Sixty-four AI empires fight it out across every continent. You see the whole map and can run at up to 16 times speed."),
+                    (true, _, true) => brief(ui, "Begin, then click any land on Earth. Six AI powers will rise around that spot and fight for supremacy."),
+                    (true, ..) => brief(ui, "The AI leads every realm. You see the whole map, can run at up to 16 times speed, and may take command of any realm along the way."),
+                    (_, true, _) => brief(ui, "Begin, then click any land on Earth to found your capital. Sixty-three AI powers will rise across the globe."),
+                    (_, _, true) => brief(ui, "Begin, then click any land on Earth to found your capital. Four or five AI powers will rise around you."),
+                    _ => {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for n in &scen.nations {
+                            if nation_row(ui, n, n.index == self.start_menu.nation_idx, None) {
+                                pick_nation = Some(n.index);
+                            }
                         }
                     }
                 }
@@ -312,7 +365,10 @@ impl App {
         });
 
         ui.add_space(6.0);
-        let label = if self.start_menu.observer {
+        let scen = self.start_menu.current_scenario();
+        let label = if scen.is_tutorial {
+            "Begin Interactive Tutorial".to_string()
+        } else if self.start_menu.observer {
             "Watch the world unfold".to_string()
         } else if let Some(n) = self.start_menu.current_nation() {
             format!("Begin as {}", n.name)

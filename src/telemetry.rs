@@ -22,6 +22,7 @@ use crate::campaign::Campaign;
 use crate::continuum::Era;
 use crate::gpu_sim::FieldSnapshot;
 use crate::paths;
+use crate::tutorial::GuidedTutorial;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -69,6 +70,9 @@ pub struct SaveState {
     /// Optional multiplayer `(polity_id, player_name)` roster for resuming a table across evenings.
     #[serde(default)]
     pub player_slots: Vec<(usize, String)>,
+    /// Progress of the 10-stage interactive Tutorial scenario, if active.
+    #[serde(default)]
+    pub guided_tutorial: Option<GuidedTutorial>,
     pub campaign: Campaign,
 }
 
@@ -850,6 +854,7 @@ mod tests {
             fps: 118.0,
             last_substeps: 3,
             player_slots: Vec::new(),
+            guided_tutorial: None,
             campaign: c,
         }
     }

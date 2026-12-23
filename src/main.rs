@@ -25,7 +25,7 @@ use natural_frontiers::campaign::{
     ProposalKind, PursuitTarget, RouteRiverCrossing, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
     ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
-    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, TUTORIAL_THEATER, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::command::{AckPayload, CommandAction, CommandAck, FixedStepClock, PlayerCommand};
 use natural_frontiers::continuum::{
@@ -54,7 +54,9 @@ use natural_frontiers::settings::{
 use natural_frontiers::sfx::{SfxCue, SfxPlayer};
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
-use natural_frontiers::tutorial::{TutorialEvent, TutorialState};
+use natural_frontiers::tutorial::{
+    BeaconTarget, GuidedEvent, GuidedTutorial, Spotlight, TutorialEvent, TutorialState, GUIDED_STAGES,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -561,6 +563,10 @@ struct HudState {
     credits_open: bool,
     /// Where the next top-center banner goes, so banners stack instead of overlapping.
     top_stack_y: f32,
+    /// Bottom edge of the top-left guided tutorial panel (so war_room stacks cleanly beneath it).
+    tutorial_bottom: f32,
+    /// Right edge of the top-left guided tutorial panel (so top-center mode banners stay clear of it).
+    tutorial_right: f32,
     /// Last frame's rectangles of the bottom panels, so they can dodge each other.
     dock_rect: Rect,
     layers_rect: Rect,
@@ -636,6 +642,8 @@ impl Default for HudState {
             help_open: false,
             credits_open: false,
             top_stack_y: 0.0,
+            tutorial_bottom: 0.0,
+            tutorial_right: 0.0,
             dock_rect: Rect::NOTHING,
             layers_rect: Rect::NOTHING,
             inspector_right: 0.0,
@@ -754,6 +762,8 @@ struct App {
     sfx_prev_pulses: usize,
     /// Guided 5-step field guide for first-time campaigns.
     tutorial: TutorialState,
+    /// Full 10-stage interactive curriculum for the dedicated `"Tutorial"` scenario.
+    guided_tutorial: GuidedTutorial,
     /// Persistent user settings (`<user_data_dir>/saves/settings.json`).
     settings: Settings,
     /// Last applied typography / UI scale / display mode so viewport updates fire only when changed.
@@ -1080,6 +1090,7 @@ impl App {
             sfx_prev_proposals: 0,
             sfx_prev_pulses: 0,
             tutorial,
+            guided_tutorial: GuidedTutorial::inactive(),
             settings,
             applied_ui_font_scale,
             applied_ui_scale,
@@ -1187,6 +1198,14 @@ impl App {
             }
             if std::env::var("NF_OPEN_TECH").is_ok() {
                 app.hud.tech_open = true;
+            }
+            if let Ok(stage_str) = std::env::var("NF_TUTORIAL_STAGE") {
+                if let Ok(n) = stage_str.trim().parse::<usize>() {
+                    if n >= 1 && n <= GUIDED_STAGES.len() && app.guided_tutorial.active {
+                        app.guided_tutorial.go_to(n - 1);
+                        app.campaign.set_tutorial_peace_guard(app.guided_tutorial.should_peace_guard());
+                    }
+                }
             }
             if std::env::var("NF_SELECT_ARMY").is_ok() {
                 let me = app.player();
@@ -1371,6 +1390,7 @@ impl App {
                 NetSession::Host(h) => h.player_slots(),
                 _ => Vec::new(),
             },
+            guided_tutorial: self.campaign.is_tutorial().then(|| self.guided_tutorial.clone()),
             campaign: self.campaign.clone(),
         }
     }
@@ -1667,6 +1687,561 @@ impl App {
         }
     }
 
+    // ---- 10-stage Interactive Tutorial Scenario ("Tutorial") ---------------
+
+    fn record_guided(&mut self, ev: GuidedEvent) {
+        if !self.guided_tutorial.active {
+            return;
+        }
+        let was_done = self.guided_tutorial.stage_complete();
+        if self.guided_tutorial.record(ev) {
+            if !was_done && self.guided_tutorial.stage_complete() {
+                self.play_sfx(SfxCue::TreatySeal);
+            } else {
+                self.play_sfx(SfxCue::UiTab);
+            }
+        }
+    }
+
+    fn record_guided_command(&mut self, action: &CommandAction) {
+        if !self.guided_tutorial.active {
+            return;
+        }
+        match action {
+            CommandAction::OrderArmy { .. } => self.record_guided(GuidedEvent::OrderedArmy),
+            CommandAction::HaltUnit { .. } => self.record_guided(GuidedEvent::HaltedUnit),
+            CommandAction::RaiseArmy { .. } => self.record_guided(GuidedEvent::RaisedArmy),
+            CommandAction::SplitArmy { .. } => self.record_guided(GuidedEvent::SplitArmy),
+            CommandAction::SetUnitPosture { .. } => self.record_guided(GuidedEvent::ChangedPosture),
+            CommandAction::MergeArmy { .. } | CommandAction::CombineArmies { .. } => {
+                self.record_guided(GuidedEvent::MergedArmies);
+            }
+            CommandAction::FoundCity { .. } => self.record_guided(GuidedEvent::FoundedCity),
+            CommandAction::BuildCityUpgrade { .. } => self.record_guided(GuidedEvent::BuiltCityUpgrade),
+            CommandAction::BuildRoad { .. } => self.record_guided(GuidedEvent::BuiltRoad),
+            CommandAction::OrderFleet { .. } => self.record_guided(GuidedEvent::OrderedFleet),
+            CommandAction::BuildFleet { .. } => self.record_guided(GuidedEvent::BuiltFleet),
+            CommandAction::SetActiveTech { .. } => self.record_guided(GuidedEvent::PickedTech),
+            CommandAction::SetResearchFunding { funding } if *funding != ResearchFunding::None => {
+                self.record_guided(GuidedEvent::SetResearchFunding);
+            }
+            CommandAction::RaiseScout { .. } => self.record_guided(GuidedEvent::RaisedScout),
+            CommandAction::OrderScout { .. } => self.record_guided(GuidedEvent::OrderedScout),
+            CommandAction::OrderPursue { unit, .. } => {
+                match unit {
+                    PursuitTarget::Scout(_) => self.record_guided(GuidedEvent::OrderedScout),
+                    PursuitTarget::Army(_) => self.record_guided(GuidedEvent::OrderedArmy),
+                    PursuitTarget::Fleet(_) => self.record_guided(GuidedEvent::OrderedFleet),
+                }
+                self.record_guided(GuidedEvent::EngagedOrBlockaded);
+            }
+            CommandAction::ProposeAlliance { .. } | CommandAction::AcceptProposal { .. } => {
+                let me = self.player();
+                if !self.campaign.allies_of(me).is_empty() {
+                    self.record_guided(GuidedEvent::ForgedAlliance);
+                }
+            }
+            CommandAction::SetWarTarget { .. } => self.record_guided(GuidedEvent::SetWarTarget),
+            CommandAction::DeclareWar { .. } => self.record_guided(GuidedEvent::DeclaredWar),
+            CommandAction::OfferPeace { .. } | CommandAction::OfferTreaty { .. } => {
+                self.record_guided(GuidedEvent::OfferedPeaceOrWon);
+            }
+            _ => {}
+        }
+    }
+
+    /// Observe live selection, open windows, and campaign world milestones each frame
+    /// so every tutorial objective checks off honestly and can never soft-lock.
+    fn sync_guided_tutorial_from_state(&mut self) {
+        if !self.guided_tutorial.active {
+            return;
+        }
+        let me = self.player();
+        // Selection & HUD observations.
+        match &self.selection {
+            Selection::Army(id) => {
+                if self.campaign.army(*id).is_some_and(|a| a.owner == me) {
+                    self.record_guided(GuidedEvent::SelectedOwnArmy);
+                }
+            }
+            Selection::Group(units) => {
+                if units.iter().any(|u| matches!(u, PursuitTarget::Army(id) if self.campaign.army(*id).is_some_and(|a| a.owner == me))) {
+                    self.record_guided(GuidedEvent::SelectedOwnArmy);
+                }
+            }
+            Selection::City(id) => {
+                if self.campaign.city(*id).is_some_and(|c| c.owner == me && c.is_port()) {
+                    self.record_guided(GuidedEvent::InspectedPort);
+                }
+            }
+            _ => {}
+        }
+        if self.hud.tech_open {
+            self.record_guided(GuidedEvent::OpenedResearch);
+        }
+        if self.hud.ledger_open {
+            match self.hud.ledger_tab {
+                LedgerTab::Diplomacy | LedgerTab::Relations => self.record_guided(GuidedEvent::OpenedDiplomacy),
+                LedgerTab::Powers | LedgerTab::Trade | LedgerTab::Chronicle => self.record_guided(GuidedEvent::OpenedLedger),
+                LedgerTab::Cities => {}
+            }
+        }
+
+        // World state milestones (ensure progress survives save/load or early actions).
+        let mut world_events: Vec<GuidedEvent> = Vec::new();
+        {
+            let c = &self.campaign;
+            if c.armies.iter().filter(|a| a.owner == me).count() >= 2
+                || c.armies.iter().any(|a| a.owner == me && a.is_mustering())
+            {
+                world_events.push(GuidedEvent::RaisedArmy);
+            }
+            if c.cities.iter().filter(|ci| ci.owner == me).count() >= 6 {
+                world_events.push(GuidedEvent::FoundedCity);
+            }
+            if c.cities
+                .iter()
+                .any(|ci| ci.owner == me && (!ci.buildings.is_empty() || ci.building_in_progress.is_some()))
+            {
+                world_events.push(GuidedEvent::BuiltCityUpgrade);
+            }
+            if c.roads.iter().any(|r| r.owner == me) {
+                world_events.push(GuidedEvent::BuiltRoad);
+            }
+            if c.fleets.iter().filter(|f| f.owner == me).count() >= 2 {
+                world_events.push(GuidedEvent::BuiltFleet);
+            }
+            if c.polities
+                .get(me)
+                .is_some_and(|p| p.tech.funding != ResearchFunding::None)
+            {
+                world_events.push(GuidedEvent::SetResearchFunding);
+            }
+            if c.scouts.iter().any(|sc| sc.owner == me) {
+                world_events.push(GuidedEvent::RaisedScout);
+            }
+            let spotted_rival = c.armies.iter().any(|a| a.owner != me && c.target_visible(PursuitTarget::Army(a.id)))
+                || c.fleets.iter().any(|f| f.owner != me && c.target_visible(PursuitTarget::Fleet(f.id)))
+                || c.scouts.iter().any(|sc| sc.owner != me && c.target_visible(PursuitTarget::Scout(sc.id)));
+            if spotted_rival {
+                world_events.push(GuidedEvent::SpottedRivalUnit);
+            }
+            if !c.allies_of(me).is_empty() {
+                world_events.push(GuidedEvent::ForgedAlliance);
+            }
+            if c.war_target_of(me).is_some() {
+                world_events.push(GuidedEvent::SetWarTarget);
+            }
+            if !c.enemies_of(me).is_empty() {
+                world_events.push(GuidedEvent::DeclaredWar);
+            }
+            let combat_or_blockade = c.armies.iter().any(|a| a.owner == me && a.in_combat)
+                || c.fleets.iter().any(|f| f.owner == me && f.in_combat)
+                || c.cities
+                    .iter()
+                    .any(|ci| c.are_at_war(me, ci.owner) && ci.harbour.as_ref().is_some_and(|h| h.blockade > 0.05));
+            if combat_or_blockade {
+                world_events.push(GuidedEvent::EngagedOrBlockaded);
+            }
+            let captured = c.cities.iter().any(|ci| {
+                ci.owner == me
+                    && (ci.unrest > 0.01
+                        || matches!(ci.name.as_str(), "Zaragoza" | "Barcelona" | "Madrid" | "Seville" | "Cadiz"))
+            });
+            if captured {
+                world_events.push(GuidedEvent::CapturedCity);
+            }
+            let spain_gone = c.polities.get(2).is_some_and(|p| !p.alive);
+            let has_truce_with_spain = c.polities.len() > 2 && c.truce_remaining(me, 2) > 0.5;
+            if spain_gone || has_truce_with_spain || c.game_over.is_some() {
+                world_events.push(GuidedEvent::OfferedPeaceOrWon);
+            }
+        }
+        for ev in world_events {
+            self.record_guided(ev);
+        }
+    }
+
+    /// Resolve the current guided stage's globe beacon `(lat_rad, lon_rad, cam_dist, label)`.
+    fn guided_beacon_coords(&self) -> Option<(f32, f32, f32, String)> {
+        let st = self.guided_tutorial.current()?;
+        let target = st.beacon?;
+        let me = self.player();
+        let c = &self.campaign;
+        match target {
+            BeaconTarget::Coords {
+                lat_deg,
+                lon_deg,
+                dist,
+                label,
+            } => Some((lat_deg.to_radians(), lon_deg.to_radians(), dist, label.to_string())),
+            BeaconTarget::OwnArmy => c
+                .armies
+                .iter()
+                .find(|a| a.owner == me)
+                .map(|a| (a.lat, a.lon, 1.55, a.name.clone())),
+            BeaconTarget::OwnPort => c
+                .cities
+                .iter()
+                .find(|ci| ci.owner == me && ci.is_port())
+                .map(|ci| (ci.lat, ci.lon, 1.55, format!("{} Port", ci.name))),
+            BeaconTarget::RivalFrontier => c
+                .cities
+                .iter()
+                .find(|ci| ci.owner == 2 && matches!(ci.name.as_str(), "Zaragoza" | "Barcelona"))
+                .or_else(|| c.cities.iter().find(|ci| ci.owner == 2))
+                .map(|ci| (ci.lat, ci.lon, 1.58, ci.name.clone())),
+            BeaconTarget::FriendlyCapital => c
+                .cities
+                .iter()
+                .find(|ci| ci.owner == 1 && ci.is_capital)
+                .map(|ci| (ci.lat, ci.lon, 1.62, format!("{} (Britain)", ci.name))),
+            BeaconTarget::RivalCapital => c
+                .cities
+                .iter()
+                .find(|ci| ci.owner == 2 && ci.is_capital)
+                .map(|ci| (ci.lat, ci.lon, 1.62, format!("{} (Spain)", ci.name))),
+        }
+    }
+
+    fn paint_spotlight_rect(&self, painter: &egui::Painter, rect: Rect, rounding: f32) {
+        let pulse = 0.5 + 0.5 * (self.start.elapsed().as_secs_f32() * 4.5).sin();
+        let alpha = (135.0 + 115.0 * pulse) as u8;
+        painter.rect_stroke(
+            rect.expand(1.5),
+            rounding + 1.5,
+            Stroke::new(2.0_f32, with_alpha(BRASS_BRIGHT, alpha)),
+        );
+    }
+
+    fn active_spotlight(&self) -> Spotlight {
+        if self.guided_tutorial.active && !self.is_observer() {
+            self.guided_tutorial.active_spotlight()
+        } else {
+            Spotlight::None
+        }
+    }
+
+    /// Docked top-left 10-stage interactive curriculum card for the `"Tutorial"` scenario.
+    fn guided_tutorial_panel(&mut self, ctx: &egui::Context) {
+        self.hud.tutorial_bottom = 0.0;
+        self.hud.tutorial_right = 0.0;
+        if !self.guided_tutorial.active
+            || self.is_observer()
+            || self.campaign.awaiting_capital
+            || self.hud.summary.open
+            || self.pending_leave.is_some()
+        {
+            return;
+        }
+        self.sync_guided_tutorial_from_state();
+        let Some(st) = self.guided_tutorial.current() else { return };
+
+        let s = self.settings.ui_font_scale.clamp(0.85, 1.45);
+        let screen = ctx.screen_rect();
+        let top_off = self.top_bar_h() + 10.0;
+        let (done_n, total_n) = self.guided_tutorial.stage_counts();
+        let all_done = self.guided_tutorial.stage_complete();
+        let modal_open = self.hud.ledger_open || self.hud.tech_open || self.hud.treaty_draft.is_some();
+
+        // While a large centered modal (Research, Diplomacy, Ledger, Treaty) is open,
+        // show a sleek non-overlapping 1-line objective strip pinned at the top center
+        // above the modal instead of sitting half-occluded behind it.
+        if modal_open {
+            let next_text = st
+                .objectives
+                .iter()
+                .enumerate()
+                .find(|(i, _)| !self.guided_tutorial.objective_done(*i))
+                .map(|(_, o)| o.label)
+                .unwrap_or("Stage complete — close this window to continue!");
+            let edge = if all_done { GOOD } else { BRASS };
+            egui::Area::new(egui::Id::new("guided_tutorial_modal_strip"))
+                .order(egui::Order::Tooltip)
+                .anchor(Align2::CENTER_TOP, [0.0, self.top_bar_h() + 6.0])
+                .show(ctx, |ui| {
+                    card_frame(CARD_BG, edge, egui::Margin::symmetric(12.0, 5.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(iconed(
+                                    icon::GRADUATION_CAP,
+                                    &format!("Stage {}/{} ({done_n}/{total_n})", self.guided_tutorial.stage + 1, self.guided_tutorial.total_stages()),
+                                ))
+                                .small()
+                                .bold()
+                                .color(if all_done { GOOD } else { BRASS_BRIGHT }),
+                            );
+                            ui.label(RichText::new("·").small().color(TEXT_DIM));
+                            ui.label(
+                                RichText::new(next_text)
+                                    .small()
+                                    .color(if all_done { GOOD } else { TEXT_HEAD }),
+                            );
+                        });
+                    });
+                });
+            return;
+        }
+
+        let mut do_prev = false;
+        let mut do_next = false;
+        let mut do_exit = false;
+        let mut jump_to: Option<usize> = None;
+        let mut toggle_collapse = false;
+        let mut focus_beacon = false;
+        let beacon = self.guided_beacon_coords();
+
+        let area = egui::Area::new(egui::Id::new("guided_tutorial_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::LEFT_TOP, [14.0, top_off])
+            .show(ctx, |ui| {
+                if self.guided_tutorial.collapsed {
+                    let edge = if all_done { GOOD } else { BRASS };
+                    card_frame(CARD_BG, edge, egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(iconed(
+                                    icon::GRADUATION_CAP,
+                                    &format!(
+                                        "Stage {}/{} · {} ({done_n}/{total_n})",
+                                        self.guided_tutorial.stage + 1,
+                                        self.guided_tutorial.total_stages(),
+                                        st.short_title
+                                    ),
+                                ))
+                                .small()
+                                .bold()
+                                .color(if all_done { GOOD } else { BRASS_BRIGHT }),
+                            );
+                            if icon_button(ui, icon::CARET_DOWN, "Expand tutorial guide").clicked() {
+                                toggle_collapse = true;
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                let max_w = if modal_open && screen.width() < 1260.0 {
+                    (280.0 * s).min(screen.width() - 32.0)
+                } else {
+                    (336.0 * s).min(screen.width() * 0.36).clamp(270.0, 410.0)
+                };
+                let edge = if all_done { GOOD } else { BRASS };
+                card_frame(CARD_BG, edge, egui::Margin::symmetric(13.0, 10.0)).show(ui, |ui| {
+                    ui.set_width(max_w);
+                    // Header row: badge + stage number + collapse/exit controls.
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(iconed(
+                                icon::GRADUATION_CAP,
+                                &format!(
+                                    "TUTORIAL  ·  STAGE {} / {}",
+                                    self.guided_tutorial.stage + 1,
+                                    self.guided_tutorial.total_stages()
+                                ),
+                            ))
+                            .small()
+                            .bold()
+                            .color(if all_done { GOOD } else { BRASS }),
+                        );
+                        if all_done {
+                            ui.label(RichText::new(iconed(icon::CHECK_CIRCLE, "Ready")).small().bold().color(GOOD));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, icon::MINUS, "Minimize tutorial card").clicked() {
+                                toggle_collapse = true;
+                            }
+                            if ui
+                                .add(egui::Button::new(RichText::new("Exit").small().color(TEXT_DIM)).frame(false))
+                                .on_hover_text("Dismiss the guide and play freely (restart anytime from Settings)")
+                                .clicked()
+                            {
+                                do_exit = true;
+                            }
+                        });
+                    });
+
+                    // Compact 1..10 clickable stage progress pills.
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let gap = 3.0;
+                        let n = GUIDED_STAGES.len();
+                        let pw = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(16.0);
+                        let ph = 15.0 * s;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (i, spec) in GUIDED_STAGES.iter().enumerate() {
+                            let is_cur = i == self.guided_tutorial.stage;
+                            let is_done = (self.guided_tutorial.completed_stages & (1u16 << i)) != 0;
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::click());
+                            let (bg, border, fg) = if is_cur {
+                                (if all_done { with_alpha(GOOD, 55) } else { BRASS_WASH }, if all_done { GOOD } else { BRASS_BRIGHT }, TEXT_HEAD)
+                            } else if is_done {
+                                (with_alpha(GOOD, 35), with_alpha(GOOD, 140), GOOD)
+                            } else if resp.hovered() {
+                                (PILL_HOVER, BRASS_DIM, TEXT_BODY)
+                            } else {
+                                (PILL_BG, EDGE_DIM, TEXT_DIM)
+                            };
+                            ui.painter().rect(r, 3.0, bg, Stroke::new(1.0_f32, border));
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                format!("{}", i + 1),
+                                font_bold(9.5 * s),
+                                fg,
+                            );
+                            if resp
+                                .on_hover_text(format!("Stage {}: {}", i + 1, spec.title))
+                                .clicked()
+                                && !is_cur
+                            {
+                                jump_to = Some(i);
+                            }
+                        }
+                    });
+
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(st.title).font(font_display(16.5 * s)).color(TEXT_HEAD));
+
+                    // Keep body height bounded so the bottom-left Inspector always has room.
+                    let max_body_h = if self.selection != Selection::None {
+                        (screen.height() * 0.30).clamp(110.0, 260.0)
+                    } else {
+                        (screen.height() * 0.48).clamp(150.0, 390.0)
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_source("guided_tutorial_body")
+                        .max_height(max_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if !modal_open {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(st.briefing).color(TEXT_BODY));
+                            }
+                            ui.add_space(6.0);
+                            well_frame(egui::Margin::symmetric(9.0, 7.0)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let mut first_open = true;
+                                for (i, obj) in st.objectives.iter().enumerate() {
+                                    let done = self.guided_tutorial.objective_done(i);
+                                    let is_next = !done && first_open;
+                                    if !done {
+                                        first_open = false;
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        let (glyph, col) = if done {
+                                            (icon::CHECK_CIRCLE, GOOD)
+                                        } else if is_next {
+                                            (icon::CARET_RIGHT, BRASS_BRIGHT)
+                                        } else {
+                                            (icon::CARET_RIGHT, TEXT_DIM)
+                                        };
+                                        ui.label(RichText::new(glyph).font(font_icon(12.5 * s)).color(col));
+                                        let txt = RichText::new(obj.label).small().color(if done {
+                                            with_alpha(GOOD, 210)
+                                        } else if is_next {
+                                            TEXT_HEAD
+                                        } else {
+                                            TEXT_DIM
+                                        });
+                                        ui.label(if is_next { txt.strong() } else { txt });
+                                    });
+                                }
+                            });
+                            if !modal_open {
+                                ui.add_space(5.0);
+                                ui.label(RichText::new(st.tip).small().color(TEXT_DIM));
+                            }
+                        });
+
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        if self.guided_tutorial.stage > 0
+                            && ui.add(option_button("Back", false)).clicked()
+                        {
+                            do_prev = true;
+                        }
+                        if let Some((_, _, _, ref blabel)) = beacon {
+                            if ui
+                                .add(option_button(iconed(icon::CROSSHAIR, "Show"), false))
+                                .on_hover_text(format!("Focus camera on {blabel}"))
+                                .clicked()
+                            {
+                                focus_beacon = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let next_lbl = if self.guided_tutorial.is_last() {
+                                if all_done { "Graduate" } else { "Finish" }
+                            } else if all_done {
+                                "Next stage"
+                            } else {
+                                "Skip stage"
+                            };
+                            let tint = if all_done { GOOD } else { BRASS };
+                            if ui.add(tinted_button(next_lbl, tint)).clicked() {
+                                do_next = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        self.hud.tutorial_bottom = area.response.rect.bottom() + 8.0;
+        self.hud.tutorial_right = area.response.rect.right();
+
+        if toggle_collapse {
+            self.play_sfx(SfxCue::UiTab);
+            self.guided_tutorial.collapsed = !self.guided_tutorial.collapsed;
+        }
+        if focus_beacon {
+            if let Some((la, lo, dist, _)) = beacon {
+                self.play_sfx(SfxCue::UiClick);
+                self.focus_on_with_dist(la, lo, dist);
+            }
+        }
+        if let Some(idx) = jump_to {
+            self.play_sfx(SfxCue::UiTab);
+            self.guided_tutorial.go_to(idx);
+            let me = self.player();
+            let already_at_war = !self.campaign.enemies_of(me).is_empty();
+            self.campaign
+                .set_tutorial_peace_guard(self.guided_tutorial.should_peace_guard() && !already_at_war);
+            if let Some((la, lo, dist, _)) = self.guided_beacon_coords() {
+                self.focus_on_with_dist(la, lo, dist);
+            }
+        } else if do_prev {
+            self.play_sfx(SfxCue::UiTab);
+            self.guided_tutorial.prev();
+        } else if do_next {
+            self.play_sfx(SfxCue::UiClick);
+            if self.guided_tutorial.next() {
+                self.campaign.set_tutorial_peace_guard(false);
+                self.settings.tutorial_completed = true;
+                self.persist_settings();
+                self.play_sfx(SfxCue::TreatySeal);
+                self.set_toast(
+                    "Tutorial complete! Keep commanding France to victory, or open the Start Screen for any campaign or Multiplayer.",
+                    true,
+                );
+            } else {
+                let me = self.player();
+                let already_at_war = !self.campaign.enemies_of(me).is_empty();
+                self.campaign
+                    .set_tutorial_peace_guard(self.guided_tutorial.should_peace_guard() && !already_at_war);
+                if let Some((la, lo, dist, _)) = self.guided_beacon_coords() {
+                    self.focus_on_with_dist(la, lo, dist);
+                }
+            }
+        } else if do_exit {
+            self.play_sfx(SfxCue::UiClick);
+            self.guided_tutorial.dismiss();
+            self.campaign.set_tutorial_peace_guard(false);
+            self.set_toast("Tutorial guide closed — full AI diplomacy is now active. Restart anytime from Settings.", true);
+        }
+    }
+
     /// Credits & third-party license attributions modal (accessible from Start Screen and Menu).
     fn credits_window(&mut self, ctx: &egui::Context) {
         if !self.hud.credits_open {
@@ -1766,6 +2341,12 @@ impl App {
         self.selection = Selection::parse(&state.selection);
         self.tool = Tool::Command;
         self.hud.summary.reset_for_campaign(&self.theater);
+        if self.campaign.is_tutorial() && !self.is_observer() {
+            self.guided_tutorial = state.guided_tutorial.unwrap_or_else(GuidedTutorial::start_new);
+            self.tutorial.dismiss();
+        } else {
+            self.guided_tutorial = GuidedTutorial::inactive();
+        }
         let seeded = snap.is_some();
         self.snapshot = snap.clone().unwrap_or_default();
         self.pending_seed = snap;
@@ -2068,6 +2649,7 @@ impl App {
             self.play_sfx(if paused { SfxCue::Pause } else { SfxCue::Resume });
             if !paused {
                 self.tutorial.record(TutorialEvent::Unpaused);
+                self.record_guided(GuidedEvent::Unpaused);
             }
             self.log_event("pause", json!({ "paused": paused }));
             if paused {
@@ -2172,6 +2754,7 @@ impl App {
                 ) {
                     self.tutorial.record(TutorialEvent::OrderedUnit);
                 }
+                self.record_guided_command(&action);
             }
         }
         res
@@ -2386,6 +2969,7 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         self.campaign = Campaign::new_observer(&self.world, self.era, theater);
+        self.guided_tutorial = GuidedTutorial::inactive();
         self.player_idx = 0;
         self.speed = 2.0;
         self.paused = self.campaign.awaiting_capital;
@@ -2473,8 +3057,13 @@ impl App {
     fn start_campaign_as(&mut self, theater: &str, player_idx: usize) {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
-        self.campaign = Campaign::new_for_player(&self.world, self.era, theater, player_idx);
-        self.campaign.difficulty = self.start_menu.difficulty;
+        let is_tut = theater == TUTORIAL_THEATER && !self.is_mp();
+        if is_tut && std::env::var("NF_ERA").is_err() {
+            self.era = Era::Napoleonic;
+            self.start_menu.era = Era::Napoleonic;
+        }
+        self.campaign = Campaign::new_for_player(&self.world, self.era, theater, if is_tut { 0 } else { player_idx });
+        self.campaign.difficulty = if is_tut { Difficulty::Relaxed } else { self.start_menu.difficulty };
         self.player_idx = self.campaign.player_id();
         self.paused = true;
         self.prev_paused = true;
@@ -2494,7 +3083,12 @@ impl App {
         self.sources_dirty = true;
         self.ribbons_dirty = true;
         let me = self.player();
-        if let Some(cap) = self.campaign.cities.iter().find(|c| c.owner == me && c.is_capital) {
+        if is_tut {
+            let cam = natural_frontiers::campaign::scenario_info(theater).camera;
+            self.camera.lat = cam.0.to_radians().clamp(-1.48, 1.48);
+            self.camera.lon = cam.1.to_radians();
+            self.camera.distance = cam.2;
+        } else if let Some(cap) = self.campaign.cities.iter().find(|c| c.owner == me && c.is_capital) {
             self.camera.lat = cap.lat.clamp(-1.2, 1.2);
             self.camera.lon = cap.lon;
             self.camera.distance = 1.85;
@@ -2506,6 +3100,8 @@ impl App {
         }
         if self.campaign.awaiting_capital {
             self.set_toast("Click any land on the globe to found your capital.", true);
+        } else if is_tut {
+            self.set_toast("Welcome to the Interactive Tutorial! Follow the guide on the left at your own pace.", true);
         } else {
             let nation = self.campaign.player().map_or("your realm", |p| p.name.as_str());
             self.set_toast(format!("Leading {nation} in {theater}. Press Space to begin."), true);
@@ -2515,9 +3111,15 @@ impl App {
         self.last_saved_day = 0.0;
         self.sync_sfx_baseline();
         let force_tut = std::env::var("NF_TUTORIAL").is_ok_and(|v| !v.is_empty() && v != "0");
-        self.tutorial = TutorialState::for_new_campaign(
-            !force_tut && (self.settings.tutorial_completed || platform::is_automated_run() || self.is_mp()),
-        );
+        if is_tut {
+            self.guided_tutorial = GuidedTutorial::start_new();
+            self.tutorial = TutorialState::for_new_campaign(true);
+        } else {
+            self.guided_tutorial = GuidedTutorial::inactive();
+            self.tutorial = TutorialState::for_new_campaign(
+                !force_tut && (self.settings.tutorial_completed || platform::is_automated_run() || self.is_mp()),
+            );
+        }
         self.start_session();
     }
 
@@ -2555,6 +3157,11 @@ impl App {
         }
         self.start_menu.scenario_idx = idx;
         self.start_menu.nation_idx = 0;
+        if self.start_menu.scenarios[idx].is_tutorial {
+            self.start_menu.era = Era::Napoleonic;
+            self.start_menu.difficulty = Difficulty::Relaxed;
+            self.start_menu.observer = false;
+        }
         self.rebuild_start_preview(true);
     }
 
@@ -3351,6 +3958,7 @@ impl App {
                 self.hud.outliner_open = !self.hud.outliner_open;
                 self.settings.show_outliner = self.hud.outliner_open;
                 self.persist_settings();
+                self.record_guided(GuidedEvent::ToggledMapLayer);
             }
             if i.key_pressed(egui::Key::T) {
                 self.hud.tech_open = !self.hud.tech_open;
@@ -4553,6 +5161,9 @@ impl App {
             }
         });
         let tech_resp = research(full_research).show(ui, self.hud.tech_open);
+        if self.active_spotlight() == Spotlight::TopResearch {
+            self.paint_spotlight_rect(ui.painter(), tech_resp.rect.shrink2(egui::vec2(1.0, 2.0)), 5.0);
+        }
         if let Some(f) = tech_frac {
             let r = tech_resp.rect;
             let bar = Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 3.5), egui::pos2(r.right() - 6.0, r.bottom() - 1.0));
@@ -4604,6 +5215,7 @@ impl App {
             self.hud.outliner_open = !self.hud.outliner_open;
             self.settings.show_outliner = self.hud.outliner_open;
             self.persist_settings();
+            self.record_guided(GuidedEvent::ToggledMapLayer);
         }
         if id_resp.clicked() {
             if let Some((id, la, lo)) = capital {
@@ -4707,7 +5319,12 @@ impl App {
         let on_dip = tab_on(&[LedgerTab::Diplomacy]);
 
         // Rendered right to left.
-        if nav_button(ui, icon::BOOK_OPEN_TEXT, cap("Ledger"), on_ledger, None, "Great powers, trade and chronicle [L]") {
+        let spot = self.active_spotlight();
+        let led_r = ui.scope(|ui| nav_button(ui, icon::BOOK_OPEN_TEXT, cap("Ledger"), on_ledger, None, "Great powers, trade and chronicle [L]"));
+        if spot == Spotlight::TopLedger {
+            self.paint_spotlight_rect(ui.painter(), led_r.response.rect.shrink2(egui::vec2(1.0, 2.0)), 5.0);
+        }
+        if led_r.inner {
             if on_ledger {
                 self.hud.ledger_open = false;
             } else {
@@ -4723,8 +5340,14 @@ impl App {
             if nav_button(ui, icon::FLASK, cap("Research"), self.hud.tech_open, None, "Inspect any realm's technology [T]") {
                 self.hud.tech_open = !self.hud.tech_open;
             }
-        } else if nav_button(ui, icon::BUILDINGS, cap("Cities"), on_cities, None, "City upgrades and build queues [B]") {
-            self.toggle_ledger(LedgerTab::Cities);
+        } else {
+            let cit_r = ui.scope(|ui| nav_button(ui, icon::BUILDINGS, cap("Cities"), on_cities, None, "City upgrades and build queues [B]"));
+            if spot == Spotlight::TopCities {
+                self.paint_spotlight_rect(ui.painter(), cit_r.response.rect.shrink2(egui::vec2(1.0, 2.0)), 5.0);
+            }
+            if cit_r.inner {
+                self.toggle_ledger(LedgerTab::Cities);
+            }
         }
         if nav_button(ui, icon::GRAPH, cap("Relations"), on_rel, None, "Map of friendships and feuds [G]") {
             self.toggle_ledger(LedgerTab::Relations);
@@ -4734,7 +5357,11 @@ impl App {
         } else {
             (icon::HANDSHAKE, "Diplomacy", (props_n, WARN), "War, peace, alliances and coalitions [D]")
         };
-        if nav_button(ui, glyph, cap(label), on_dip, Some(badge), tip) {
+        let dip_r = ui.scope(|ui| nav_button(ui, glyph, cap(label), on_dip, Some(badge), tip));
+        if spot == Spotlight::TopDiplomacy {
+            self.paint_spotlight_rect(ui.painter(), dip_r.response.rect.shrink2(egui::vec2(1.0, 2.0)), 5.0);
+        }
+        if dip_r.inner {
             self.toggle_ledger(LedgerTab::Diplomacy);
         }
         if self.is_mp() {
@@ -4811,6 +5438,9 @@ impl App {
             (if hot { PILL_HOVER } else { PILL_BG }, TEXT_HEAD)
         };
         ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0_f32, if paused || voted { tint } else { EDGE_DIM }));
+        if self.active_spotlight() == Spotlight::Clock {
+            self.paint_spotlight_rect(ui.painter(), rect, 6.0);
+        }
         let glyph = if paused { icon::PLAY } else { icon::PAUSE };
         ui.painter().text(egui::pos2(rect.left() + 16.0 * s, rect.center().y), Align2::CENTER_CENTER, glyph, font_icon(13.5 * s), fg);
         if let Some(g) = vg {
@@ -5504,11 +6134,20 @@ impl App {
         if self.tool != Tool::Command {
             let accent = self.tool.accent();
             let mut exit_mode = false;
-            // Leave room for the outliner on the right.
-            let half = (self.hud.outliner_left - 10.0).min(ctx.screen_rect().right() - 14.0) - ctx.screen_rect().center().x;
-            let max_w = (half * 2.0 - 30.0).clamp(300.0, 700.0 * self.settings.ui_font_scale.max(1.0));
+            // Leave room for the top-left tutorial card (if open) and the outliner on the right.
+            let screen = ctx.screen_rect();
+            let left_bound = (self.hud.tutorial_right + 10.0).max(screen.left() + 14.0);
+            let right_bound = (self.hud.outliner_left - 10.0).min(screen.right() - 14.0);
+            let avail = (right_bound - left_bound).max(260.0);
+            let max_w = avail.min(700.0 * self.settings.ui_font_scale.max(1.0));
+            let cx = if self.hud.tutorial_right > 0.0 {
+                (left_bound + right_bound) * 0.5
+            } else {
+                screen.center().x
+            };
             let area = egui::Area::new(egui::Id::new("active_mode_banner"))
-                .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])
+                .pivot(Align2::CENTER_TOP)
+                .fixed_pos(egui::pos2(cx, self.hud.top_stack_y))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     card_frame(CARD_BG, accent, egui::Margin::symmetric(14.0, 9.0)).show(ui, |ui| {
@@ -5524,7 +6163,7 @@ impl App {
                         ui.label(RichText::new(self.tool.hint()).color(TEXT_BODY));
                         if self.tool == Tool::FoundCity {
                             ui.add_space(3.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 for (lbl, rgb) in [
                                     ("Barren", Color32::from_rgb(95, 65, 52)),
@@ -5607,6 +6246,10 @@ impl App {
                                     ui.label(RichText::new(format!("You need {cost:.0} gold and have {treasury:.0}")).small().color(BAD));
                                 }
                             });
+                            let slot_num: u8 = key.parse().unwrap_or(0);
+                            if self.active_spotlight() == Spotlight::Dock(slot_num) && self.tool != tool {
+                                self.paint_spotlight_rect(ui.painter(), resp.rect, 6.0);
+                            }
                             if resp.clicked() && unlocked {
                                 self.tool = tool;
                                 if tool != Tool::BuildRoad {
@@ -5989,7 +6632,7 @@ impl App {
             return;
         }
         let ui_s = self.settings.ui_font_scale;
-        let top_off = self.top_bar_h() + 10.0;
+        let top_off = (self.top_bar_h() + 10.0).max(self.hud.tutorial_bottom);
         let w = (270.0 * (1.0 + (ui_s - 1.0) * 0.7)).clamp(260.0, 420.0);
         let pulse = 0.5 + 0.5 * (self.start.elapsed().as_secs_f32() * 5.0).sin();
         let mut jump: Option<(f32, f32, Option<Selection>)> = None;
@@ -6226,34 +6869,40 @@ impl App {
                             self.campaign.fog_enabled = fog;
                             self.campaign.refresh_vision();
                             self.ribbons_dirty = true;
+                            self.record_guided(GuidedEvent::ToggledMapLayer);
                             self.log_event("fog_toggle", json!({ "fog_enabled": fog }));
                         }
                         let mut prefs_changed = false;
                         if layer_toggle(ui, icon::WAVES, cap("Sea"), self.overlays.sea, "Sea control") {
                             self.overlays.sea = !self.overlays.sea;
                             self.settings.show_sea_overlay = self.overlays.sea;
+                            self.record_guided(GuidedEvent::ToggledMapLayer);
                             prefs_changed = true;
                         }
                         if layer_toggle(ui, icon::BOAT, cap("Lanes"), self.overlays.lanes, "Shipping lanes") {
                             self.overlays.lanes = !self.overlays.lanes;
                             self.settings.show_shipping_lanes = self.overlays.lanes;
                             self.ribbons_dirty = true;
+                            self.record_guided(GuidedEvent::ToggledMapLayer);
                             prefs_changed = true;
                         }
                         if layer_toggle(ui, icon::ROAD_HORIZON, cap("Roads"), self.overlays.roads, "Highways and railways") {
                             self.overlays.roads = !self.overlays.roads;
                             self.settings.show_roads = self.overlays.roads;
                             self.ribbons_dirty = true;
+                            self.record_guided(GuidedEvent::ToggledMapLayer);
                             prefs_changed = true;
                         }
                         if layer_toggle(ui, icon::MAP_PIN, cap("Names"), self.overlays.ref_cities, "World place names") {
                             self.overlays.ref_cities = !self.overlays.ref_cities;
                             self.settings.show_place_names = self.overlays.ref_cities;
+                            self.record_guided(GuidedEvent::ToggledMapLayer);
                             prefs_changed = true;
                         }
                         if layer_toggle(ui, icon::SCROLL, cap("Events"), self.hud.ticker_open, "Recent world events") {
                             self.hud.ticker_open = !self.hud.ticker_open;
                             self.settings.show_event_ticker = self.hud.ticker_open;
+                            self.record_guided(GuidedEvent::ToggledMapLayer);
                             prefs_changed = true;
                         }
                         ui.menu_button(RichText::new(icon::STACK).font(font_icon(15.0 * scale_of(ui))).color(TEXT_DIM), |ui| {
@@ -6282,6 +6931,9 @@ impl App {
                     });
                 });
             });
+        if self.active_spotlight() == Spotlight::MapLayers {
+            self.paint_spotlight_rect(&ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("map_layers_spot"))), area.response.rect, 7.0);
+        }
         self.hud.layers_rect = area.response.rect;
     }
 
@@ -7728,6 +8380,9 @@ impl App {
                     self.hud.camera_target = None;
                     self.hud.camera_dist_target = None;
                     let d = response.drag_delta();
+                    if d.length_sq() > 1.0 {
+                        self.record_guided(GuidedEvent::MovedCamera);
+                    }
                     self.camera.orbit_drag(d.x, d.y, rect.height());
                 }
                 if response.hovered() {
@@ -7735,6 +8390,7 @@ impl App {
                     if scroll.abs() > 0.01 {
                         self.hud.camera_dist_target = None;
                         self.camera.zoom(scroll);
+                        self.record_guided(GuidedEvent::MovedCamera);
                     }
                 }
                 let aspect = rect.width() / rect.height().max(1.0);
@@ -8499,7 +9155,24 @@ impl App {
             }
         }
 
-        // Pass 3c: Allied War Target beacon on the globe.
+        // Pass 3c: Allied War Target beacon + Guided Tutorial compass beacon on the globe.
+        if let Some((la, lo, _, label)) = self.guided_beacon_coords() {
+            if let Some(sp) = self.screen(la, lo, rect) {
+                let pulse = 0.5 + 0.5 * (t_anim * 3.8).sin();
+                let r = 16.0 + 5.0 * pulse;
+                let col = with_alpha(BRASS_BRIGHT, (165.0 + 85.0 * pulse) as u8);
+                painter.circle_stroke(sp, r, Stroke::new(2.0_f32, col));
+                painter.circle_stroke(sp, r + 5.0, Stroke::new(1.0_f32, with_alpha(BRASS, (90.0 + 60.0 * pulse) as u8)));
+                for k in 0..4 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                    let d = egui::vec2(a.cos(), a.sin());
+                    painter.line_segment([sp + d * (r - 4.0), sp + d * (r + 4.0)], Stroke::new(1.6_f32, col));
+                }
+                let tag = format!("Guide: {label}");
+                let g = painter.layout_no_wrap(tag.clone(), font_bold(10.5 * map_s), col).size();
+                halo_text(painter, sp + egui::vec2(-g.x * 0.5, r + 6.0), &tag, font_bold(10.5 * map_s), col, 210);
+            }
+        }
         if let Some(wt) = human.and_then(|m| c.war_target_of(m)) {
             if let Some(sp) = self.screen(wt.lat, wt.lon, rect) {
                 let pulse = 0.5 + 0.5 * (t_anim * 4.5).sin();
@@ -9648,6 +10321,7 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.central(ctx);
         if !self.hud.summary.open {
+            self.guided_tutorial_panel(ctx);
             self.supremacy_banner(ctx);
             self.outliner_panel(ctx);
             self.inspector_card(ctx);

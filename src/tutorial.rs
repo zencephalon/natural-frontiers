@@ -1,10 +1,19 @@
-//! Guided first-campaign field guide (non-blocking 5-step onboarding).
+//! Onboarding guides:
 //!
-//! Introduces Natural Frontiers' core fluid-influence loop—fluid borders,
-//! supply & movement, maritime shipping lanes, sieges & occupation unrest, and
-//! diplomacy/research/victory—without locking the player inside modal dialogs.
+//! 1. [`TutorialState`]: lightweight non-blocking 5-step Field Guide shown on a
+//!    player's first regular campaign (and replayable from Settings).
+//! 2. [`GuidedTutorial`]: full 10-stage interactive curriculum for the dedicated
+//!    `"Tutorial"` scenario (3-power Western Europe map), covering every action
+//!    and simulation mechanic in Natural Frontiers with live objective tracking,
+//!    camera beacons, UI spotlight cues, and save/load persistence.
 
-/// High-level player actions that acknowledge the current guide step.
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// 1. Lightweight 5-step Field Guide (regular campaigns)
+// ---------------------------------------------------------------------------
+
+/// High-level player actions that acknowledge the current field-guide step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TutorialEvent {
     Unpaused,
@@ -55,7 +64,7 @@ pub const TUTORIAL_STEPS: [TutorialStep; 5] = [
     },
 ];
 
-/// Live state for the optional field guide overlay.
+/// Live state for the optional field guide overlay on non-tutorial campaigns.
 #[derive(Clone, Debug, Default)]
 pub struct TutorialState {
     pub active: bool,
@@ -128,6 +137,538 @@ impl TutorialState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 2. Full 10-stage Interactive Tutorial Scenario ("Tutorial")
+// ---------------------------------------------------------------------------
+
+/// Concrete player actions and world milestones tracked across the 10-stage
+/// interactive tutorial. Each variant maps to a stable bit index (`0..64`) so
+/// early accomplishments carry forward seamlessly into later stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GuidedEvent {
+    MovedCamera = 0,
+    Unpaused = 1,
+    ToggledMapLayer = 2,
+    SelectedOwnArmy = 3,
+    OrderedArmy = 4,
+    HaltedUnit = 5,
+    RaisedArmy = 6,
+    SplitArmy = 7,
+    ChangedPosture = 8,
+    MergedArmies = 9,
+    FoundedCity = 10,
+    BuiltCityUpgrade = 11,
+    BuiltRoad = 12,
+    InspectedPort = 13,
+    OrderedFleet = 14,
+    BuiltFleet = 15,
+    OpenedResearch = 16,
+    PickedTech = 17,
+    SetResearchFunding = 18,
+    OpenedLedger = 19,
+    RaisedScout = 20,
+    OrderedScout = 21,
+    SpottedRivalUnit = 22,
+    OpenedDiplomacy = 23,
+    ForgedAlliance = 24,
+    SetWarTarget = 25,
+    DeclaredWar = 26,
+    EngagedOrBlockaded = 27,
+    CapturedCity = 28,
+    OfferedPeaceOrWon = 29,
+}
+
+impl GuidedEvent {
+    #[inline]
+    pub const fn bit(self) -> u64 {
+        1u64 << (self as u8)
+    }
+}
+
+/// Which HUD control should gently pulse with a spotlight cue during a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spotlight {
+    None,
+    Clock,
+    MapLayers,
+    Inspector,
+    /// Bottom command dock slot (`1..=6`: Command, City, Army, Fleet, Scout, Road).
+    Dock(u8),
+    TopDiplomacy,
+    TopCities,
+    TopResearch,
+    TopLedger,
+}
+
+/// Where to draw the golden Tutorial compass beacon on the globe and where
+/// "Show on map" should pan the camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BeaconTarget {
+    Coords {
+        lat_deg: f32,
+        lon_deg: f32,
+        dist: f32,
+        label: &'static str,
+    },
+    OwnArmy,
+    OwnPort,
+    RivalFrontier,
+    FriendlyCapital,
+    RivalCapital,
+}
+
+/// One live-checked objective inside a tutorial stage.
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectiveSpec {
+    pub event: GuidedEvent,
+    pub label: &'static str,
+    pub spotlight: Spotlight,
+}
+
+/// Static curriculum definition for one stage of the interactive Tutorial scenario.
+#[derive(Clone, Copy, Debug)]
+pub struct StageSpec {
+    pub title: &'static str,
+    pub short_title: &'static str,
+    pub briefing: &'static str,
+    pub tip: &'static str,
+    pub objectives: &'static [ObjectiveSpec],
+    pub beacon: Option<BeaconTarget>,
+    /// Keeps AI peace guard active during peaceful learning stages.
+    pub peace_guarded: bool,
+}
+
+pub const GUIDED_STAGES: [StageSpec; 10] = [
+    // Stage 1
+    StageSpec {
+        title: "The Living Map & Time",
+        short_title: "Map & Time",
+        briefing: "In Natural Frontiers, influence is a fluid. Your cities radiate glowing territory across fertile plains and rivers, while mountains like the Pyrenees dam it back. Pausing is your superpower—take all the time you need.",
+        tip: "Drag to turn the globe, scroll to zoom, Space to pause/resume, and + / − to change speed. Hover Treasury or Manpower at the top for live breakdowns.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::MovedCamera,
+                label: "Drag or scroll the globe to survey France, Britain, and Spain",
+                spotlight: Spotlight::None,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::Unpaused,
+                label: "Press Space (or click Play) to unpause and let time flow",
+                spotlight: Spotlight::Clock,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::ToggledMapLayer,
+                label: "Toggle a map layer at bottom-right (Sea, Lanes, Names) or Forces [O]",
+                spotlight: Spotlight::MapLayers,
+            },
+        ],
+        beacon: Some(BeaconTarget::Coords {
+            lat_deg: 45.0,
+            lon_deg: 1.5,
+            dist: 1.72,
+            label: "France & the Pyrenees",
+        }),
+        peace_guarded: true,
+    },
+    // Stage 2
+    StageSpec {
+        title: "Armies, Supply & Rivers",
+        short_title: "Armies & Supply",
+        briefing: "Left-click an army and right-click the globe to march (hold Shift + right-click to march overland only). Armies reinforce in ≥25% friendly fluid (Supplied), weaken when Strained, and starve if Cut off.",
+        tip: "Crossing an unbridged river slows armies to 30% and leaves them Exposed—friendly cities and roads provide safe bridges. Halting [H] lets a supplied army entrench over 15 days for strong cover.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::SelectedOwnArmy,
+                label: "Left-click Armée du Nord (or pick it in Forces and cities)",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::OrderedArmy,
+                label: "Right-click southern France to march your army toward the frontier",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::HaltedUnit,
+                label: "Press H (or click Halt in the inspector) to stop and hold ground",
+                spotlight: Spotlight::Inspector,
+            },
+        ],
+        beacon: Some(BeaconTarget::OwnArmy),
+        peace_guarded: true,
+    },
+    // Stage 3
+    StageSpec {
+        title: "Raising & Maneuvering Forces",
+        short_title: "Maneuvers",
+        briefing: "Armies draft men from the arable basin around a friendly city—draining a basin lowers local harvest until it regrows. Split [S] to cover two fronts, Merge [M] to mass strength, and toggle Posture [P] between Engage and Hold.",
+        tip: "Mustering armies can be paused, deployed early, or cancelled in their inspector. Shift-click, Shift-drag a box, or double-click to multi-select; press X on friendly land to disband and return 80% of men home.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::RaisedArmy,
+                label: "Press 3 (Army) and click near Paris or Lyon to start a muster",
+                spotlight: Spotlight::Dock(3),
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::SplitArmy,
+                label: "Select an army and press S (or click Split) to form a detachment",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::ChangedPosture,
+                label: "Press P (or click Posture) to switch between Engage and Hold",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::MergedArmies,
+                label: "Select two armies (Shift-click or box-drag) and press M to merge",
+                spotlight: Spotlight::Inspector,
+            },
+        ],
+        beacon: Some(BeaconTarget::Coords {
+            lat_deg: 48.86,
+            lon_deg: 2.35,
+            dist: 1.55,
+            label: "Paris Basin",
+        }),
+        peace_guarded: true,
+    },
+    // Stage 4
+    StageSpec {
+        title: "Cities, Buildings & Roads",
+        short_title: "Cities & Roads",
+        briefing: "Press 2 (City) to reveal the fertility heatmap and found a settlement inside your glowing frontier—coastal sites become Ports! Click any city to construct upgrades inside its slots, or press 6 (Road) to link two cities.",
+        tip: "Granaries boost levies, Markets earn tax, Universities generate research, Depots speed reinforcement, and Fortresses double siege hold. Highways bridge rivers, speed marches, and carry overland trade. Manage all cities in Cities [B].",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::FoundedCity,
+                label: "Press 2 (City) and found a settlement on fertile green land",
+                spotlight: Spotlight::Dock(2),
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::BuiltCityUpgrade,
+                label: "Click Paris (or open Cities [B]) and build any city upgrade",
+                spotlight: Spotlight::TopCities,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::BuiltRoad,
+                label: "Press 6 (Road), click Paris, then click Lyon (or another city)",
+                spotlight: Spotlight::Dock(6),
+            },
+        ],
+        beacon: Some(BeaconTarget::Coords {
+            lat_deg: 47.20,
+            lon_deg: -1.55,
+            dist: 1.55,
+            label: "Nantes (Fertile Coast)",
+        }),
+        peace_guarded: true,
+    },
+    // Stage 5
+    StageSpec {
+        title: "Ports, Fleets & Sea Lanes",
+        short_title: "Sea Power",
+        briefing: "Coastal ports link automatically into maritime shipping lanes that fund your treasury and boost coastal authority. Notice your Brest–Marseille lane squeezing past Spain at Gibraltar—hostile fleets there can choke your trade!",
+        tip: "Ordering an army across water embarks it via a friendly port, but convoys are vulnerable to fleets and open-beach landings leave troops exposed. Ports also unlock Drydocks, Coastal Batteries, and Custom Houses.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::InspectedPort,
+                label: "Click Marseille or Brest to inspect its harbour and shipping lanes",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::OrderedFleet,
+                label: "Select Marseille Squadron and right-click the Western Med to patrol",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::BuiltFleet,
+                label: "Press 4 (Fleet) and click Marseille or Brest to launch a new squadron",
+                spotlight: Spotlight::Dock(4),
+            },
+        ],
+        beacon: Some(BeaconTarget::OwnPort),
+        peace_guarded: true,
+    },
+    // Stage 6
+    StageSpec {
+        title: "Research & State Finances",
+        short_title: "Tech & Economy",
+        briefing: "Open Research [T] to explore 36 technologies across 6 branches—unlocking Tier 2 advances your realm into the Rail Era (Railways, Steamships, Telegraph). Spend surplus gold on Research Patronage to accelerate breakthroughs.",
+        tip: "Open the Ledger [L] to compare Powers, Trade, and Chronicle. Large realms pay Governing Costs, and an idle gold hoard leaks to Graft—keep investing in cities, roads, forces, and research.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::OpenedResearch,
+                label: "Press T (or click Research) to open the technology tree",
+                spotlight: Spotlight::TopResearch,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::PickedTech,
+                label: "Select a technology to research (e.g. Railways or Steamships)",
+                spotlight: Spotlight::TopResearch,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::SetResearchFunding,
+                label: "Raise Research Patronage above 0g/d inside the Research window",
+                spotlight: Spotlight::TopResearch,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::OpenedLedger,
+                label: "Press L (or click Ledger) to check Powers and Trade",
+                spotlight: Spotlight::TopLedger,
+            },
+        ],
+        beacon: None,
+        peace_guarded: true,
+    },
+    // Stage 7
+    StageSpec {
+        title: "Fog of War & Scouting",
+        short_title: "Scouts & Fog",
+        briefing: "Terrain stays clear like an atlas, while rival units hide in Military Fog until spotted—leaving 45-day last-seen ghosts if they vanish. High ground boosts vision and mountain ridges block it. AI realms obey the exact same fog.",
+        tip: "Press 5 (Scout) to raise fast, long-sighted riders who can even launch dispatch boats from any coast. Right-clicking a visible enemy unit orders Pursuit to shadow or chase them.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::RaisedScout,
+                label: "Press 5 (Scout) and click near Lyon or Bordeaux to raise riders",
+                spotlight: Spotlight::Dock(5),
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::OrderedScout,
+                label: "Select your Scout and right-click across the Pyrenees toward Spain",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::SpottedRivalUnit,
+                label: "Ride close enough to spot a Spanish army or fleet through the fog",
+                spotlight: Spotlight::None,
+            },
+        ],
+        beacon: Some(BeaconTarget::RivalFrontier),
+        peace_guarded: true,
+    },
+    // Stage 8
+    StageSpec {
+        title: "Diplomacy & Alliances",
+        short_title: "Diplomacy",
+        briefing: "Campaigns open at peace. Open Diplomacy [D] (and Relations [G]) to read opinion drivers. Send Gold Subsidies to warm relations, or forge an Alliance for shared vision, supply, trade lanes, and mutual defense.",
+        tip: "In longer games, strained allies may ask for subsidies and runaway leaders spark Coalitions. Setting an Allied War Target tells your ally where to focus its armies and fleets.",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::OpenedDiplomacy,
+                label: "Press D (or click Diplomacy) to review Britain and Spain",
+                spotlight: Spotlight::TopDiplomacy,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::ForgedAlliance,
+                label: "Propose an Alliance with Britain (they welcome your pact!)",
+                spotlight: Spotlight::TopDiplomacy,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::SetWarTarget,
+                label: "Click Barcelona or Zaragoza and set an Allied War Target for Britain",
+                spotlight: Spotlight::Inspector,
+            },
+        ],
+        beacon: Some(BeaconTarget::FriendlyCapital),
+        peace_guarded: true,
+    },
+    // Stage 9
+    StageSpec {
+        title: "War, Sieges & Occupation",
+        short_title: "War & Sieges",
+        briefing: "Time for steel! Declare War on Spain (requires a second click to confirm)—allied Britain joins you and the peace guard lifts. Outnumbered, flanked, cut-off, or fording armies lose Morale and Rout for 8 days.",
+        tip: "Park a fleet off Barcelona to blockade Spanish trade. Besiege a city from the same river bank and hold ~4 days to capture it. Newly taken cities start Restless—keep an army nearby to garrison them or they revolt after 30 days!",
+        objectives: &[
+            ObjectiveSpec {
+                event: GuidedEvent::DeclaredWar,
+                label: "Declare War on Spain in Diplomacy [D] or from a Spanish city",
+                spotlight: Spotlight::TopDiplomacy,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::EngagedOrBlockaded,
+                label: "Engage Spanish forces or blockade Barcelona with a fleet",
+                spotlight: Spotlight::None,
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::CapturedCity,
+                label: "Besiege and capture a Spanish city (like Zaragoza or Barcelona)",
+                spotlight: Spotlight::None,
+            },
+        ],
+        beacon: Some(BeaconTarget::RivalFrontier),
+        peace_guarded: false,
+    },
+    // Stage 10
+    StageSpec {
+        title: "Peace Terms, Victory & Multiplayer",
+        short_title: "Victory & MP",
+        briefing: "Captured cities and battles build War Score. Open Diplomacy [D] → Terms to draft a Peace Treaty demanding cities or gold—or conquer Spain outright! Campaigns are won by Conquest or by holding Supremacy (45%+ power for 240 days after Day 365).",
+        tip: "Ready for Multiplayer? Online tables use the exact same controls, plus Quorum Pause, Table Chat / Private DMs, and Map Pings. Press F1 anytime for the complete controls sheet!",
+        objectives: &[ObjectiveSpec {
+            event: GuidedEvent::OfferedPeaceOrWon,
+            label: "Open Diplomacy [D] → Terms and offer a Peace Treaty (or conquer Spain)",
+            spotlight: Spotlight::TopDiplomacy,
+        }],
+        beacon: Some(BeaconTarget::RivalCapital),
+        peace_guarded: false,
+    },
+];
+
+/// Serializable progress for the 10-stage interactive Tutorial scenario.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidedTutorial {
+    pub active: bool,
+    pub stage: usize,
+    #[serde(default)]
+    pub stage_done_mask: u16,
+    #[serde(default)]
+    pub completed_stages: u16,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub graduated: bool,
+    /// Bitmask of [`GuidedEvent`]s completed at any point in this tutorial run.
+    #[serde(default)]
+    pub achieved_events: u64,
+}
+
+impl GuidedTutorial {
+    /// Start a fresh 10-stage guided tutorial at Stage 1.
+    pub fn start_new() -> Self {
+        Self {
+            active: true,
+            stage: 0,
+            stage_done_mask: 0,
+            completed_stages: 0,
+            collapsed: false,
+            graduated: false,
+            achieved_events: 0,
+        }
+    }
+
+    pub fn inactive() -> Self {
+        Self::default()
+    }
+
+    pub fn total_stages(&self) -> usize {
+        GUIDED_STAGES.len()
+    }
+
+    pub fn current(&self) -> Option<&'static StageSpec> {
+        self.active
+            .then(|| &GUIDED_STAGES[self.stage.min(GUIDED_STAGES.len() - 1)])
+    }
+
+    pub fn is_last(&self) -> bool {
+        self.stage + 1 >= GUIDED_STAGES.len()
+    }
+
+    /// Whether the Tutorial peace guard should currently be active.
+    pub fn should_peace_guard(&self) -> bool {
+        self.current().is_some_and(|st| st.peace_guarded)
+    }
+
+    /// Whether objective `idx` of the current stage is complete.
+    pub fn objective_done(&self, idx: usize) -> bool {
+        (self.stage_done_mask & (1u16 << idx)) != 0
+    }
+
+    /// Count of `(done, total)` objectives in the current stage.
+    pub fn stage_counts(&self) -> (usize, usize) {
+        let Some(st) = self.current() else { return (0, 0) };
+        let total = st.objectives.len();
+        let done = (0..total).filter(|&i| self.objective_done(i)).count();
+        (done, total)
+    }
+
+    /// True once every objective in the current stage is checked off.
+    pub fn stage_complete(&self) -> bool {
+        let (done, total) = self.stage_counts();
+        total > 0 && done >= total
+    }
+
+    /// The HUD spotlight for the first unfinished objective in the current stage.
+    pub fn active_spotlight(&self) -> Spotlight {
+        let Some(st) = self.current() else { return Spotlight::None };
+        for (i, obj) in st.objectives.iter().enumerate() {
+            if !self.objective_done(i) {
+                return obj.spotlight;
+            }
+        }
+        Spotlight::None
+    }
+
+    /// Record a player action or live campaign milestone. Returns `true` if this
+    /// call newly checked off an objective in the current stage (for SFX cue).
+    pub fn record(&mut self, ev: GuidedEvent) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.achieved_events |= ev.bit();
+        self.sync_current_stage_mask()
+    }
+
+    /// Check off any objective on the current stage whose event is already in
+    /// `achieved_events`. Returns `true` if at least one objective flipped on.
+    fn sync_current_stage_mask(&mut self) -> bool {
+        let Some(st) = self.current() else { return false };
+        let prev = self.stage_done_mask;
+        for (i, obj) in st.objectives.iter().enumerate() {
+            if (self.achieved_events & obj.event.bit()) != 0 {
+                self.stage_done_mask |= 1u16 << i;
+            }
+        }
+        let changed = self.stage_done_mask != prev;
+        if self.stage_complete() {
+            self.completed_stages |= 1u16 << self.stage;
+        }
+        changed
+    }
+
+    /// Jump directly to stage `idx` (0-based), preserving previously achieved events.
+    pub fn go_to(&mut self, idx: usize) {
+        if !self.active || idx >= GUIDED_STAGES.len() {
+            return;
+        }
+        self.stage = idx;
+        self.stage_done_mask = 0;
+        self.collapsed = false;
+        self.sync_current_stage_mask();
+    }
+
+    /// Advance to the next stage. Returns `true` when graduating after Stage 10.
+    pub fn next(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.completed_stages |= 1u16 << self.stage;
+        if self.stage + 1 >= GUIDED_STAGES.len() {
+            self.active = false;
+            self.graduated = true;
+            return true;
+        }
+        self.stage += 1;
+        self.stage_done_mask = 0;
+        self.sync_current_stage_mask();
+        false
+    }
+
+    pub fn prev(&mut self) {
+        if self.active && self.stage > 0 {
+            self.go_to(self.stage - 1);
+        }
+    }
+
+    pub fn dismiss(&mut self) {
+        self.active = false;
+    }
+
+    pub fn restart(&mut self) {
+        *self = Self::start_new();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +708,63 @@ mod tests {
         assert_eq!(t.step, 0);
         t.dismiss();
         assert!(!t.active);
+    }
+
+    #[test]
+    fn guided_tutorial_tracks_all_10_stages_and_carries_early_events() {
+        let mut g = GuidedTutorial::start_new();
+        assert!(g.active);
+        assert_eq!(g.total_stages(), 10);
+        assert_eq!(g.stage, 0);
+        assert!(g.should_peace_guard());
+        assert_eq!(g.active_spotlight(), Spotlight::None);
+
+        // Completing a later-stage action early (e.g. founding a city) is remembered
+        // without falsely checking off Stage 1's objectives.
+        assert!(!g.record(GuidedEvent::FoundedCity));
+        assert_eq!(g.stage_counts(), (0, 3));
+
+        // Complete Stage 1 objectives one by one.
+        assert!(g.record(GuidedEvent::MovedCamera));
+        assert_eq!(g.active_spotlight(), Spotlight::Clock);
+        assert!(g.record(GuidedEvent::Unpaused));
+        assert_eq!(g.active_spotlight(), Spotlight::MapLayers);
+        assert!(g.record(GuidedEvent::ToggledMapLayer));
+        assert!(g.stage_complete());
+        assert_eq!(g.active_spotlight(), Spotlight::None);
+
+        // Jump to Stage 4 (index 3): early FoundedCity is already checked off!
+        g.go_to(3);
+        assert!(g.objective_done(0));
+        assert!(!g.objective_done(1));
+        assert_eq!(g.active_spotlight(), Spotlight::TopCities);
+
+        // Stage 9 (index 8) drops the peace guard.
+        g.go_to(8);
+        assert!(!g.should_peace_guard());
+        assert!(g.record(GuidedEvent::DeclaredWar));
+        assert!(g.record(GuidedEvent::EngagedOrBlockaded));
+        assert!(g.record(GuidedEvent::CapturedCity));
+        assert!(g.stage_complete());
+
+        // Advance to Stage 10 and graduate.
+        assert!(!g.next());
+        assert!(g.is_last());
+        assert!(g.record(GuidedEvent::OfferedPeaceOrWon));
+        assert!(g.stage_complete());
+        assert!(g.next());
+        assert!(!g.active);
+        assert!(g.graduated);
+    }
+
+    #[test]
+    fn guided_tutorial_serde_roundtrip() {
+        let mut g = GuidedTutorial::start_new();
+        g.record(GuidedEvent::MovedCamera);
+        g.go_to(4);
+        g.record(GuidedEvent::InspectedPort);
+        let json = serde_json::to_string(&g).unwrap();
+        let back: GuidedTutorial = serde_json::from_str(&json).unwrap();
+        assert_eq!(g, back);
     }
 }

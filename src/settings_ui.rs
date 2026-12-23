@@ -223,10 +223,21 @@ impl App {
                     draft.reset_typography();
                     changed = true;
                 }
-                if ui.button("Replay field guide").on_hover_text("Show the 5-step onboarding guide again").clicked() {
-                    draft.tutorial_completed = false;
-                    self.tutorial.restart();
-                    changed = true;
+                let tut_lbl = if self.campaign.is_tutorial() { "Restart tutorial" } else { "Replay field guide" };
+                let tut_tip = if self.campaign.is_tutorial() {
+                    "Restart the 10-stage interactive tutorial from Stage 1"
+                } else {
+                    "Show the 5-step onboarding guide again"
+                };
+                if ui.button(tut_lbl).on_hover_text(tut_tip).clicked() {
+                    if self.campaign.is_tutorial() {
+                        self.guided_tutorial.restart();
+                        self.campaign.set_tutorial_peace_guard(true);
+                    } else {
+                        draft.tutorial_completed = false;
+                        self.tutorial.restart();
+                        changed = true;
+                    }
                 }
                 if ui.button("Reset everything").on_hover_text("Restore every setting to its default").clicked() {
                     draft = Settings::default();

@@ -341,7 +341,9 @@ pub const AI_ESCORT_MIN_NET: f32 = 0.45;
 /// AI realms only defend (no offensives) during the opening days.
 pub const AI_CALM_DAYS: f32 = 30.0;
 
-pub const THEATERS: [&str; 7] = [
+pub const TUTORIAL_THEATER: &str = "Tutorial";
+
+pub const THEATERS: [&str; 8] = [
     "Europe & Med",
     "Eurasia",
     "Americas",
@@ -349,6 +351,7 @@ pub const THEATERS: [&str; 7] = [
     "World Powers",
     "Global 64",
     "Custom Start",
+    TUTORIAL_THEATER,
 ];
 
 /// Summary of one playable nation inside a preset scenario (for the start screen).
@@ -375,6 +378,7 @@ pub struct ScenarioInfo {
     /// Overview camera `(lat_deg, lon_deg, distance)`.
     pub camera: (f32, f32, f32),
     pub is_custom: bool,
+    pub is_tutorial: bool,
     pub nations: Vec<NationPreview>,
 }
 
@@ -441,6 +445,14 @@ pub fn scenario_info(theater: &str) -> ScenarioInfo {
             true,
             &[],
         ),
+        TUTORIAL_THEATER => (
+            TUTORIAL_THEATER,
+            "Guided 10-Stage Campaign",
+            "Learn every mechanic in stages on a compact 3-power Western Europe map: lead France beside friendly Britain and rival Spain.",
+            (45.0, -0.5, 1.72),
+            false,
+            TUTORIAL,
+        ),
         _ => (
             "Europe & Med",
             "European Balance of Power",
@@ -476,6 +488,7 @@ pub fn scenario_info(theater: &str) -> ScenarioInfo {
         description,
         camera,
         is_custom,
+        is_tutorial: id == TUTORIAL_THEATER,
         nations,
     }
 }
@@ -2001,6 +2014,10 @@ pub struct Campaign {
     /// The realm that won by supremacy.
     #[serde(default)]
     pub winner: Option<usize>,
+    /// True during the peaceful opening stages of the Tutorial scenario: blocks
+    /// surprise AI war declarations and premature alliance breaks until the war stage.
+    #[serde(default)]
+    pub tutorial_peace_guard: bool,
     /// Derived per-cell urban/harbour levy capacity cache (rebuilt on demand, never cloned/saved).
     #[serde(skip)]
     urban_levy_cache: Transient<UrbanLevyCache>,
@@ -2113,6 +2130,33 @@ pub fn palette() -> [[f32; 3]; MAX_POLITIES] {
 pub fn palette_color(idx: usize) -> [f32; 3] {
     palette()[idx % MAX_POLITIES]
 }
+
+const TUTORIAL: &[PolitySeed] = &[
+    PolitySeed {
+        name: "France",
+        color: C_BLUE,
+        cities: &[("Paris", 48.86, 2.35), ("Lyon", 45.76, 4.84), ("Bordeaux", 44.84, -0.58)],
+        ports: &[("Marseille", 43.30, 5.37), ("Brest", 48.39, -4.49)],
+        armies: &[("Armée du Nord", 47.60, 2.50)],
+        fleets: &[("Marseille Squadron", 43.10, 5.90)],
+    },
+    PolitySeed {
+        name: "Britain",
+        color: C_RED,
+        cities: &[("London", 51.51, -0.13), ("Manchester", 53.48, -2.24), ("Edinburgh", 55.95, -3.19)],
+        ports: &[("Portsmouth", 50.80, -1.09), ("Dublin", 53.34, -6.20)],
+        armies: &[("Home Army", 51.30, 0.40)],
+        fleets: &[("Channel Fleet", 50.40, -1.20)],
+    },
+    PolitySeed {
+        name: "Spain",
+        color: C_ORANGE,
+        cities: &[("Madrid", 40.42, -3.70), ("Zaragoza", 41.65, -0.89), ("Seville", 37.39, -5.98)],
+        ports: &[("Barcelona", 41.39, 2.17), ("Cadiz", 36.53, -6.29)],
+        armies: &[("Army of Aragon", 41.30, -1.20)],
+        fleets: &[("Barcelona Flotilla", 41.00, 2.70)],
+    },
+];
 
 const EUROPE: &[PolitySeed] = &[
     PolitySeed {
@@ -3114,6 +3158,7 @@ impl Campaign {
             road_grid: vec![0u8; SIM_W * SIM_H],
             supremacy: None,
             winner: None,
+            tutorial_peace_guard: false,
             urban_levy_cache: Transient::default(),
             regrow_mult_cache: Transient::default(),
             outlook_cache: Transient::default(),
@@ -3136,6 +3181,7 @@ impl Campaign {
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
+            TUTORIAL_THEATER => TUTORIAL,
             "Global 64" => {
                 c.awaiting_capital = true;
                 c.push_log(
@@ -3169,14 +3215,48 @@ impl Campaign {
             }
         }
         c.ensure_relations(DipState::Peace);
-        let player = &c.polities[chosen].name;
-        c.push_log(
-            Some(chosen),
-            format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
-        );
+        if theater == TUTORIAL_THEATER {
+            c.tutorial_peace_guard = true;
+            // Give the player a comfortable treasury cushion so every tutorial build,
+            // road, scout, fleet, and subsidy step can be practiced without awkward waits.
+            if let Some(p) = c.polities.get_mut(chosen) {
+                p.treasury = START_TREASURY + 180.0;
+            }
+            // Keep Spain's opening frontier host modest so a new commander's first war is fair.
+            for a in &mut c.armies {
+                if a.owner == 2 {
+                    a.men_k = 16.0;
+                }
+            }
+            if c.polities.len() >= 3 {
+                c.adjust_goodwill(0, 1, 35.0);
+                c.adjust_goodwill(0, 2, -15.0);
+            }
+            let player = c.polities[chosen].name.clone();
+            c.push_log(
+                Some(chosen),
+                format!("Tutorial: you lead {player} on a 3-power Western Europe map. Follow the stage guide at your own pace."),
+            );
+        } else {
+            let player = &c.polities[chosen].name;
+            c.push_log(
+                Some(chosen),
+                format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
+            );
+        }
         c.refresh_vision();
         c.sync_peak_stats();
         c
+    }
+
+    /// Whether this campaign is the dedicated interactive Tutorial scenario.
+    pub fn is_tutorial(&self) -> bool {
+        self.theater == TUTORIAL_THEATER
+    }
+
+    /// Enable or lift the Tutorial's peaceful opening guard.
+    pub fn set_tutorial_peace_guard(&mut self, guarded: bool) {
+        self.tutorial_peace_guard = guarded;
     }
 
     /// Start a theater in Observer Mode where every realm is AI-controlled.
@@ -3190,6 +3270,7 @@ impl Campaign {
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
+            TUTORIAL_THEATER => TUTORIAL,
             "Global 64" => {
                 c.awaiting_capital = true;
                 let (anchor_lat, anchor_lon) = ll(41.9, 12.5);
@@ -5935,7 +6016,7 @@ impl Campaign {
     /// Whether `partner` has grown so dominant (or so few powers remain) that `ally`'s
     /// balance-of-power fear outgrows any subsidy or goodwill.
     pub fn endgame_break_reason(&self, ally: usize, partner: usize) -> Option<String> {
-        if self.sim_days < 120.0 || ally == partner {
+        if self.tutorial_peace_guard || self.sim_days < 120.0 || ally == partner {
             return None;
         }
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
@@ -6148,7 +6229,7 @@ impl Campaign {
         total_cities: usize,
         shares: &[f32],
     ) -> Option<String> {
-        if self.sim_days < 120.0 || ally == partner {
+        if self.tutorial_peace_guard || self.sim_days < 120.0 || ally == partner {
             return None;
         }
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
@@ -6384,6 +6465,9 @@ impl Campaign {
     /// and coalition calls to arms for their allies.
     pub fn declare_war(&mut self, a: usize, b: usize) -> Result<String, String> {
         self.can_declare_war(a, b)?;
+        if self.tutorial_peace_guard && (self.polities[a].is_player || self.polities[b].is_player) {
+            self.tutorial_peace_guard = false;
+        }
         self.set_relation_state(a, b, DipState::War, 0.0);
         self.polities[a].stats.wars_declared += 1;
         let (an, bn) = (self.polity_name(a).to_string(), self.polity_name(b).to_string());
@@ -14384,13 +14468,16 @@ impl Campaign {
         for p in &mut self.polities {
             p.ai_cooldown -= dt;
         }
-        // Gently decay diplomatic goodwill/mistrust back toward neutral.
-        for row in &mut self.relations {
-            for rel in row {
-                if rel.goodwill > 0.0 {
-                    rel.goodwill = (rel.goodwill - GOODWILL_DECAY_PER_DAY * dt).max(0.0);
-                } else if rel.goodwill < 0.0 {
-                    rel.goodwill = (rel.goodwill + GOODWILL_DECAY_PER_DAY * dt).min(0.0);
+        // Gently decay diplomatic goodwill/mistrust back toward neutral
+        // (paused while the Tutorial peace guard holds Britain's welcome steady).
+        if !self.tutorial_peace_guard {
+            for row in &mut self.relations {
+                for rel in row {
+                    if rel.goodwill > 0.0 {
+                        rel.goodwill = (rel.goodwill - GOODWILL_DECAY_PER_DAY * dt).max(0.0);
+                    } else if rel.goodwill < 0.0 {
+                        rel.goodwill = (rel.goodwill + GOODWILL_DECAY_PER_DAY * dt).min(0.0);
+                    }
                 }
             }
         }
@@ -14492,7 +14579,7 @@ impl Campaign {
     /// 3. War-exhaustion peace treaties (sending dispatches to the player for player-facing offers).
     fn ai_diplomacy(&mut self) {
         let n = self.polities.len();
-        if n < 2 || self.relations.len() != n {
+        if n < 2 || self.relations.len() != n || self.tutorial_peace_guard {
             return;
         }
         let (alive_realms, total_cities, _) = if self.sim_days >= 120.0 {
@@ -17376,8 +17463,13 @@ pub(crate) mod tests {
             }
             let mut c = Campaign::new(w, Era::Napoleonic, info.id);
             assert_eq!(c.polities.len(), info.nations.len(), "{}", info.id);
-            assert!(c.polities.len() >= 6 && c.polities.len() <= MAX_POLITIES, "{}", info.id);
-            assert!(c.cities.len() >= 20 && c.port_cities().count() >= 10 && c.fleets.len() >= 5, "{}", info.id);
+            if info.is_tutorial {
+                assert_eq!(c.polities.len(), 3, "{}", info.id);
+                assert!(c.cities.len() >= 12 && c.port_cities().count() >= 6 && c.fleets.len() >= 3, "{}", info.id);
+            } else {
+                assert!(c.polities.len() >= 6 && c.polities.len() <= MAX_POLITIES, "{}", info.id);
+                assert!(c.cities.len() >= 20 && c.port_cities().count() >= 10 && c.fleets.len() >= 5, "{}", info.id);
+            }
             for city in &c.cities {
                 assert!(w.is_land(city.lat, city.lon, c.era), "{}: {} not on land", info.id, city.name);
             }
@@ -17409,7 +17501,8 @@ pub(crate) mod tests {
             let (land, sea) = c.build_gpu_sources();
             assert!(land.len() <= crate::gpu_sim::MAX_SOURCES && sea.len() <= crate::gpu_sim::MAX_SOURCES);
             c.rebuild_lanes(w);
-            assert!(c.lanes.len() >= 4, "{}: {} lanes", info.id, c.lanes.len());
+            let min_lanes = if info.is_tutorial { 2 } else { 4 };
+            assert!(c.lanes.len() >= min_lanes, "{}: {} lanes", info.id, c.lanes.len());
         }
         let mut c = Campaign::new(w, Era::Napoleonic, "Custom Start");
         assert!(c.awaiting_capital && c.polities.is_empty());
@@ -17418,6 +17511,34 @@ pub(crate) mod tests {
         assert!(!c.awaiting_capital);
         assert!(c.polities.len() >= 4, "{} polities", c.polities.len());
         assert!(c.polities[0].is_player);
+    }
+
+    #[test]
+    fn tutorial_scenario_setup_and_peace_guard() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, TUTORIAL_THEATER);
+        assert!(c.is_tutorial());
+        assert!(c.tutorial_peace_guard);
+        assert_eq!(c.polities.len(), 3);
+        assert_eq!(c.polities[0].name, "France");
+        assert_eq!(c.polities[1].name, "Britain");
+        assert_eq!(c.polities[2].name, "Spain");
+        assert!(c.polities[0].treasury > START_TREASURY + 100.0);
+        // Britain welcomes an alliance from France even after long peaceful study.
+        c.sim_days = 200.0;
+        let (ok, why) = c.will_accept_alliance(0, 1);
+        assert!(ok, "Britain should accept Tutorial alliance: {why}");
+        // Peace guard suppresses AI war declarations.
+        c.ai_diplomacy();
+        assert_eq!(c.dip_state(0, 2), DipState::Peace);
+        assert_eq!(c.dip_state(1, 2), DipState::Peace);
+        // Player declaring war on Spain automatically lifts the peace guard.
+        c.propose_alliance(0, 1).expect("Britain accepts alliance");
+        assert!(c.are_allied(0, 1));
+        c.declare_war(0, 2).expect("France declares war on Spain");
+        assert!(!c.tutorial_peace_guard);
+        assert!(c.are_at_war(0, 2));
+        assert!(c.are_at_war(1, 2), "Allied Britain joins France against Spain");
     }
 
     #[test]

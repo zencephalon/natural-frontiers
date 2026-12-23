@@ -779,6 +779,7 @@ fn main() {
             fps: 0.0,
             last_substeps: 0,
             player_slots: Vec::new(),
+            guided_tutorial: None,
             campaign: c,
         };
         match telemetry::save_game(&out, &state, Some(&snap)) {
