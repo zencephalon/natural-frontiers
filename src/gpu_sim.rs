@@ -2450,7 +2450,21 @@ float land_k(Px c, Px n, vec2 off) {
         float k = min(c.cond, n.cond) * exp(-max(step_m - 140.0, 0.0) / u_barrier);
         float rc = smoothstep(0.42, 0.95, c.rank);
         float rn = smoothstep(0.42, 0.95, n.rank);
-        k *= 1.0 - 0.7 * abs(rc - rn) * barren(min(c.arab, n.arab));
+        float bank_step = abs(rc - rn);
+        k *= 1.0 - 0.7 * bank_step * barren(min(c.arab, n.arab));
+        float road_w = min(c.road, n.road);
+        if (bank_step > 0.0 && road_w <= 0.05) {
+            vec2 rf = (c.rank >= n.rank) ? c.flow : n.flow;
+            float rfl = length(rf);
+            if (rfl > 0.2) {
+                float align = abs(dot(normalize(off), rf / rfl));
+                // Unbridged cross-river drag at river banks: influence pools against major river
+                // frontiers unless carried across by a constructed highway or railway bridge,
+                // while in-channel steps keep full river corridor conductance around bends.
+                float perp = smoothstep(0.65, 0.15, align);
+                k *= 1.0 - 0.48 * perp * bank_step;
+            }
+        }
         float rw = min(rc, rn);
         if (rw > 0.0) {
             float gorge = exp(-max(step_m - 140.0, 0.0) / (2.0 * u_barrier));
@@ -2458,7 +2472,6 @@ float land_k(Px c, Px n, vec2 off) {
             float along = dot(normalize(-off), n.flow);
             k += u_river_advect * smoothstep(0.42, 0.95, n.rank) * max(along, 0.0) * gorge;
         }
-        float road_w = min(c.road, n.road);
         if (road_w > 0.05) {
             float pass = exp(-max(step_m - 140.0, 0.0) / (u_barrier * (1.0 + 1.8 * road_w)));
             k += (1.1 + 1.4 * road_w) * road_w * pass;

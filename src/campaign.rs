@@ -14,8 +14,9 @@ use crate::alerts::{Alert, AlertKind, AlertSite, AlertWatch};
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldCell, FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
 use crate::pathfind::{
-    find_army_route, find_army_route_pair, find_army_route_with_roads, find_land_path, find_sea_path,
-    find_sea_path_bounded, land_arc_clear, sea_arc_clear,
+    find_army_route, find_army_route_pair_bridged, find_army_route_with_roads,
+    find_army_route_with_roads_and_bridges, find_land_path, find_sea_path, find_sea_path_bounded,
+    land_arc_clear, sea_arc_clear,
 };
 use crate::summary::{
     build_history_sample, format_duration, CampaignHistory, CampaignOutcome, MilestoneKind, PolityStats, INITIAL_HISTORY_INTERVAL_DAYS,
@@ -222,6 +223,10 @@ pub const ARMY_DIRECT_STEER_KM: f32 = 240.0;
 pub const FLEET_COMBAT_SPEED_MULT: f32 = 0.65;
 /// Land army movement multiplier while actively engaged in combat.
 pub const ARMY_COMBAT_SPEED_MULT: f32 = 0.60;
+/// Land army movement multiplier while struggling across an unbridged river.
+pub const FORDING_SPEED_MULT: f32 = 0.30;
+/// Radius (km) around a completed friendly city that provides a permanent bridge over rivers.
+pub const CITY_BRIDGE_KM: f32 = 35.0;
 /// Maximum chase leash (km) for auto-latched `Engage` fleet pursuits before returning to hold.
 pub const FLEET_AUTO_LEASH_KM: f32 = 650.0;
 /// Maximum chase leash (km) for auto-latched `Engage` army pursuits.
@@ -1099,6 +1104,15 @@ pub struct Army {
     pub supply: SupplyStatus,
     pub in_combat: bool,
     pub landing_penalty_days: f32,
+    /// Remaining sim-days struggling across an unbridged river (`0` = clear ground).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fording_days: f32,
+    /// River rank (`2..=5`) of the active unbridged crossing (`0` when not fording).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub fording_rank: u8,
+    /// Highest river rank separating this army from an enemy it is currently fighting (`0` = none).
+    #[serde(skip)]
+    pub combat_river_rank: u8,
     /// Replacement soldiers (k / day) absorbed during the last tick.
     #[serde(skip)]
     pub reinforce_k_per_day: f32,
@@ -1159,6 +1173,19 @@ fn default_editable_day() -> f64 {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// A river crossing encountered along a plotted army route (for UI markers and summaries).
+#[derive(Clone, Copy, Debug)]
+pub struct RouteRiverCrossing {
+    pub rank: u8,
+    pub lat: f32,
+    pub lon: f32,
+    pub bridged: bool,
 }
 
 fn unset_men_k() -> f32 {
@@ -10553,6 +10580,8 @@ impl Campaign {
             target_men_k: detach_target,
             supply: a.supply,
             landing_penalty_days: a.landing_penalty_days,
+            fording_days: a.fording_days,
+            fording_rank: a.fording_rank,
             posture: a.posture,
             entrenchment: a.entrenchment,
             morale: a.morale,
@@ -10766,6 +10795,76 @@ impl Campaign {
         false
     }
 
+    /// Completed friendly city pixel coordinates acting as permanent bridges for `owner`.
+    pub fn friendly_bridge_px(&self, world: &ContinuumWorld, owner: usize) -> Vec<(usize, usize)> {
+        self.cities
+            .iter()
+            .filter(|c| !c.is_under_construction() && self.is_friendly(owner, c.owner))
+            .map(|c| world.latlon_to_px(c.lat, c.lon))
+            .collect()
+    }
+
+    /// True when a river crossing at `(cross_lat, cross_lon)` is bridged for `owner`
+    /// by either a physical Stone Highway / Railway pixel or a nearby completed friendly city.
+    pub fn is_crossing_bridged(&self, world: &ContinuumWorld, owner: usize, cross_lat: f32, cross_lon: f32) -> bool {
+        if !self.roads.is_empty() && self.road_grid.len() == SIM_W * SIM_H {
+            let (x, y) = world.latlon_to_px(cross_lat, cross_lon);
+            if self.road_grid[y * SIM_W + x] != 0 {
+                return true;
+            }
+            for &(dx, dy) in &crate::continuum::RASTER_NEIGH[..4] {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= SIM_H as i32 {
+                    continue;
+                }
+                let nx = (x as i32 + dx).rem_euclid(SIM_W as i32) as usize;
+                if self.road_grid[ny as usize * SIM_W + nx] != 0 {
+                    return true;
+                }
+            }
+        }
+        self.cities.iter().any(|c| {
+            !c.is_under_construction()
+                && self.is_friendly(owner, c.owner)
+                && great_circle_km(cross_lat, cross_lon, c.lat, c.lon) <= CITY_BRIDGE_KM
+        })
+    }
+
+    /// All distinct river crossings along a land/amphibious army route starting at `start`.
+    pub fn route_river_crossings(
+        &self,
+        world: &ContinuumWorld,
+        owner: usize,
+        start: (f32, f32),
+        waypoints: &[(f32, f32, bool)],
+    ) -> Vec<RouteRiverCrossing> {
+        let mut out: Vec<RouteRiverCrossing> = Vec::new();
+        let mut prev = start;
+        for &(la, lo, sea) in waypoints {
+            if !sea {
+                for (rank, clat, clon) in world.river_crossings_along(prev, (la, lo)) {
+                    if let Some(last) = out.last_mut() {
+                        if great_circle_km(last.lat, last.lon, clat, clon) < 15.0 {
+                            if rank > last.rank {
+                                last.rank = rank;
+                            }
+                            continue;
+                        }
+                    }
+                    let bridged = self.is_crossing_bridged(world, owner, clat, clon);
+                    out.push(RouteRiverCrossing {
+                        rank,
+                        lat: clat,
+                        lon: clon,
+                        bridged,
+                    });
+                }
+            }
+            prev = (la, lo);
+        }
+        out
+    }
+
     /// Additive field-entrenchment defense bonus currently held by `a` (before enemy piercing).
     pub fn army_entrench_bonus(&self, a: &Army) -> f32 {
         a.entrenchment.clamp(0.0, 1.0) * self.polity_effects(a.owner).entrench_cap_def
@@ -10833,7 +10932,8 @@ impl Campaign {
         let ports = if overland_only { Vec::new() } else { self.friendly_ports(owner) };
         let eff = self.polity_effects(owner);
         let (road_opt, road_profile) = self.road_grid_and_profile_for_corridor(owner, start, (t_lat, t_lon));
-        let route = find_army_route_with_roads(
+        let bridge_px = self.friendly_bridge_px(world, owner);
+        let route = find_army_route_with_roads_and_bridges(
             world,
             self.era,
             start,
@@ -10841,6 +10941,7 @@ impl Campaign {
             &ports,
             road_opt,
             road_profile,
+            &bridge_px,
             eff.army_speed_km_per_day,
             eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR,
         )
@@ -11062,7 +11163,8 @@ impl Campaign {
             .filter_map(|c| c.harbour.as_ref().map(|h| (c.lat, c.lon, h.water_lat, h.water_lon)))
             .collect();
 
-        let (best, land_only) = find_army_route_pair(
+        let bridge_px = self.friendly_bridge_px(world, pid);
+        let (best, land_only) = find_army_route_pair_bridged(
             world,
             self.era,
             start,
@@ -11070,6 +11172,7 @@ impl Campaign {
             &safe_ports,
             road_opt,
             road_profile,
+            &bridge_px,
             eff.army_speed_km_per_day,
             eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR,
             0.70,
@@ -12442,9 +12545,48 @@ impl Campaign {
             .filter(|c| !c.is_under_construction() && c.is_port())
             .map(|c| (c.owner, c.lat, c.lon))
             .collect();
+        let city_bridges: Vec<(usize, f32, f32)> = self
+            .cities
+            .iter()
+            .filter(|c| !c.is_under_construction())
+            .map(|c| (c.owner, c.lat, c.lon))
+            .collect();
+        let n_pol = self.polities.len();
+        let mut friend_mask = vec![0u64; n_pol];
+        for p in 0..n_pol.min(MAX_POLITIES) {
+            let mut fm = 0u64;
+            for q in 0..n_pol.min(MAX_POLITIES) {
+                if self.is_friendly(p, q) {
+                    fm |= 1u64 << q;
+                }
+            }
+            friend_mask[p] = fm;
+        }
+        let is_bridged_step = |owner: usize, clat: f32, clon: f32| -> bool {
+            if let Some(g) = road_grid {
+                let (x, y) = world.latlon_to_px(clat, clon);
+                if g[y * SIM_W + x] != 0 {
+                    return true;
+                }
+                for &(dx, dy) in &crate::continuum::RASTER_NEIGH[..4] {
+                    let ny = y as i32 + dy;
+                    if ny < 0 || ny >= SIM_H as i32 {
+                        continue;
+                    }
+                    let nx = (x as i32 + dx).rem_euclid(SIM_W as i32) as usize;
+                    if g[ny as usize * SIM_W + nx] != 0 {
+                        return true;
+                    }
+                }
+            }
+            let fm = friend_mask.get(owner).copied().unwrap_or(0);
+            city_bridges.iter().any(|&(co, la, lo)| {
+                (co == owner || (co < MAX_POLITIES && (fm & (1u64 << co)) != 0))
+                    && great_circle_km(clat, clon, la, lo) <= CITY_BRIDGE_KM
+            })
+        };
         // Pier-side embarkation gate for AI armies: precompute threat tables ONLY for AI
         // polities that currently have a land army within a few waypoints of embarking.
-        let n_pol = self.polities.len();
         let is_player: Vec<bool> = self.polities.iter().map(|p| p.is_player).collect();
         let mut embark_hostiles: Vec<Option<Vec<(f32, f32, f32)>>> = vec![None; n_pol];
         let mut embark_friends: Vec<Vec<(f32, f32, f32)>> = vec![Vec::new(); n_pol];
@@ -12481,11 +12623,20 @@ impl Campaign {
                 a.auto_pursue_origin = None;
                 a.merge_into = None;
                 a.vel_km_per_day = 0.0;
+                a.fording_days = 0.0;
+                a.fording_rank = 0;
                 continue;
+            }
+            if a.fording_days > 0.0 {
+                a.fording_days = (a.fording_days - dt).max(0.0);
+                if a.fording_days <= 0.0 {
+                    a.fording_rank = 0;
+                }
+                a.entrenchment = 0.0;
             }
             if a.waypoints.is_empty() {
                 a.vel_km_per_day = 0.0;
-                if a.embarked || a.landing_penalty_days > 0.0 {
+                if a.embarked || a.landing_penalty_days > 0.0 || a.fording_days > 0.0 {
                     a.entrenchment = 0.0;
                 }
                 continue;
@@ -12542,19 +12693,46 @@ impl Campaign {
                     let (rmult, min_cond) = eff.road_profile.for_byte(rbyte);
                     let cond = world.land_cond_at(a.lat, a.lon).max(0.05).max(min_cond);
                     let combat_mult = if a.in_combat && !a.is_routing() { ARMY_COMBAT_SPEED_MULT } else { 1.0 };
-                    eff.army_speed_km_per_day * (0.35 + 0.65 * cond) * a.supply.speed_mult() * rmult * combat_mult
+                    let ford_mult = if a.fording_days > 0.0 { FORDING_SPEED_MULT } else { 1.0 };
+                    eff.army_speed_km_per_day
+                        * (0.35 + 0.65 * cond)
+                        * a.supply.speed_mult()
+                        * rmult
+                        * combat_mult
+                        * ford_mult
                 };
                 let km = speed * budget_days;
                 let dist = great_circle_km(a.lat, a.lon, tl, to);
+                let prev_pos = (a.lat, a.lon);
                 a.embarked = sea;
-                let ((la, lo), reached) = step_toward((a.lat, a.lon), (tl, to), km);
+                let ((la, lo), reached) = step_toward(prev_pos, (tl, to), km);
                 a.lat = la;
                 a.lon = lo;
+                let mut hit_ford = false;
+                if !sea {
+                    if let Some((rank, clat, clon)) = world.river_crossing(prev_pos, (la, lo)) {
+                        if !is_bridged_step(a.owner, clat, clon) {
+                            let dur = crate::continuum::base_fording_days(rank) * eff.fording_time_mult;
+                            if dur > 0.0 {
+                                a.fording_days = a.fording_days.max(dur);
+                                a.fording_rank = a.fording_rank.max(rank);
+                                a.entrenchment = 0.0;
+                                hit_ford = true;
+                            }
+                        }
+                    }
+                } else if a.fording_days > 0.0 {
+                    a.fording_days = 0.0;
+                    a.fording_rank = 0;
+                }
                 if !reached {
                     break;
                 }
                 budget_days -= dist / speed.max(1e-3);
                 a.waypoints.remove(0);
+                if hit_ford {
+                    break;
+                }
                 let next_sea = a.waypoints.first().map(|w| w.2);
                 if sea && next_sea != Some(true) {
                     // Disembark.
@@ -12578,7 +12756,7 @@ impl Campaign {
             } else {
                 a.vel_km_per_day = 0.0;
             }
-            if moved_km > 1.0 || a.embarked || a.landing_penalty_days > 0.0 {
+            if moved_km > 1.0 || a.embarked || a.landing_penalty_days > 0.0 || a.fording_days > 0.0 {
                 a.entrenchment = 0.0;
             }
         }
@@ -13007,7 +13185,12 @@ impl Campaign {
     /// earthworks slowly, and cut-off corps erode until resupplied.
     fn update_entrenchment(&mut self, dt: f32) {
         for a in &mut self.armies {
-            if a.embarked || a.landing_penalty_days > 0.0 || !a.waypoints.is_empty() || a.vel_km_per_day > 1.0 {
+            if a.embarked
+                || a.landing_penalty_days > 0.0
+                || a.fording_days > 0.0
+                || !a.waypoints.is_empty()
+                || a.vel_km_per_day > 1.0
+            {
                 a.entrenchment = 0.0;
                 continue;
             }
@@ -13084,6 +13267,7 @@ impl Campaign {
         if !any_war {
             for a in &mut self.armies {
                 a.in_combat = false;
+                a.combat_river_rank = 0;
             }
             for f in &mut self.fleets {
                 f.in_combat = false;
@@ -13108,6 +13292,7 @@ impl Campaign {
             }
         };
         let mut army_fight = vec![false; na];
+        let mut army_combat_river = vec![0u8; na];
         let mut fleet_fight = vec![false; nf];
         let mut pulses = Vec::new();
 
@@ -13229,8 +13414,26 @@ impl Campaign {
             let ent_i = a.entrenchment.clamp(0.0, 1.0) * ea.entrench_cap_def * (1.0 - eb.entrench_pierce);
             let (tj, fj, hj) = defense_parts[j].unwrap();
             let (ti, fi, hi) = defense_parts[i].unwrap();
-            let def_j = (tj + fj.max(ent_j)) * hj;
-            let def_i = (ti + fi.max(ent_i)) * hi;
+            let river_rank = world.river_crossing_rank((a.lat, a.lon), (b.lat, b.lon));
+            let (riv_j, riv_i) = if river_rank > 0 {
+                army_combat_river[i] = army_combat_river[i].max(river_rank);
+                army_combat_river[j] = army_combat_river[j].max(river_rank);
+                let base_rdef = crate::continuum::river_defense_bonus(river_rank);
+                let bank_def = |u: &Army| -> f32 {
+                    if u.is_fording() || u.is_routing() || u.is_beach_exposed() {
+                        0.0
+                    } else if u.vel_km_per_day <= 1.0 {
+                        base_rdef
+                    } else {
+                        base_rdef * 0.5
+                    }
+                };
+                (bank_def(b), bank_def(a))
+            } else {
+                (0.0, 0.0)
+            };
+            let def_j = (tj + riv_j + fj.max(ent_j)) * hj;
+            let def_i = (ti + riv_i + fi.max(ent_i)) * hi;
             let share_ij = if army_target_men[i] > 1e-4 {
                 (b.men_k.max(0.0) / army_target_men[i]).clamp(0.0, 1.0)
             } else {
@@ -13241,8 +13444,18 @@ impl Campaign {
             } else {
                 1.0
             };
-            let fire_a = 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * a.morale_mult();
-            let fire_b = 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * b.morale_mult();
+            let fire_a = 0.09
+                * a.men_k
+                * ea.army_combat_mult
+                * a.supply.combat_mult()
+                * a.morale_mult()
+                * a.crossing_fire_mult();
+            let fire_b = 0.09
+                * b.men_k
+                * eb.army_combat_mult
+                * b.supply.combat_mult()
+                * b.morale_mult()
+                * b.crossing_fire_mult();
             let dj = fire_a * share_ij / def_j * Self::vulnerability(b, flanked[j], ea.flank_mult) * dt;
             let di = fire_b * share_ji / def_i * Self::vulnerability(a, flanked[i], eb.flank_mult) * dt;
             army_dmg[j] += dj;
@@ -13433,6 +13646,7 @@ impl Campaign {
         let mut army_inv = vec![0.0f32; na];
         for (i, a) in self.armies.iter_mut().enumerate() {
             a.in_combat = army_fight[i];
+            a.combat_river_rank = army_combat_river[i];
             let dmg = army_dmg[i];
             if dmg <= 0.0 && (a.is_mustering() || a.men_k > ARMY_DISSOLVE_K) {
                 continue;
@@ -15777,6 +15991,7 @@ impl Campaign {
                     && !a.in_combat
                     && !a.is_mustering()
                     && a.landing_penalty_days <= 0.0
+                    && a.fording_days <= 0.0
                     && !assigned.contains(&a.id)
             })
             .map(|a| RetreatCand {
@@ -15906,6 +16121,7 @@ impl Campaign {
                             || a.is_mustering()
                             || a.is_routing()
                             || a.landing_penalty_days > 0.0
+                            || a.fording_days > 0.0
                             || assigned.contains(&a.id)
                         {
                             return false;
@@ -15947,8 +16163,14 @@ impl Campaign {
                 let Some((cid, cmen, _, _)) = candidate else { break };
                 // Hold the city walls unless we clearly outnumber the invader on open ground nearby.
                 let sally = enemy_id.filter(|_| {
-                    enemy_pos.is_some_and(|(el, eo)| great_circle_km(el, eo, tl, to) < 200.0)
-                        && covered_men + cmen > enemy_men * 1.25
+                    enemy_pos.is_some_and(|(el, eo)| {
+                        if great_circle_km(el, eo, tl, to) >= 200.0 {
+                            return false;
+                        }
+                        let cross = world.river_crossing_rank((tl, to), (el, eo));
+                        let ratio = if cross >= 4 { 1.55 } else { 1.25 };
+                        covered_men + cmen > enemy_men * ratio
+                    })
                 });
                 let ok = if let Some(eid) = sally {
                     self.ai_order_army_pursue(world, snap, cid, PursuitTarget::Army(eid), Some(&known_hostile_fleets)).is_ok()
@@ -16005,6 +16227,7 @@ impl Campaign {
                                 && !a.in_combat
                                 && !a.is_mustering()
                                 && a.landing_penalty_days <= 0.0
+                                && a.fording_days <= 0.0
                                 && !assigned.contains(&a.id)
                                 && great_circle_km(a.lat, a.lon, el, eo) < 650.0
                         })
@@ -16012,7 +16235,17 @@ impl Campaign {
                         .collect();
                     cands.sort_by(|a, b| a.2.total_cmp(&b.2));
                     let avail_total: f32 = engaged_men + cands.iter().take(3).map(|c| c.1).sum::<f32>();
-                    if avail_total >= emen * 0.90 {
+                    let cross_need = cands
+                        .first()
+                        .and_then(|&(cid, _, _)| self.army(cid))
+                        .map_or(0.90, |a| {
+                            if world.river_crossing_rank((a.lat, a.lon), (el, eo)) >= 4 {
+                                1.25
+                            } else {
+                                0.90
+                            }
+                        });
+                    if avail_total >= emen * cross_need {
                         for (cid, cmen, _) in cands.into_iter().take(3) {
                             if routes_used >= AI_ROUTE_BUDGET || engaged_men >= emen * 1.25 {
                                 break;
@@ -16041,6 +16274,7 @@ impl Campaign {
                     && !a.in_combat
                     && !a.is_mustering()
                     && a.landing_penalty_days <= 0.0
+                    && a.fording_days <= 0.0
                     && !assigned.contains(&a.id)
             })
             .map(|a| (a.id, a.lat, a.lon, a.men_k))
@@ -16129,7 +16363,13 @@ impl Campaign {
                             10.0
                         }
                     };
-                    let def_mult = self.defense_at(world, snap, owner, sl, so).clamp(1.0, 3.0);
+                    let mut def_mult = self.defense_at(world, snap, owner, sl, so);
+                    if let Some((rank, clat, clon)) = world.river_crossing((al, ao), (sl, so)) {
+                        if rank >= 3 && !self.is_crossing_bridged(world, pid, clat, clon) {
+                            def_mult += crate::continuum::river_defense_bonus(rank) * 0.70;
+                        }
+                    }
+                    let def_mult = def_mult.clamp(1.0, 3.2);
                     let eff_guard = guard_men * def_mult + militia_eq;
                     if (guard_men > 1.0 && (local_friendly < guard_men * 1.45 || local_friendly < eff_guard * 0.85))
                         || local_friendly < militia_eq * 1.35
@@ -21201,6 +21441,165 @@ pub(crate) mod tests {
             c.army(muster_id).is_none(),
             "embarked 0k mustering ghost must be dropped by step_army_musters"
         );
+    }
+
+    #[test]
+    fn unbridged_river_fording_slows_and_exposes_army_while_bridge_waives_it() {
+        let w = world();
+        let snap = FieldSnapshot::new();
+        // Crossing the Danube north -> south near 20.5E (rank 5 river).
+        let north = deg(45.10, 20.50);
+        let south = deg(44.55, 20.50);
+        let (rank, clat, clon) = w.river_crossing(north, south).expect("Danube crossing");
+        assert_eq!(rank, 5);
+
+        // 1. Unbridged crossing triggers fording_days, clears entrenchment, and slows movement.
+        let mut c = Campaign::new(w, Era::Ancient, "Europe & Med");
+        c.cities.clear();
+        c.roads.clear();
+        c.rebuild_road_grid(w);
+        c.armies.clear();
+        c.seed_army(w, 0, "Danube Corps", north);
+        let aid = c.armies.last().unwrap().id;
+        c.armies.last_mut().unwrap().entrenchment = 0.8;
+        c.armies.last_mut().unwrap().waypoints = vec![(south.0, south.1, false)];
+        let mut max_ford = 0.0f32;
+        for _ in 0..12 {
+            c.move_units(w, &snap, 0.5);
+            let a = c.army(aid).unwrap();
+            max_ford = max_ford.max(a.fording_days);
+            if a.fording_days > 0.0 {
+                assert_eq!(a.entrenchment, 0.0, "fording must clear entrenchment");
+                assert_eq!(a.fording_rank, 5);
+            }
+        }
+        assert!(max_ford >= 2.0, "Ancient Danube ford should exceed 2 days, got {max_ford}");
+
+        // 2. Tech progression (SupplyTrains + CombinedArms + Motorization) reduces fording time.
+        let mut c_mod = Campaign::new(w, Era::Modern, "Europe & Med");
+        c_mod.cities.clear();
+        c_mod.roads.clear();
+        c_mod.rebuild_road_grid(w);
+        c_mod.armies.clear();
+        c_mod.seed_army(w, 0, "Modern Corps", north);
+        let aid_m = c_mod.armies.last().unwrap().id;
+        c_mod.armies.last_mut().unwrap().waypoints = vec![(south.0, south.1, false)];
+        let mut max_ford_mod = 0.0f32;
+        for _ in 0..12 {
+            c_mod.move_units(w, &snap, 0.5);
+            max_ford_mod = max_ford_mod.max(c_mod.army(aid_m).unwrap().fording_days);
+        }
+        assert!(
+            max_ford_mod > 0.5 && max_ford_mod < max_ford * 0.60,
+            "Modern bridging ({max_ford_mod:.2}d) should be much faster than Ancient ({max_ford:.2}d)"
+        );
+
+        // 3. Friendly city at the crossing point provides a permanent bridge (no fording penalty).
+        let mut c_city = Campaign::new(w, Era::Ancient, "Europe & Med");
+        let mut bridge_city = c_city.cities[0].clone();
+        bridge_city.owner = 0;
+        bridge_city.lat = clat;
+        bridge_city.lon = clon;
+        c_city.cities = vec![bridge_city];
+        c_city.roads.clear();
+        c_city.rebuild_road_grid(w);
+        c_city.armies.clear();
+        c_city.seed_army(w, 0, "Bridged Corps", north);
+        let aid_b = c_city.armies.last().unwrap().id;
+        c_city.armies.last_mut().unwrap().waypoints = vec![(south.0, south.1, false)];
+        for _ in 0..12 {
+            c_city.move_units(w, &snap, 0.5);
+            assert_eq!(c_city.army(aid_b).unwrap().fording_days, 0.0, "friendly city bridge should waive fording");
+        }
+    }
+
+    #[test]
+    fn river_combat_gives_far_bank_defense_and_punishes_fording_and_beachheads() {
+        let w = world();
+        let snap = FieldSnapshot::new();
+        // Two corps within ARMY_ENGAGE_KM (130 km) across the Rhine (~48.6N, 7.45E vs 8.15E, ~52 km apart).
+        let west = deg(48.60, 7.45);
+        let east = deg(48.60, 8.15);
+        assert!(w.river_crossing_rank(west, east) >= 4, "positions must straddle the Rhine");
+
+        let run_duel = |west_fording: bool, west_beach: bool, same_bank: bool| -> (f32, f32, f32, f32) {
+            let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+            c.cities.clear();
+            c.armies.clear();
+            c.fleets.clear();
+            c.declare_war_all();
+            let pos_a = if same_bank { deg(48.60, 7.10) } else { west };
+            let pos_b = if same_bank { deg(48.60, 7.40) } else { east };
+            c.seed_army(w, 0, "Attacker", pos_a);
+            let ia = c.armies.last().unwrap().id;
+            c.seed_army(w, 1, "Defender", pos_b);
+            let ib = c.armies.last().unwrap().id;
+            for a in &mut c.armies {
+                a.men_k = 25.0;
+                a.morale = 1.0;
+                a.supply = SupplyStatus::Supplied(1.0);
+                a.vel_km_per_day = 0.0;
+            }
+            if west_fording {
+                let a = c.armies.iter_mut().find(|x| x.id == ia).unwrap();
+                a.fording_days = 2.0;
+                a.fording_rank = 4;
+            }
+            if west_beach {
+                let a = c.armies.iter_mut().find(|x| x.id == ia).unwrap();
+                a.landing_penalty_days = crate::pathfind::BEACH_LANDING_DAYS;
+            }
+            c.resolve_combat(w, &snap, 1.0, false);
+            let a = c.army(ia).unwrap();
+            let b = c.army(ib).unwrap();
+            (25.0 - a.men_k, 25.0 - b.men_k, 1.0 - a.morale, a.combat_river_rank as f32)
+        };
+
+        // Open ground baseline (both stationary on west bank).
+        let (open_la, open_lb, open_ma, open_rk) = run_duel(false, false, true);
+        assert_eq!(open_rk, 0.0);
+        assert!((open_la - open_lb).abs() < 0.25, "open duel should be nearly symmetric: {open_la} vs {open_lb}");
+
+        // Stationary across the Rhine: both banks get river-line cover, reducing mutual carnage.
+        let (riv_la, riv_lb, _, riv_rk) = run_duel(false, false, false);
+        assert!(riv_rk >= 4.0);
+        assert!(riv_lb < open_lb * 0.78, "far-bank river defense should sharply cut losses: {riv_lb} vs {open_lb}");
+        assert!(riv_la < open_la * 0.78);
+
+        // Caught fording across the Rhine: attacker suffers heavy losses & morale shock, deals far less fire.
+        let (ford_la, ford_lb, ford_ma, _) = run_duel(true, false, false);
+        assert!(
+            ford_la > open_la * 1.35,
+            "fording army must take far heavier damage ({ford_la:.2} vs open {open_la:.2})"
+        );
+        assert!(
+            ford_lb < riv_lb * 0.75,
+            "fording army must deal less damage ({ford_lb:.2} vs bank {riv_lb:.2})"
+        );
+        assert!(
+            ford_ma > open_ma * 1.5,
+            "fording army must suffer heavier morale shock ({ford_ma:.3} vs {open_ma:.3})"
+        );
+
+        // Open beach landing exposure parity (on same bank, no river needed).
+        let (beach_la, beach_lb, _, _) = run_duel(false, true, true);
+        assert!(beach_la > open_la * 1.35, "beachhead army takes extra damage ({beach_la:.2} vs {open_la:.2})");
+        assert!(beach_lb < open_lb * 0.75, "beachhead army deals less fire ({beach_lb:.2} vs {open_lb:.2})");
+
+        // Save/load round-trip preserves fording_days & fording_rank and defaults cleanly for legacy saves.
+        let mut c = Campaign::new(w, Era::Ancient, "Europe & Med");
+        c.armies[0].fording_days = 1.75;
+        c.armies[0].fording_rank = 5;
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Campaign = serde_json::from_str(&json).unwrap();
+        assert!((back.armies[0].fording_days - 1.75).abs() < 1e-4);
+        assert_eq!(back.armies[0].fording_rank, 5);
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["armies"][0].as_object_mut().unwrap().remove("fording_days");
+        v["armies"][0].as_object_mut().unwrap().remove("fording_rank");
+        let legacy: Campaign = serde_json::from_value(v).unwrap();
+        assert_eq!(legacy.armies[0].fording_days, 0.0);
+        assert_eq!(legacy.armies[0].fording_rank, 0);
     }
 
 }

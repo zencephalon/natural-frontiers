@@ -71,6 +71,16 @@ const FLANK_ANGLE_COS: f32 = -0.17;
 const ROUT_DAMAGE_TAKEN: f32 = 1.4;
 /// Firepower left in a routing army.
 const ROUT_FIREPOWER: f32 = 0.3;
+/// Extra damage taken while caught fording an unbridged river.
+pub const FORDING_DAMAGE_TAKEN: f32 = 1.50;
+/// Firepower multiplier while struggling across an unbridged river.
+pub const FORDING_FIREPOWER: f32 = 0.65;
+/// Extra morale shock taken under fire while fording or storming an open beach.
+const CROSSING_MORALE_SHOCK: f32 = 1.35;
+/// Extra damage taken while storming ashore on an open beach (not a friendly port).
+pub const LANDING_DAMAGE_TAKEN: f32 = 1.45;
+/// Firepower multiplier while storming ashore on an open beach.
+pub const LANDING_FIREPOWER: f32 = 0.65;
 
 // ---- War score & peace terms -------------------------------------------------
 
@@ -151,6 +161,9 @@ impl Army {
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
             landing_penalty_days: 0.0,
+            fording_days: 0.0,
+            fording_rank: 0,
+            combat_river_rank: 0,
             reinforce_k_per_day: 0.0,
             pursue: None,
             pursue_overland: false,
@@ -173,6 +186,27 @@ impl Army {
     /// Broken and running: takes no orders, holds no ground.
     pub fn is_routing(&self) -> bool {
         self.routing_days > 0.0
+    }
+
+    /// Currently caught crossing an unbridged river.
+    pub fn is_fording(&self) -> bool {
+        self.fording_days > 0.0
+    }
+
+    /// Exposed on an open beachhead (excludes rapid friendly-port disembarkation).
+    pub fn is_beach_exposed(&self) -> bool {
+        self.landing_penalty_days > crate::pathfind::PORT_LANDING_DAYS + 0.05
+    }
+
+    /// Outbound firepower multiplier while exposed in a river ford or beach assault.
+    pub(super) fn crossing_fire_mult(&self) -> f32 {
+        if self.is_fording() {
+            FORDING_FIREPOWER
+        } else if self.is_beach_exposed() {
+            LANDING_FIREPOWER
+        } else {
+            1.0
+        }
     }
 
     /// Firepower multiplier from morale and rout.
@@ -670,10 +704,18 @@ impl Campaign {
         out
     }
 
-    /// Damage multiplier on an army from being flanked by `flank_mult` attackers or running.
+    /// Damage multiplier on an army from being flanked, running, fording, or storming a beach.
     pub(super) fn vulnerability(army: &Army, flanked: bool, flank_mult: f32) -> f32 {
         let flank = if flanked { 1.0 + FLANK_BONUS * flank_mult } else { 1.0 };
-        flank * if army.is_routing() { ROUT_DAMAGE_TAKEN } else { 1.0 }
+        let rout = if army.is_routing() { ROUT_DAMAGE_TAKEN } else { 1.0 };
+        let crossing = if army.is_fording() {
+            FORDING_DAMAGE_TAKEN
+        } else if army.is_beach_exposed() {
+            LANDING_DAMAGE_TAKEN
+        } else {
+            1.0
+        };
+        flank * rout * crossing
     }
 
     /// Turn this tick's losses into morale loss, routs and surrenders. `dmg` is men
@@ -694,7 +736,10 @@ impl Campaign {
             let steady = self.polity_effects(owner).morale_loss_mult;
             let a = &mut self.armies[i];
             let frac = dmg[i] / (a.men_k + dmg[i]).max(0.1);
-            let shock = if flanked[i] { 1.35 } else { 1.0 } * if matches!(a.supply, SupplyStatus::CutOff) { 1.5 } else { 1.0 };
+            let crossing_shock = if a.is_fording() || a.is_beach_exposed() { CROSSING_MORALE_SHOCK } else { 1.0 };
+            let shock = if flanked[i] { 1.35 } else { 1.0 }
+                * if matches!(a.supply, SupplyStatus::CutOff) { 1.5 } else { 1.0 }
+                * crossing_shock;
             a.morale = (a.morale - MORALE_LOSS_PER_FRAC * frac * shock * steady).max(0.0);
             if a.morale < ROUT_MORALE && !a.is_routing() && !a.is_mustering() && a.men_k > ARMY_DISSOLVE_K {
                 let mut victor = owner;

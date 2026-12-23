@@ -16,7 +16,8 @@
 //! All public coordinates are `(lat_rad, lon_rad)`.
 
 use crate::continuum::{
-    great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, EARTH_RADIUS_KM, WATER_LAND,
+    base_fording_days, great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, EARTH_RADIUS_KM,
+    RASTER_NEIGH, WATER_LAND,
 };
 use crate::tech::RoadSpeedProfile;
 use std::cell::RefCell;
@@ -37,6 +38,13 @@ pub const PORT_LANDING_DAYS: f32 = 0.4;
 pub const CONVOY_SPEED_FACTOR: f32 = 0.75;
 
 const RIVER_MIN_RANK: f32 = 0.45;
+/// Effective km penalty per day of unbridged river fording (guides A* toward bridges & upstream reaches).
+const RIVER_CROSS_KM_PER_DAY: f32 = 35.0;
+
+#[inline]
+fn unbridged_river_cost(rank: u8) -> f32 {
+    base_fording_days(rank) * RIVER_CROSS_KM_PER_DAY
+}
 
 // ---------------------------------------------------------------------------
 // Public route types
@@ -135,9 +143,12 @@ pub fn sea_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f
 }
 
 /// True when the direct great-circle arc between `a` and `b` stays on passable
-/// land without crossing high mountain barriers (letting A* route around peaks
-/// and coastlines when needed).
+/// land without crossing high mountain barriers or major rivers (letting A*
+/// route around peaks, coastlines, and toward bridges when needed).
 pub fn land_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f32)) -> bool {
+    if world.river_crossing_rank(a, b) >= 5 {
+        return false;
+    }
     let ua = latlon_to_unit(a.0, a.1);
     let ub = latlon_to_unit(b.0, b.1);
     let km = ua.dot(ub).clamp(-1.0, 1.0).acos() * EARTH_RADIUS_KM;
@@ -195,7 +206,7 @@ pub fn find_army_route_with_roads(
     army_speed_km_per_day: f32,
     convoy_speed_km_per_day: f32,
 ) -> Option<ArmyRoute> {
-    let (best, land_only) = find_army_route_pair(
+    find_army_route_with_roads_and_bridges(
         world,
         era,
         start,
@@ -203,6 +214,35 @@ pub fn find_army_route_with_roads(
         friendly_ports,
         roads,
         road_profile,
+        &[],
+        army_speed_km_per_day,
+        convoy_speed_km_per_day,
+    )
+}
+
+/// Road- and city-bridge-aware, per-polity-speed army routing.
+#[allow(clippy::too_many_arguments)]
+pub fn find_army_route_with_roads_and_bridges(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    friendly_ports: &[(f32, f32, f32, f32)],
+    roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
+    bridge_px: &[(usize, usize)],
+    army_speed_km_per_day: f32,
+    convoy_speed_km_per_day: f32,
+) -> Option<ArmyRoute> {
+    let (best, land_only) = find_army_route_pair_bridged(
+        world,
+        era,
+        start,
+        goal,
+        friendly_ports,
+        roads,
+        road_profile,
+        bridge_px,
         army_speed_km_per_day,
         convoy_speed_km_per_day,
         1.0,
@@ -223,6 +263,37 @@ pub fn find_army_route_pair(
     friendly_ports: &[(f32, f32, f32, f32)],
     roads: Option<&[u8]>,
     road_profile: RoadSpeedProfile,
+    army_speed_km_per_day: f32,
+    convoy_speed_km_per_day: f32,
+    amphib_threshold: f32,
+) -> (Option<ArmyRoute>, Option<ArmyRoute>) {
+    find_army_route_pair_bridged(
+        world,
+        era,
+        start,
+        goal,
+        friendly_ports,
+        roads,
+        road_profile,
+        &[],
+        army_speed_km_per_day,
+        convoy_speed_km_per_day,
+        amphib_threshold,
+    )
+}
+
+/// Like [`find_army_route_pair`], waiving unbridged river-crossing penalties near
+/// `bridge_px` (friendly city bridgeheads) in addition to road/rail pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn find_army_route_pair_bridged(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    friendly_ports: &[(f32, f32, f32, f32)],
+    roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
+    bridge_px: &[(usize, usize)],
     army_speed_km_per_day: f32,
     convoy_speed_km_per_day: f32,
     amphib_threshold: f32,
@@ -270,7 +341,7 @@ pub fn find_army_route_pair(
     });
     if let Some(s) = start_land {
         if start_comp == Some(goal_comp) {
-            if let Some(r) = land_route(world, era, s, goal_land, roads, road_profile) {
+            if let Some(r) = land_route_bridged(world, era, s, goal_land, roads, road_profile, bridge_px) {
                 land_only = Some(drop_leading(ArmyRoute {
                     waypoints: r.points.iter().map(|&(a, b)| (a, b, false)).collect(),
                     land_km: r.km,
@@ -330,7 +401,7 @@ pub fn find_army_route_pair(
                 let leg = if d < 30.0 {
                     Some(RasterRoute::trivial(s, (fp.0, fp.1)))
                 } else {
-                    land_route(world, era, s, (fp.0, fp.1), roads, road_profile)
+                    land_route_bridged(world, era, s, (fp.0, fp.1), roads, road_profile, bridge_px)
                 };
                 if let Some(leg) = leg {
                     let leg_lb = leg.cost_km / army_speed + EMBARK_DAYS + PORT_LANDING_DAYS + port_to_goal_lb;
@@ -404,7 +475,7 @@ pub fn find_army_route_pair(
                 let landing_leg = if shore_km < 30.0 {
                     Some(RasterRoute::trivial(*shore, goal_land))
                 } else {
-                    land_route(world, era, *shore, goal_land, roads, road_profile)
+                    land_route_bridged(world, era, *shore, goal_land, roads, road_profile, bridge_px)
                 };
                 let Some(landing_leg) = landing_leg else {
                     continue;
@@ -729,21 +800,82 @@ struct CostModel<'a> {
     base_mult: &'a [f32],
     roads: Option<&'a [u8]>,
     road_profile: RoadSpeedProfile,
+    /// Precomputed 8-neighbor cross-river rank per land pixel (`None` for Sea).
+    river_edges: Option<&'a [u32]>,
+    /// Friendly city pixel coordinates providing permanent bridges.
+    bridge_px: &'a [(usize, usize)],
 }
 
 impl<'a> CostModel<'a> {
-    fn new(world: &'a ContinuumWorld, era: Era, mode: Mode, roads: Option<&'a [u8]>, road_profile: RoadSpeedProfile) -> Self {
+    fn new(
+        world: &'a ContinuumWorld,
+        era: Era,
+        mode: Mode,
+        roads: Option<&'a [u8]>,
+        road_profile: RoadSpeedProfile,
+        bridge_px: &'a [(usize, usize)],
+    ) -> Self {
         let base_mult = match mode {
             Mode::Land => world.land_base_mult_table(era),
             Mode::Sea => world.sea_mult_table(era),
         };
+        let river_edges = (mode == Mode::Land).then(|| world.river_edge_cross_table());
         Self {
             world,
             mode,
             base_mult,
             roads,
             road_profile,
+            river_edges,
+            bridge_px,
         }
+    }
+
+    #[inline]
+    fn near_city_bridge_px(&self, x: usize, y: usize) -> bool {
+        let w = self.world.width;
+        self.bridge_px.iter().any(|&(bx, by)| {
+            if y.abs_diff(by) > 1 {
+                return false;
+            }
+            let dx = x.abs_diff(bx);
+            dx <= 1 || dx + 1 >= w
+        })
+    }
+
+    #[inline]
+    fn is_bridged_edge(&self, x: usize, y: usize, nx: usize, ny: usize, ni: usize, nn: usize) -> bool {
+        if let Some(r) = self.roads {
+            if r[ni] != 0 && r[nn] != 0 {
+                return true;
+            }
+        }
+        !self.bridge_px.is_empty() && (self.near_city_bridge_px(x, y) || self.near_city_bridge_px(nx, ny))
+    }
+
+    #[inline]
+    fn is_bridged_point(&self, lat: f32, lon: f32) -> bool {
+        let (x, y) = self.world.latlon_to_px(lat, lon);
+        if let Some(r) = self.roads {
+            let w = self.world.width;
+            let h = self.world.height;
+            if r[y * w + x] != 0 {
+                return true;
+            }
+            // Roads rasterize onto 0.25° pixels; check 4-neighbors so a river line falling
+            // cleanly on a pixel edge between two road pixels still registers as bridged.
+            for &(dx, dy) in &RASTER_NEIGH[..4] {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= h as i32 {
+                    continue;
+                }
+                let nx = (x as i32 + dx).rem_euclid(w as i32) as usize;
+                if r[ny as usize * w + nx] != 0 {
+                    return true;
+                }
+            }
+        }
+        !self.bridge_px.is_empty() && self.near_city_bridge_px(x, y)
     }
 
     /// Cheapest possible per-km multiplier (exact lower bound).
@@ -809,7 +941,7 @@ impl<'a> CostModel<'a> {
     }
 }
 
-const NEIGH: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
+const NEIGH: [(i32, i32); 8] = RASTER_NEIGH;
 
 /// Raw A*; returns the pixel chain from start to goal (inclusive) and the
 /// cumulative cost at each pixel. If `max_f` is `Some(cap)`, aborts as soon as
@@ -822,6 +954,7 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
     let is_land = model.mode == Mode::Land;
     let roads = if is_land { model.roads } else { None };
     let road_profile = model.road_profile;
+    let river_edges = model.river_edges;
 
     SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -881,8 +1014,9 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
             let m0 = model.px_mult_idx(ni);
             let e0 = if is_land { elev_m[ni].max(0.0) } else { 0.0 };
             let rb0 = roads.map_or(0, |r| r[ni]);
+            let re = river_edges.map_or(0, |t| t[ni]);
 
-            for &(dx, dy) in &NEIGH {
+            for (dir, &(dx, dy)) in NEIGH.iter().enumerate() {
                 let ny_i = y as i32 + dy;
                 if ny_i < 0 || ny_i >= h_i32 {
                     continue;
@@ -928,6 +1062,12 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
                             }
                         } else {
                             step_c += grade_cost;
+                        }
+                    }
+                    if re != 0 {
+                        let cr = ((re >> (dir * 3)) & 7) as u8;
+                        if cr > 0 && !model.is_bridged_edge(x, y, nx, ny, ni, nn) {
+                            step_c += unbridged_river_cost(cr);
                         }
                     }
                 }
@@ -1096,6 +1236,13 @@ fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) ->
             cost += step_km * prev_mult;
         }
     }
+    if is_land {
+        for (rank, clat, clon) in world.river_crossings_along((la, lo), (lb, lob)) {
+            if !model.is_bridged_point(clat, clon) {
+                cost += unbridged_river_cost(rank);
+            }
+        }
+    }
     Some(cost)
 }
 
@@ -1191,9 +1338,10 @@ fn string_pull(model: &CostModel, m: &Metric, pts: &[(f32, f32)], cum: &[f32]) -
 }
 
 /// Chaikin corner cutting; a corner is only cut if the new chord stays on
-/// passable ground.
+/// passable ground without introducing a new unbridged river crossing.
 fn chaikin(model: &CostModel, _m: &Metric, pts: &[(f32, f32)], iterations: usize) -> Vec<(f32, f32)> {
     let mut cur = pts.to_vec();
+    let is_land = model.mode == Mode::Land;
     for _ in 0..iterations {
         if cur.len() < 3 {
             break;
@@ -1204,7 +1352,22 @@ fn chaikin(model: &CostModel, _m: &Metric, pts: &[(f32, f32)], iterations: usize
             let (a, b, c) = (cur[k - 1], cur[k], cur[k + 1]);
             let q = (b.0 + 0.25 * (a.0 - b.0), b.1 + 0.25 * (a.1 - b.1));
             let r = (b.0 + 0.25 * (c.0 - b.0), b.1 + 0.25 * (c.1 - b.1));
-            if segment_passable(model, q, r) {
+            let mut ok = segment_passable(model, q, r);
+            if ok && is_land {
+                let ql = px_to_latlon_f(model.world, q.0, q.1);
+                let rl = px_to_latlon_f(model.world, r.0, r.1);
+                if let Some((_, clat, clon)) = model.world.river_crossing(ql, rl) {
+                    if !model.is_bridged_point(clat, clon) {
+                        let bl = px_to_latlon_f(model.world, b.0, b.1);
+                        let orig_crossed = model.world.river_crossing_rank(ql, bl) > 0
+                            || model.world.river_crossing_rank(bl, rl) > 0;
+                        if !orig_crossed {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if ok {
                 out.push(q);
                 out.push(r);
             } else {
@@ -1231,9 +1394,10 @@ fn route(
     goal: (f32, f32),
     roads: Option<&[u8]>,
     road_profile: RoadSpeedProfile,
+    bridge_px: &[(usize, usize)],
     max_f: Option<f32>,
 ) -> Option<RasterRoute> {
-    let model = CostModel::new(world, era, mode, roads, road_profile);
+    let model = CostModel::new(world, era, mode, roads, road_profile, bridge_px);
     let snap = |p: (f32, f32), r: i32| -> Option<(f32, f32)> {
         match mode {
             Mode::Land => world.nearest_land_near(p.0, p.1, era, r),
@@ -1296,7 +1460,19 @@ fn land_route(
     roads: Option<&[u8]>,
     road_profile: RoadSpeedProfile,
 ) -> Option<RasterRoute> {
-    route(world, era, Mode::Land, start, goal, roads, road_profile, None)
+    route(world, era, Mode::Land, start, goal, roads, road_profile, &[], None)
+}
+
+fn land_route_bridged(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
+    bridge_px: &[(usize, usize)],
+) -> Option<RasterRoute> {
+    route(world, era, Mode::Land, start, goal, roads, road_profile, bridge_px, None)
 }
 
 fn sea_max_cost_for_km(era: Era, max_km: f32) -> f32 {
@@ -1317,7 +1493,7 @@ fn sea_route_bounded(
     max_km: Option<f32>,
 ) -> Option<RasterRoute> {
     let max_f = max_km.map(|km| sea_max_cost_for_km(era, km));
-    route(world, era, Mode::Sea, start, goal, None, RoadSpeedProfile::foot_base(), max_f)
+    route(world, era, Mode::Sea, start, goal, None, RoadSpeedProfile::foot_base(), &[], max_f)
 }
 
 fn sea_route(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<RasterRoute> {
@@ -1525,5 +1701,26 @@ mod tests {
             find_sea_path_bounded(w, Era::Napoleonic, london, mumbai, km_unbounded + 200.0).unwrap();
         assert!((km_bounded - km_unbounded).abs() < 1.0, "{km_bounded} vs {km_unbounded}");
         assert_eq!(pts_bounded.len(), pts_unbounded.len());
+    }
+
+    #[test]
+    fn unbridged_river_penalty_steers_toward_bridge() {
+        let w = world();
+        // Opposite banks of the Danube near Belgrade (rank 5 great river).
+        let north = ll(45.25, 20.50);
+        let south = ll(44.45, 20.50);
+        let (_, clat, clon) = w.river_crossing(north, south).expect("Danube crossing");
+        let bridge_px = w.latlon_to_px(clat, clon);
+        let foot = RoadSpeedProfile::foot_base();
+        let unbridged = find_army_route_with_roads_and_bridges(w, Era::Ancient, north, south, &[], None, foot, &[], 18.0, 60.0).unwrap();
+        let bridged =
+            find_army_route_with_roads_and_bridges(w, Era::Ancient, north, south, &[], None, foot, &[bridge_px], 18.0, 60.0)
+                .unwrap();
+        assert!(
+            bridged.est_days + 1.5 < unbridged.est_days,
+            "bridged Danube crossing ({:.2}d) should beat unbridged ({:.2}d)",
+            bridged.est_days,
+            unbridged.est_days
+        );
     }
 }

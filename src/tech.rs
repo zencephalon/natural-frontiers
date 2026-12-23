@@ -625,10 +625,10 @@ impl TechId {
     pub fn summary(self) -> &'static str {
         match self {
             Self::ImperialRoads => "Unlocks Stone Highways (2x march on roads for all realms) & land reach",
-            Self::SupplyTrains => "-30% attrition when strained or cut off",
+            Self::SupplyTrains => "-30% attrition when strained or cut off; -15% unbridged river fording time",
             Self::Railways => "Build & run Railways (7.5x march on track; tech needed to operate)",
             Self::PreservedRations => "-30% attrition; +20% off-road march speed",
-            Self::Motorization => "2x off-road, 126 km/d on roads, 216 km/d on rail; low authority decay",
+            Self::Motorization => "2x off-road, 126 km/d on roads, 216 km/d on rail; -25% river fording time; low authority decay",
             Self::StrategicReserves => "+40% army reinforcement; -20% attrition",
             Self::Semaphore => "Order cooldown 10d -> 5d (scouts 4d -> 2d); +15% authority spread",
             Self::PostalRelays => "Order cooldown 5d -> 3.5d; +8% authority spread",
@@ -646,7 +646,7 @@ impl TechId {
             Self::ProfessionalDrill => "Armies lose morale 20% slower in battle",
             Self::Rifling => "+30% army firepower; +20% garrison; +25% reinforce; deep trenches (+0.85 entrench)",
             Self::MachineGuns => "+25% garrison fire; stronger trenches (+1.00 entrench)",
-            Self::CombinedArms => "+35% army firepower; +35% siege speed; pierces 55% of enemy entrenchment",
+            Self::CombinedArms => "+35% army firepower; +35% siege speed; pierces 55% of trenches; -30% river fording time",
             Self::ArmoredSpearheads => "+15% army firepower; flanking attacks hit 50% harder",
             Self::Cartography => "Sea reach 1,200 -> 3,200 km; +90% fleet speed; unlocks Market & Custom House",
             Self::CharteredCompanies => "+10% trade income",
@@ -857,10 +857,12 @@ impl TechState {
             e.road_profile.road_mult = 3.5;
             e.road_profile.rail_mult = 6.0;
             e.road_profile.can_use_rail = true;
+            e.fording_time_mult *= 0.75;
         }
 
         if has(TechId::SupplyTrains) {
             e.attrition_mult *= 0.70;
+            e.fording_time_mult *= 0.85;
         }
         if has(TechId::PreservedRations) {
             e.attrition_mult *= 0.70;
@@ -944,6 +946,7 @@ impl TechState {
             e.army_combat_mult *= 1.35;
             e.siege_speed_mult *= 1.35;
             e.entrench_pierce = 0.55;
+            e.fording_time_mult *= 0.70;
         }
         if has(TechId::ProfessionalDrill) {
             e.morale_loss_mult *= 0.80;
@@ -1069,6 +1072,8 @@ pub struct PolityTechEffects {
     pub settle_mult: f32,
     /// Extra building slots in every city.
     pub extra_slots: usize,
+    /// Multiplier on unbridged river fording duration (lower = better pontoons / engineers).
+    pub fording_time_mult: f32,
 }
 
 impl PolityTechEffects {
@@ -1108,6 +1113,7 @@ impl PolityTechEffects {
             admin_mult: 1.0,
             settle_mult: 1.0,
             extra_slots: 0,
+            fording_time_mult: 1.0,
         }
     }
 }

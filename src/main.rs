@@ -3546,6 +3546,12 @@ impl App {
                     let res = ord.map(|_| {
                         let a = self.campaign.army(id).unwrap();
                         let sea = a.waypoints.iter().any(|w| w.2);
+                        let unbridged = self
+                            .campaign
+                            .route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints)
+                            .iter()
+                            .filter(|x| !x.bridged)
+                            .count();
                         let dest = site_label.map_or_else(String::new, |s| format!(" to {s}"));
                         let verb = if overland {
                             "marches overland"
@@ -3554,7 +3560,19 @@ impl App {
                         } else {
                             "marches"
                         };
-                        format!("{} {}{} (route {:.0} ms)", a.name, verb, dest, t.elapsed().as_secs_f32() * 1000.0)
+                        let ford_note = match unbridged {
+                            0 => String::new(),
+                            1 => ", 1 unbridged river ford".to_string(),
+                            n => format!(", {n} unbridged river fords"),
+                        };
+                        format!(
+                            "{} {}{}{} (route {:.0} ms)",
+                            a.name,
+                            verb,
+                            dest,
+                            ford_note,
+                            t.elapsed().as_secs_f32() * 1000.0
+                        )
                     });
                     (land_goal, res)
                 }
@@ -6032,7 +6050,28 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     chip(ui, status, scol);
                     if a.landing_penalty_days > 0.0 {
-                        chip(ui, &format!("Landing, {:.0} days", a.landing_penalty_days.ceil()), WARN);
+                        let label = if a.is_beach_exposed() {
+                            format!("Beachhead, {:.0}d · Exposed", a.landing_penalty_days.ceil())
+                        } else {
+                            format!("Disembarking, {:.0}d", a.landing_penalty_days.ceil())
+                        };
+                        let resp = chip(ui, &label, WARN);
+                        if a.is_beach_exposed() {
+                            resp.on_hover_text("Storming an open beach: -35% firepower, +45% damage taken, faster morale shock.");
+                        }
+                    }
+                    if a.fording_days > 0.0 {
+                        chip(ui, &format!("Fording, {:.1}d · Exposed", a.fording_days), WARN).on_hover_text(
+                            "Crossing an unbridged river: 30% march speed, -35% firepower, +50% damage taken, +35% morale shock. \
+                             Cross at a friendly city or over a Stone Highway / Railway to avoid exposure.",
+                        );
+                    }
+                    if a.in_combat && a.combat_river_rank > 0 && !a.is_fording() && !a.is_routing() {
+                        let bonus = natural_frontiers::continuum::river_defense_bonus(a.combat_river_rank)
+                            * if a.vel_km_per_day <= 1.0 { 1.0 } else { 0.5 };
+                        chip(ui, &format!("River line +{bonus:.2} def"), SEA).on_hover_text(
+                            "Engaged across a major river: stationary defenders on the far bank gain heavy cover.",
+                        );
                     }
                     if a.is_routing() {
                         chip(ui, &format!("Rallies in {:.0} days", a.routing_days.ceil()), WARN);
@@ -6103,7 +6142,20 @@ impl App {
                     pts.extend(a.waypoints.iter().map(|w| (w.0, w.1)));
                     let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
                     let how = if a.waypoints.iter().any(|w| w.2) { ", partly by sea" } else { "" };
-                    tip_row(ui, "On the road", &format!("{} km to go{how}", group_digits(km as f64)), TEXT_BODY);
+                    let xings = c.route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints);
+                    let unbridged = xings.iter().filter(|x| !x.bridged).count();
+                    let bridged = xings.len() - unbridged;
+                    let river_note = if unbridged > 0 {
+                        let s = if unbridged == 1 { "unbridged ford" } else { "unbridged fords" };
+                        format!(", {unbridged} {s}")
+                    } else if bridged > 0 {
+                        let s = if bridged == 1 { "bridged crossing" } else { "bridged crossings" };
+                        format!(", {bridged} {s}")
+                    } else {
+                        String::new()
+                    };
+                    let row_col = if unbridged > 0 { WARN } else { TEXT_BODY };
+                    tip_row(ui, "On the road", &format!("{} km to go{how}{river_note}", group_digits(km as f64)), row_col);
                 }
                 pursuit_line(ui, c, a.pursue);
                 if let Some(t) = a.merge_into.and_then(|tid| c.army(tid)) {
@@ -7578,6 +7630,35 @@ impl App {
             }
         }
 
+        // Pass 2d: River crossing markers along selected army route(s) (amber diamond = unbridged ford, brass dot = bridge).
+        for unit in self.selection.units().into_iter().take(4) {
+            let PursuitTarget::Army(aid) = unit else { continue };
+            let Some(a) = c.army(aid) else { continue };
+            if a.waypoints.is_empty() || (human != Some(a.owner) && !c.is_visible_to_player(a.lat, a.lon)) {
+                continue;
+            }
+            for x in c.route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints) {
+                let Some(sp) = self.screen(x.lat, x.lon, rect) else { continue };
+                if x.bridged {
+                    painter.circle_filled(sp, 3.6 * badge_s, Color32::from_rgba_unmultiplied(150, 215, 165, 220));
+                    painter.circle_stroke(sp, 3.6 * badge_s, Stroke::new(1.0_f32, Color32::from_black_alpha(190)));
+                } else {
+                    let r = 5.2 * badge_s;
+                    let dia = vec![
+                        sp + egui::vec2(0.0, -r),
+                        sp + egui::vec2(r, 0.0),
+                        sp + egui::vec2(0.0, r),
+                        sp + egui::vec2(-r, 0.0),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        dia,
+                        Color32::from_rgba_unmultiplied(235, 155, 55, 225),
+                        Stroke::new(1.2_f32, Color32::from_rgb(45, 22, 10)),
+                    ));
+                }
+            }
+        }
+
         // Pass 3: Fanned unit badges (leader lines first, then non-selected units, then selected unit on top).
         let mut occupied: Vec<Rect> = Vec::new();
         for b in badges {
@@ -7715,6 +7796,18 @@ impl App {
                             14.0,
                             Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 210, 120, 200)),
                         );
+                    }
+                    if a.fording_days > 0.0 {
+                        let pulse_r = 13.5 + 1.5 * (t_anim * 5.0).sin();
+                        painter.circle_stroke(
+                            sp,
+                            pulse_r,
+                            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(95, 185, 245, 220)),
+                        );
+                        if !a.is_routing() {
+                            let w = painter.layout_no_wrap("Fording".into(), font_bold(9.5 * badge_s), WARN).size().x;
+                            halo_text(painter, sp + egui::vec2(-w * 0.5, -27.0), "Fording", font_bold(9.5 * badge_s), WARN, 190);
+                        }
                     }
                     if is_sel {
                         ring(sp, 17.0, false);
@@ -8660,6 +8753,8 @@ fn army_status(a: &natural_frontiers::campaign::Army) -> (&'static str, Color32)
         ("Routed", BAD)
     } else if a.in_combat {
         ("Fighting", BAD)
+    } else if a.is_fording() {
+        ("Fording", WARN)
     } else if a.merge_into.is_some() {
         ("Merging", MERGE)
     } else if a.pursue.is_some() {

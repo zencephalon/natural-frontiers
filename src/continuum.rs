@@ -26,6 +26,271 @@ pub const WATER_SEA_ICE: u8 = 4;
 pub const WATER_SUEZ: u8 = 5;
 pub const WATER_PANAMA: u8 = 6;
 
+/// 8-connected raster neighbor offsets shared by pathfinding and river-edge tables.
+pub const RASTER_NEIGH: [(i32, i32); 8] = [
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (-1, 1),
+    (1, -1),
+    (-1, -1),
+];
+
+/// Base sim-days an unbridged army spends fording a river of `rank` (`2..=5` in overlays).
+#[inline]
+pub fn base_fording_days(rank: u8) -> f32 {
+    match rank {
+        0 => 0.0,
+        1 => 0.5,
+        2 => 0.8,
+        3 => 1.3,
+        4 => 1.9,
+        _ => 2.6,
+    }
+}
+
+/// Additive combat defense bonus held by an army defending a river line of `rank`.
+#[inline]
+pub fn river_defense_bonus(rank: u8) -> f32 {
+    match rank {
+        0 => 0.0,
+        1 => 0.20,
+        2 => 0.30,
+        3 => 0.45,
+        4 => 0.60,
+        _ => 0.75,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RiverSeg {
+    a_lat: f32,
+    a_lon: f32,
+    b_lat: f32,
+    b_lon: f32,
+    rank: u8,
+}
+
+/// 1°×1° spatial index over `overlays.rivers` for O(1) exact river-crossing queries.
+struct RiverIndex {
+    segs: Vec<RiverSeg>,
+    /// CSR offsets into `cell_segs` for `360 * 180` 1-degree cells (`y * 360 + x`).
+    offsets: Vec<u32>,
+    cell_segs: Vec<u32>,
+}
+
+impl RiverIndex {
+    const W: usize = 360;
+    const H: usize = 180;
+
+    fn build(rivers: &[OverlayPolyline]) -> Self {
+        let mut segs = Vec::new();
+        for poly in rivers {
+            if poly.rank == 0 || poly.points.len() < 2 {
+                continue;
+            }
+            for w in poly.points.windows(2) {
+                let (a_lat, a_lon) = w[0];
+                let (b_lat, b_lon) = w[1];
+                if (b_lon - a_lon).abs() > PI {
+                    continue;
+                }
+                if (b_lat - a_lat).abs() < 1e-7 && (b_lon - a_lon).abs() < 1e-7 {
+                    continue;
+                }
+                segs.push(RiverSeg {
+                    a_lat,
+                    a_lon,
+                    b_lat,
+                    b_lon,
+                    rank: poly.rank,
+                });
+            }
+        }
+
+        let n_cells = Self::W * Self::H;
+        let mut counts = vec![0u32; n_cells];
+        let lon_to_cx = |lon: f32| -> i32 {
+            ((lon + PI) * (Self::W as f32 / TAU)).floor() as i32
+        };
+        let lat_to_cy = |lat: f32| -> usize {
+            (((FRAC_PI_2 - lat) * (Self::H as f32 / PI)).floor() as i32).clamp(0, Self::H as i32 - 1) as usize
+        };
+
+        for s in &segs {
+            let x0 = lon_to_cx(s.a_lon.min(s.b_lon));
+            let x1 = lon_to_cx(s.a_lon.max(s.b_lon));
+            let y0 = lat_to_cy(s.a_lat.max(s.b_lat));
+            let y1 = lat_to_cy(s.a_lat.min(s.b_lat));
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    let wx = cx.rem_euclid(Self::W as i32) as usize;
+                    counts[cy * Self::W + wx] += 1;
+                }
+            }
+        }
+
+        let mut offsets = vec![0u32; n_cells + 1];
+        for i in 0..n_cells {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let mut cell_segs = vec![0u32; offsets[n_cells] as usize];
+        let mut write = offsets[..n_cells].to_vec();
+        for (si, s) in segs.iter().enumerate() {
+            let x0 = lon_to_cx(s.a_lon.min(s.b_lon));
+            let x1 = lon_to_cx(s.a_lon.max(s.b_lon));
+            let y0 = lat_to_cy(s.a_lat.max(s.b_lat));
+            let y1 = lat_to_cy(s.a_lat.min(s.b_lat));
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    let wx = cx.rem_euclid(Self::W as i32) as usize;
+                    let idx = cy * Self::W + wx;
+                    cell_segs[write[idx] as usize] = si as u32;
+                    write[idx] += 1;
+                }
+            }
+        }
+
+        Self {
+            segs,
+            offsets,
+            cell_segs,
+        }
+    }
+
+    #[inline]
+    fn wrap_dlon(a: f32, b: f32) -> f32 {
+        let mut d = b - a;
+        if d > PI {
+            d -= TAU;
+        } else if d < -PI {
+            d += TAU;
+        }
+        d
+    }
+
+    #[inline]
+    fn norm_lon(mut lon: f32) -> f32 {
+        if lon > PI {
+            lon -= TAU;
+        } else if lon < -PI {
+            lon += TAU;
+        }
+        lon
+    }
+
+    #[inline]
+    fn cell_has_rivers(&self, cx: usize, cy: usize) -> bool {
+        let idx = cy * Self::W + cx;
+        self.offsets[idx] < self.offsets[idx + 1]
+    }
+
+    /// Collect all distinct river crossings along segment `a -> b` into `out` as `(t, rank, lat, lon)`.
+    /// Near-coincident vertex hits (within `2e-3` in `t`) are merged keeping the highest rank.
+    fn crossings_along(&self, a: (f32, f32), b: (f32, f32), out: &mut Vec<(f32, u8, f32, f32)>) {
+        out.clear();
+        let dlat = b.0 - a.0;
+        let dlon = Self::wrap_dlon(a.1, b.1);
+        if dlat.abs() < 1e-7 && dlon.abs() < 1e-7 {
+            return;
+        }
+        let p0x = a.1;
+        let p0y = a.0;
+        let p1x = p0x + dlon;
+        let p1y = b.0;
+
+        let lon_to_cx = |lon: f32| -> i32 { ((lon + PI) * (Self::W as f32 / TAU)).floor() as i32 };
+        let lat_to_cy = |lat: f32| -> usize {
+            (((FRAC_PI_2 - lat) * (Self::H as f32 / PI)).floor() as i32).clamp(0, Self::H as i32 - 1) as usize
+        };
+        let x0 = lon_to_cx(p0x.min(p1x));
+        let x1 = lon_to_cx(p0x.max(p1x));
+        let y0 = lat_to_cy(p0y.max(p1y));
+        let y1 = lat_to_cy(p0y.min(p1y));
+
+        // Guard against degenerate full-globe spans.
+        if (x1 - x0) > 60 {
+            return;
+        }
+
+        let mut seen_stack = [u32::MAX; 64];
+        let mut seen_len = 0usize;
+        let mut seen_heap: Vec<u32> = Vec::new();
+        let single_cell = x0 == x1 && y0 == y1;
+
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                let wx = cx.rem_euclid(Self::W as i32) as usize;
+                let cell = cy * Self::W + wx;
+                let start = self.offsets[cell] as usize;
+                let end = self.offsets[cell + 1] as usize;
+                for &si in &self.cell_segs[start..end] {
+                    if !single_cell {
+                        let dup = if seen_heap.is_empty() {
+                            seen_stack[..seen_len].contains(&si)
+                        } else {
+                            seen_heap.contains(&si)
+                        };
+                        if dup {
+                            continue;
+                        }
+                        if seen_heap.is_empty() && seen_len < seen_stack.len() {
+                            seen_stack[seen_len] = si;
+                            seen_len += 1;
+                        } else {
+                            if seen_heap.is_empty() {
+                                seen_heap.extend_from_slice(&seen_stack[..seen_len]);
+                            }
+                            seen_heap.push(si);
+                        }
+                    }
+
+                    let seg = self.segs[si as usize];
+                    let q0x = p0x + Self::wrap_dlon(p0x, seg.a_lon);
+                    let q0y = seg.a_lat;
+                    let q1x = q0x + Self::wrap_dlon(seg.a_lon, seg.b_lon);
+                    let q1y = seg.b_lat;
+
+                    let rx = p1x - p0x;
+                    let ry = p1y - p0y;
+                    let sx = q1x - q0x;
+                    let sy = q1y - q0y;
+                    let denom = rx * sy - ry * sx;
+                    if denom.abs() < 1e-12 {
+                        continue;
+                    }
+                    let qpx = q0x - p0x;
+                    let qpy = q0y - p0y;
+                    let t = (qpx * sy - qpy * sx) / denom;
+                    if !(t > 1e-5 && t <= 1.0 - 1e-5) {
+                        continue;
+                    }
+                    let u = (qpx * ry - qpy * rx) / denom;
+                    if !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let clat = p0y + t * ry;
+                    let clon = Self::norm_lon(p0x + t * rx);
+                    if let Some(prev) = out.iter_mut().find(|x| (x.0 - t).abs() < 2e-3) {
+                        if seg.rank > prev.1 {
+                            prev.1 = seg.rank;
+                            prev.2 = clat;
+                            prev.3 = clon;
+                        }
+                    } else {
+                        out.push((t, seg.rank, clat, clon));
+                    }
+                }
+            }
+        }
+        if out.len() > 1 {
+            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+    }
+}
+
 pub const EARTH_RADIUS_KM: f32 = 6371.0;
 
 const CONTINUUM_MAGIC: &[u8; 8] = b"NFRC0001";
@@ -510,6 +775,10 @@ pub struct ContinuumWorld {
     /// Lazily computed per-pixel base pathfinding multipliers per era (0.0 = impassable).
     land_base_mult: [OnceLock<Vec<f32>>; 4],
     sea_mult: [OnceLock<Vec<f32>>; 4],
+    /// Lazily built spatial index over `overlays.rivers`.
+    river_index: OnceLock<RiverIndex>,
+    /// Lazily computed per-pixel 8-neighbor cross-river rank (3 bits per `RASTER_NEIGH` dir).
+    river_edge_cross: OnceLock<Vec<u32>>,
 }
 
 impl ContinuumWorld {
@@ -579,6 +848,8 @@ impl ContinuumWorld {
             sea_components: Default::default(),
             land_base_mult: Default::default(),
             sea_mult: Default::default(),
+            river_index: OnceLock::new(),
+            river_edge_cross: OnceLock::new(),
         })
     }
 
@@ -670,6 +941,81 @@ impl ContinuumWorld {
     #[inline]
     pub fn river_rank_at(&self, lat_rad: f32, lon_rad: f32) -> u8 {
         self.river_rank[self.at(lat_rad, lon_rad)]
+    }
+
+    fn river_index(&self) -> &RiverIndex {
+        self.river_index.get_or_init(|| RiverIndex::build(&self.overlays.rivers))
+    }
+
+    /// Strongest river polyline crossed along segment `a -> b`, returning
+    /// `(rank, cross_lat_rad, cross_lon_rad)` if any river is crossed.
+    pub fn river_crossing(&self, a: (f32, f32), b: (f32, f32)) -> Option<(u8, f32, f32)> {
+        let mut hits = Vec::new();
+        self.river_index().crossings_along(a, b, &mut hits);
+        hits.into_iter()
+            .max_by_key(|x| x.1)
+            .map(|(_, rank, lat, lon)| (rank, lat, lon))
+    }
+
+    /// Strongest river polyline rank (`0` = none, `2..=5` = minor..great river) crossed along `a -> b`.
+    pub fn river_crossing_rank(&self, a: (f32, f32), b: (f32, f32)) -> u8 {
+        self.river_crossing(a, b).map_or(0, |x| x.0)
+    }
+
+    /// All distinct river crossings along `a -> b` ordered by travel fraction, as `(rank, lat, lon)`.
+    pub fn river_crossings_along(&self, a: (f32, f32), b: (f32, f32)) -> Vec<(u8, f32, f32)> {
+        let mut hits = Vec::new();
+        self.river_index().crossings_along(a, b, &mut hits);
+        hits.into_iter().map(|(_, rank, lat, lon)| (rank, lat, lon)).collect()
+    }
+
+    /// Precomputed per-pixel 8-neighbor cross-river rank table (3 bits per `RASTER_NEIGH` direction).
+    pub fn river_edge_cross_table(&self) -> &[u32] {
+        self.river_edge_cross.get_or_init(|| {
+            let ri = self.river_index();
+            let (w, h) = (self.width, self.height);
+            let mut out = vec![0u32; w * h];
+            let mut hits = Vec::new();
+            for y in 0..h {
+                // 0.25° raster pixel `y` maps to 1° cell `cy = y / 4` (for 1440x720).
+                let cy = (y * RiverIndex::H / h).min(RiverIndex::H - 1);
+                let cy0 = cy.saturating_sub(1);
+                let cy1 = (cy + 1).min(RiverIndex::H - 1);
+                for x in 0..w {
+                    let cx = (x * RiverIndex::W / w).min(RiverIndex::W - 1);
+                    let mut near = false;
+                    'check: for ny in cy0..=cy1 {
+                        for dx in -1i32..=1 {
+                            let wx = (cx as i32 + dx).rem_euclid(RiverIndex::W as i32) as usize;
+                            if ri.cell_has_rivers(wx, ny) {
+                                near = true;
+                                break 'check;
+                            }
+                        }
+                    }
+                    if !near {
+                        continue;
+                    }
+                    let a = self.px_to_latlon(x, y);
+                    let mut packed = 0u32;
+                    for (dir, &(dx, dy)) in RASTER_NEIGH.iter().enumerate() {
+                        let ny = y as i32 + dy;
+                        if ny < 0 || ny >= h as i32 {
+                            continue;
+                        }
+                        let nx = (x as i32 + dx).rem_euclid(w as i32) as usize;
+                        let b = self.px_to_latlon(nx, ny as usize);
+                        ri.crossings_along(a, b, &mut hits);
+                        let rank = hits.iter().map(|h| h.1).max().unwrap_or(0).min(7);
+                        if rank > 0 {
+                            packed |= (rank as u32) << (dir * 3);
+                        }
+                    }
+                    out[y * w + x] = packed;
+                }
+            }
+            out
+        })
     }
 
     /// Land for armies: class 0, plus a canal that is not yet open in `era`.
@@ -1191,5 +1537,24 @@ mod tests {
             );
             assert!(w.nearest_land_near(la, lo, Era::Napoleonic, 2).is_some());
         }
+    }
+
+    #[test]
+    fn river_index_detects_crossings_without_false_bank_hits() {
+        let w = world();
+        // Crossing the Rhine east-west near Strasbourg (~48.6N, 7.2E -> 8.2E).
+        let rhine = w.river_crossing(ll(48.6, 7.2), ll(48.6, 8.2));
+        assert!(rhine.is_some_and(|(r, _, _)| r >= 4), "expected Rhine crossing rank >= 4, got {rhine:?}");
+        // Crossing the Danube north-south near Belgrade (~45.3N -> 44.3N, 20.5E).
+        let danube = w.river_crossing(ll(45.3, 20.5), ll(44.3, 20.5));
+        assert!(danube.is_some_and(|(r, _, _)| r == 5), "expected Danube crossing rank 5, got {danube:?}");
+        // Marching parallel strictly west of the Rhine (~7.1E) should not falsely trigger a crossing.
+        let parallel = w.river_crossing(ll(48.4, 7.1), ll(48.8, 7.1));
+        assert!(parallel.is_none(), "expected no crossing along west bank, got {parallel:?}");
+        // Precomputed 8-neighbor edge table must record crossings on river-adjacent pixels.
+        let tbl = w.river_edge_cross_table();
+        assert_eq!(tbl.len(), w.width * w.height);
+        let river_edges = tbl.iter().filter(|&&v| v != 0).count();
+        assert!(river_edges > 2_000, "expected thousands of river-crossing pixels, got {river_edges}");
     }
 }
