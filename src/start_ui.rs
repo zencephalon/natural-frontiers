@@ -11,6 +11,13 @@ enum Page {
     Online,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartAction {
+    None,
+    Begin,
+    Tutorial,
+}
+
 /// Width of the start and lobby side panels.
 pub(super) fn side_panel_w(ctx: &egui::Context, font_scale: f32) -> f32 {
     let room = ctx.screen_rect().width() * 0.46;
@@ -127,7 +134,7 @@ pub(super) fn save_row(ui: &mut egui::Ui, path: &Path) -> bool {
 impl App {
     pub(super) fn start_screen_panel(&mut self, ctx: &egui::Context) {
         let s = self.settings.ui_font_scale;
-        let mut begin = false;
+        let mut action = StartAction::None;
         let page = if self.mp.panel_open {
             Page::Online
         } else if self.start_menu.load_open {
@@ -166,7 +173,7 @@ impl App {
             });
             ui.add_space(8.0);
             match page {
-                Page::New => begin = self.new_game_page(ui),
+                Page::New => action = self.new_game_page(ui),
                 Page::Saves => self.saves_page(ui),
                 Page::Online => self.online_page(ui),
             }
@@ -178,19 +185,21 @@ impl App {
                 self.start_menu.cached_saves = telemetry::list_saves();
             }
         }
-        if begin {
-            self.begin_selected_campaign();
+        match action {
+            StartAction::Begin => self.begin_selected_campaign(),
+            StartAction::Tutorial => self.start_tutorial(),
+            StartAction::None => {}
         }
     }
 
-    /// Scenario, era and realm. Returns true when the player wants to begin.
-    fn new_game_page(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Scenario, era and realm. Returns the chosen launch action.
+    fn new_game_page(&mut self, ui: &mut egui::Ui) -> StartAction {
         let s = scale_of(ui);
         let mut pick_scenario = None;
         let mut pick_nation = None;
         let mut pick_era = None;
-        let mut begin = false;
-        let foot_h = 40.0 * s + 34.0 * s;
+        let mut action = StartAction::None;
+        let foot_h = 40.0 * s + 34.0 * s + 38.0 * s;
         let scroll_h = (ui.available_height() - foot_h).max(140.0);
         // Short windows drop the explanations (still on hover) to keep the realms in view.
         let roomy = scroll_h > 440.0 * s;
@@ -298,10 +307,36 @@ impl App {
             "Begin and choose a homeland".to_string()
         };
         if big_button(ui, icon::PLAY, &label).on_hover_text("Enter").clicked() {
-            begin = true;
+            action = StartAction::Begin;
         }
         let sub = if self.start_menu.observer { "Runs at once. Space pauses." } else { "Starts paused. Press Space when you are ready." };
         ui.vertical_centered(|ui| ui.label(RichText::new(sub).small().color(TEXT_DIM)));
+
+        ui.add_space(4.0);
+        let (trect, tresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0 * s), egui::Sense::click());
+        let thot = tresp.hovered();
+        let (tfill, tedge) = if thot { (BRASS_WASH, BRASS_BRIGHT) } else { (PILL_BG, BRASS_DIM) };
+        ui.painter().rect(trect, 6.0, tfill, Stroke::new(1.0, tedge));
+        let tlabel = fit_text(ui, "Play Interactive Tutorial", font_bold(12.5 * s), trect.width() - 44.0 * s);
+        let tg = ui.painter().layout_no_wrap(tlabel, font_bold(12.5 * s), TEXT_HEAD);
+        let tw = tg.size().x + 22.0 * s;
+        let tx = trect.center().x - tw * 0.5;
+        let cy = trect.center().y;
+        ui.painter().text(
+            Pos2::new(tx + 7.0 * s, cy),
+            Align2::CENTER_CENTER,
+            icon::GRADUATION_CAP,
+            font_icon(14.0 * s),
+            BRASS_BRIGHT,
+        );
+        ui.painter().galley(Pos2::new(tx + 22.0 * s, cy - tg.size().y * 0.5), tg, TEXT_HEAD);
+        if tresp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Step-by-step guided campaign in the Mediterranean teaching fluid borders, cities, sea lanes, scouts, diplomacy, and war.")
+            .clicked()
+        {
+            action = StartAction::Tutorial;
+        }
 
         if let Some(idx) = pick_scenario {
             self.select_start_scenario(idx);
@@ -312,7 +347,7 @@ impl App {
         if let Some(idx) = pick_nation {
             self.select_start_nation(idx);
         }
-        begin
+        action
     }
 
     fn saves_page(&mut self, ui: &mut egui::Ui) {

@@ -25,3 +25,4 @@ pub mod settings;
 pub mod summary;
 pub mod tech;
 pub mod telemetry;
+pub mod tutorial;

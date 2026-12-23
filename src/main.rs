@@ -11,6 +11,7 @@ mod summary_ui;
 mod table_ui;
 mod tech_ui;
 mod theme;
+mod tutorial_ui;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::glow;
@@ -23,7 +24,7 @@ use natural_frontiers::campaign::{
     ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
     ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
-    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, TUTORIAL_THEATER, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::command::{AckPayload, CommandAction, CommandAck, FixedStepClock, PlayerCommand};
 use natural_frontiers::continuum::{
@@ -48,6 +49,7 @@ use natural_frontiers::settings::{
 };
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
+use natural_frontiers::tutorial::TutorialState;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -397,6 +399,7 @@ enum MenuSection {
 struct MenuActs {
     open_scenarios: bool,
     restart_same: bool,
+    do_start_tutorial: bool,
     load_path: Option<PathBuf>,
     start_theater: Option<&'static str>,
     next_era: Option<Era>,
@@ -578,6 +581,7 @@ struct HudState {
     rel_show_truces: bool,
     rel_show_tensions: bool,
     rel_show_cordial: bool,
+    tutorial_anchors: tutorial_ui::TutorialUiAnchors,
 }
 
 impl Default for HudState {
@@ -624,6 +628,7 @@ impl Default for HudState {
             rel_show_truces: true,
             rel_show_tensions: true,
             rel_show_cordial: false,
+            tutorial_anchors: tutorial_ui::TutorialUiAnchors::default(),
         }
     }
 }
@@ -710,6 +715,8 @@ struct App {
     music: Option<MusicPlayer>,
     /// Persistent user settings (`saves/settings.json`).
     settings: Settings,
+    /// Active interactive tutorial session (when playing the guided scenario).
+    tutorial: TutorialState,
     /// Last applied typography / UI scale so theme updates fire only when changed.
     applied_ui_font_scale: f32,
     applied_ui_scale: f32,
@@ -1005,6 +1012,7 @@ impl App {
             auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
             music,
             settings,
+            tutorial: TutorialState::default(),
             applied_ui_font_scale,
             applied_ui_scale,
         })
@@ -1043,7 +1051,9 @@ impl App {
             if env_observer {
                 app.start_menu.observer = true;
             }
+            let env_tutorial = std::env::var("NF_TUTORIAL").is_ok_and(|v| !v.is_empty() && v != "0");
             let direct_play = load.is_some()
+                || env_tutorial
                 || (!force_start_screen
                     && (app.autoshot.is_some()
                         || app.auto_report.is_some()
@@ -1052,7 +1062,12 @@ impl App {
                         || env_observer
                         || std::env::var("NF_DEMO_SUMMARY").is_ok()));
 
-            if direct_play {
+            if env_tutorial {
+                app.start_tutorial();
+                if let Some(step) = std::env::var("NF_TUTORIAL_STEP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+                    app.tutorial.jump_to(step);
+                }
+            } else if direct_play {
                 let t = app.theater.clone();
                 if env_observer {
                     app.start_observer_campaign(&t);
@@ -1340,6 +1355,7 @@ impl App {
         self.theater = state.theater;
         self.player_idx = campaign.player_id();
         self.campaign = campaign;
+        self.tutorial = TutorialState::default();
         self.hud.camera_target = None;
         self.hud.camera_dist_target = None;
         self.hud.menu_section = None;
@@ -1888,6 +1904,7 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         self.campaign = Campaign::new_observer(&self.world, self.era, theater);
+        self.tutorial = TutorialState::default();
         self.player_idx = 0;
         self.speed = 2.0;
         self.paused = self.campaign.awaiting_capital;
@@ -1973,6 +1990,7 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         self.campaign = Campaign::new_for_player(&self.world, self.era, theater, player_idx);
+        self.tutorial = TutorialState::default();
         self.player_idx = self.campaign.player_id();
         self.paused = true;
         self.prev_paused = true;
@@ -2014,6 +2032,7 @@ impl App {
 
     fn open_start_screen(&mut self) {
         self.screen = Screen::Start;
+        self.tutorial = TutorialState::default();
         self.paused = true;
         self.prev_paused = true;
         self.sim_clock.reset();
@@ -2784,38 +2803,39 @@ impl App {
         let mut toggle_posture = false;
         let mut toggle_pause = false;
         let mut speed_step = 0i32;
+        let tut_gates = self.tutorial.gates();
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
+            if i.key_pressed(egui::Key::Space) && tut_gates.allow_clock {
                 toggle_pause = true;
             }
             if i.key_pressed(egui::Key::F9) {
                 self.debug = !self.debug;
             }
-            if i.key_pressed(egui::Key::L) {
+            if i.key_pressed(egui::Key::L) && tut_gates.allow_diplomacy {
                 self.hud.ledger_open = !self.hud.ledger_open;
             }
-            if i.key_pressed(egui::Key::D) {
+            if i.key_pressed(egui::Key::D) && tut_gates.allow_diplomacy {
                 self.toggle_ledger(LedgerTab::Diplomacy);
             }
-            if i.key_pressed(egui::Key::G) {
+            if i.key_pressed(egui::Key::G) && tut_gates.allow_diplomacy {
                 self.toggle_ledger(LedgerTab::Relations);
             }
-            if !self.is_observer() && i.key_pressed(egui::Key::B) {
+            if !self.is_observer() && i.key_pressed(egui::Key::B) && tut_gates.allow_cities_screen {
                 self.toggle_ledger(LedgerTab::Cities);
             }
-            if !i.modifiers.command && !i.modifiers.ctrl {
+            if !i.modifiers.command && !i.modifiers.ctrl && tut_gates.allow_clock {
                 if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
                     speed_step = 1;
                 } else if i.key_pressed(egui::Key::Minus) {
                     speed_step = -1;
                 }
             }
-            if i.key_pressed(egui::Key::O) {
+            if i.key_pressed(egui::Key::O) && tut_gates.show_layers_and_forces {
                 self.hud.outliner_open = !self.hud.outliner_open;
                 self.settings.show_outliner = self.hud.outliner_open;
                 self.persist_settings();
             }
-            if i.key_pressed(egui::Key::T) {
+            if i.key_pressed(egui::Key::T) && tut_gates.allow_research {
                 self.hud.tech_open = !self.hud.tech_open;
             }
             report = i.key_pressed(egui::Key::F12);
@@ -2833,15 +2853,18 @@ impl App {
                     }
                 }
             } else {
-                for (k, t) in [
+                for (idx, (k, t)) in [
                     (egui::Key::Num1, Tool::Command),
                     (egui::Key::Num2, Tool::FoundCity),
                     (egui::Key::Num3, Tool::RaiseArmy),
                     (egui::Key::Num4, Tool::BuildFleet),
                     (egui::Key::Num5, Tool::RaiseScout),
                     (egui::Key::Num6, Tool::BuildRoad),
-                ] {
-                    if i.key_pressed(k) {
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i.key_pressed(k) && tut_gates.show_dock && tut_gates.dock_tools[idx] {
                         self.tool = t;
                         if t != Tool::BuildRoad {
                             self.hud.road_from = None;
@@ -3801,6 +3824,12 @@ impl App {
         self.log_action(action, at, &r);
         match r {
             Ok(m) => {
+                if matches!(act, UnitAction::SplitArmies(_) | UnitAction::CombineArmies(_) | UnitAction::Merge(_, _)) {
+                    self.tutorial.record_split_or_merge();
+                }
+                if matches!(act, UnitAction::SetPosture(_, _)) {
+                    self.tutorial.record_posture_toggle();
+                }
                 if matches!(act, UnitAction::DisbandArmy(_) | UnitAction::DisbandFleet(_) | UnitAction::DisbandScout(_)) {
                     self.selection = Selection::None;
                 }
@@ -3999,34 +4028,40 @@ impl App {
                 tip_row(ui, "Harvest labor lost to levies", &format!("−{:.0}%", labor_loss * 100.0), WARN);
             }
         });
-        let tech_resp = research(full_research).show(ui, self.hud.tech_open);
-        if let Some(f) = tech_frac {
-            let r = tech_resp.rect;
-            let bar = Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 3.5), egui::pos2(r.right() - 6.0, r.bottom() - 1.0));
-            paint_meter(ui.painter(), bar, f, RESEARCH);
-        }
-        let tech_resp = tech_resp.on_hover_ui(|ui| {
-            ui.set_width(270.0 * s);
-            ui.label(eyebrow("Research [T]"));
-            if let Some(t) = p.tech.active {
-                ui.label(RichText::new(t.label()).bold().color(TEXT_HEAD));
-                ui.label(RichText::new(t.summary()).small().color(TEXT_DIM));
-                tip_row(ui, "Progress", &format!("{:.0} of {:.0} RP", p.tech.progress_rp, t.cost_rp()), TEXT_BODY);
-                ui.separator();
+        let tut_gates = self.tutorial.gates();
+        let mut tech_clicked = false;
+        if tut_gates.allow_research {
+            let tech_resp = research(full_research).show(ui, self.hud.tech_open);
+            self.hud.tutorial_anchors.research_pill = Some(tech_resp.rect);
+            if let Some(f) = tech_frac {
+                let r = tech_resp.rect;
+                let bar = Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 3.5), egui::pos2(r.right() - 6.0, r.bottom() - 1.0));
+                paint_meter(ui.painter(), bar, f, RESEARCH);
             }
-            tip_row(ui, "Capital", &format!("+{r_base:.1}"), TEXT_BODY);
-            tip_row(ui, "Universities", &format!("+{:.1}", r_uni.max(0.0) + 0.0), TEXT_BODY);
-            tip_row(ui, "Patronage", &format!("+{r_fund:.1}"), TEXT_BODY);
-            tip_row(ui, "Research points per day", &format!("+{r_tot:.1}"), RESEARCH);
-            let eff = p.tech.effects();
-            ui.separator();
-            tip_row(ui, "Order cooldown", &format!("{:.1} days", eff.order_cooldown_days), TEXT_BODY);
-            tip_row(ui, "Line of sight", &format!("{:.0}%", eff.vision_mult * 100.0), TEXT_BODY);
-            tip_row(ui, "Sea reach", &format!("{} km", group_digits(eff.shipping_max_km as f64)), TEXT_BODY);
-        });
+            let tech_resp = tech_resp.on_hover_ui(|ui| {
+                ui.set_width(270.0 * s);
+                ui.label(eyebrow("Research [T]"));
+                if let Some(t) = p.tech.active {
+                    ui.label(RichText::new(t.label()).bold().color(TEXT_HEAD));
+                    ui.label(RichText::new(t.summary()).small().color(TEXT_DIM));
+                    tip_row(ui, "Progress", &format!("{:.0} of {:.0} RP", p.tech.progress_rp, t.cost_rp()), TEXT_BODY);
+                    ui.separator();
+                }
+                tip_row(ui, "Capital", &format!("+{r_base:.1}"), TEXT_BODY);
+                tip_row(ui, "Universities", &format!("+{:.1}", r_uni.max(0.0) + 0.0), TEXT_BODY);
+                tip_row(ui, "Patronage", &format!("+{r_fund:.1}"), TEXT_BODY);
+                tip_row(ui, "Research points per day", &format!("+{r_tot:.1}"), RESEARCH);
+                let eff = p.tech.effects();
+                ui.separator();
+                tip_row(ui, "Order cooldown", &format!("{:.1} days", eff.order_cooldown_days), TEXT_BODY);
+                tip_row(ui, "Line of sight", &format!("{:.0}%", eff.vision_mult * 100.0), TEXT_BODY);
+                tip_row(ui, "Sea reach", &format!("{} km", group_digits(eff.shipping_max_km as f64)), TEXT_BODY);
+            });
+            tech_clicked = tech_resp.clicked();
+        }
 
         let mut toggle_outliner = false;
-        if show_forces {
+        if show_forces && tut_gates.show_layers_and_forces {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(forces_w, h), egui::Sense::click());
             let on = self.hud.outliner_open;
             if resp.hovered() {
@@ -4044,7 +4079,7 @@ impl App {
                 .on_hover_text(format!("{armies_n} armies, {fleets_n} fleets, {scouts_n} scouts\nShow or hide the forces list [O]"))
                 .clicked();
         }
-        if tech_resp.clicked() {
+        if tech_clicked {
             self.hud.tech_open = !self.hud.tech_open;
         }
         if toggle_outliner {
@@ -4145,6 +4180,7 @@ impl App {
     /// the window is too narrow for them.
     fn top_nav(&mut self, ui: &mut egui::Ui, wars_n: usize, props_n: usize) {
         let obs = self.is_observer();
+        let tut_gates = self.tutorial.gates();
         let roomy = ui.ctx().screen_rect().width() / scale_of(ui) >= 960.0;
         let cap = |l: &'static str| if roomy { l } else { "" };
         let tab_on = |t: &[LedgerTab]| self.hud.ledger_open && t.contains(&self.hud.ledger_tab);
@@ -4154,35 +4190,53 @@ impl App {
         let on_dip = tab_on(&[LedgerTab::Diplomacy]);
 
         // Rendered right to left.
-        if nav_button(ui, icon::BOOK_OPEN_TEXT, cap("Ledger"), on_ledger, None, "Great powers, trade and chronicle [L]") {
-            if on_ledger {
-                self.hud.ledger_open = false;
-            } else {
-                let tab = match self.hud.ledger_tab {
-                    t @ (LedgerTab::Trade | LedgerTab::Chronicle) => t,
-                    _ => LedgerTab::Powers,
-                };
-                self.hud.ledger_open = false;
-                self.toggle_ledger(tab);
+        if obs || tut_gates.allow_diplomacy {
+            let led_r = ui.scope(|ui| {
+                nav_button(ui, icon::BOOK_OPEN_TEXT, cap("Ledger"), on_ledger, None, "Great powers, trade and chronicle [L]")
+            });
+            self.hud.tutorial_anchors.ledger_btn = Some(led_r.response.rect);
+            if led_r.inner {
+                if on_ledger {
+                    self.hud.ledger_open = false;
+                } else {
+                    let tab = match self.hud.ledger_tab {
+                        t @ (LedgerTab::Trade | LedgerTab::Chronicle) => t,
+                        _ => LedgerTab::Powers,
+                    };
+                    self.hud.ledger_open = false;
+                    self.toggle_ledger(tab);
+                }
             }
         }
         if obs {
             if nav_button(ui, icon::FLASK, cap("Research"), self.hud.tech_open, None, "Inspect any realm's technology [T]") {
                 self.hud.tech_open = !self.hud.tech_open;
             }
-        } else if nav_button(ui, icon::BUILDINGS, cap("Cities"), on_cities, None, "City upgrades and build queues [B]") {
-            self.toggle_ledger(LedgerTab::Cities);
+        } else if tut_gates.allow_cities_screen {
+            let cities_r = ui.scope(|ui| {
+                nav_button(ui, icon::BUILDINGS, cap("Cities"), on_cities, None, "City upgrades and build queues [B]")
+            });
+            self.hud.tutorial_anchors.cities_btn = Some(cities_r.response.rect);
+            if cities_r.inner {
+                self.toggle_ledger(LedgerTab::Cities);
+            }
         }
-        if nav_button(ui, icon::GRAPH, cap("Relations"), on_rel, None, "Map of friendships and feuds [G]") {
+        if (obs || tut_gates.allow_diplomacy)
+            && nav_button(ui, icon::GRAPH, cap("Relations"), on_rel, None, "Map of friendships and feuds [G]")
+        {
             self.toggle_ledger(LedgerTab::Relations);
         }
-        let (glyph, label, badge, tip) = if obs {
-            (icon::SWORD, "Wars", (wars_n, BAD), "Active wars, alliances and flashpoints [D]")
-        } else {
-            (icon::HANDSHAKE, "Diplomacy", (props_n, WARN), "War, peace, alliances and coalitions [D]")
-        };
-        if nav_button(ui, glyph, cap(label), on_dip, Some(badge), tip) {
-            self.toggle_ledger(LedgerTab::Diplomacy);
+        if obs || tut_gates.allow_diplomacy {
+            let (glyph, label, badge, tip) = if obs {
+                (icon::SWORD, "Wars", (wars_n, BAD), "Active wars, alliances and flashpoints [D]")
+            } else {
+                (icon::HANDSHAKE, "Diplomacy", (props_n, WARN), "War, peace, alliances and coalitions [D]")
+            };
+            let dip_r = ui.scope(|ui| nav_button(ui, glyph, cap(label), on_dip, Some(badge), tip));
+            self.hud.tutorial_anchors.diplomacy_btn = Some(dip_r.response.rect);
+            if dip_r.inner {
+                self.toggle_ledger(LedgerTab::Diplomacy);
+            }
         }
         if self.is_mp() {
             let players = match &self.net {
@@ -4207,19 +4261,22 @@ impl App {
     /// Top bar, right side: day counter, pause and speed.
     fn top_clock(&mut self, ui: &mut egui::Ui) {
         let s = scale_of(ui);
+        let allow_clock = self.tutorial.gates().allow_clock;
         let speeds = self.speed_steps();
         let name = |v: f32| if v < 1.0 { "½×".to_string() } else { format!("{v:.0}×") };
         let on = speeds.iter().position(|v| (self.speed - v).abs() < 0.01);
         let mut want: Option<f32> = None;
-        if ui.ctx().screen_rect().width() / s >= 860.0 {
-            let labels: Vec<String> = speeds.iter().map(|&v| name(v)).collect();
-            want = segmented(ui, "speed", &labels, on, !self.paused).map(|i| speeds[i]);
-        } else if ui
-            .add(option_button(name(self.speed), !self.paused))
-            .on_hover_text("Cycle game speed [+ / −]")
-            .clicked()
-        {
-            want = Some(speeds[on.map_or(0, |i| (i + 1) % speeds.len())]);
+        if allow_clock {
+            if ui.ctx().screen_rect().width() / s >= 860.0 {
+                let labels: Vec<String> = speeds.iter().map(|&v| name(v)).collect();
+                want = segmented(ui, "speed", &labels, on, !self.paused).map(|i| speeds[i]);
+            } else if ui
+                .add(option_button(name(self.speed), !self.paused))
+                .on_hover_text("Cycle game speed [+ / −]")
+                .clicked()
+            {
+                want = Some(speeds[on.map_or(0, |i| (i + 1) % speeds.len())]);
+            }
         }
 
         // Pause / resume, with the vote tally in multiplayer.
@@ -4245,25 +4302,30 @@ impl App {
                 (cl.pause.paused || cl.pause.resume_countdown_secs.is_some(), txt, voted)
             }
         };
-        let tip = if self.is_mp() { "Vote to pause or resume [Space]" } else if paused { "Resume [Space]" } else { "Pause [Space]" };
-        let vg = votes.map(|t| ui.painter().layout_no_wrap(t, font_bold(10.5 * s), TEXT_HEAD));
-        let extra = vg.as_ref().map_or(0.0, |g| g.size().x + 5.0);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0 * s + extra, 25.0 * s), egui::Sense::click());
-        let tint = if voted { GOOD } else { BRASS };
-        let hot = resp.hovered();
-        // Paused is the state that needs an action, so the play button goes solid.
-        let (fill, fg) = if paused {
-            (if hot { BRASS_BRIGHT } else { tint }, INK)
+        let toggle = if allow_clock {
+            let tip = if self.is_mp() { "Vote to pause or resume [Space]" } else if paused { "Resume [Space]" } else { "Pause [Space]" };
+            let vg = votes.map(|t| ui.painter().layout_no_wrap(t, font_bold(10.5 * s), TEXT_HEAD));
+            let extra = vg.as_ref().map_or(0.0, |g| g.size().x + 5.0);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0 * s + extra, 25.0 * s), egui::Sense::click());
+            self.hud.tutorial_anchors.play_btn = Some(rect);
+            let tint = if voted { GOOD } else { BRASS };
+            let hot = resp.hovered();
+            // Paused is the state that needs an action, so the play button goes solid.
+            let (fill, fg) = if paused {
+                (if hot { BRASS_BRIGHT } else { tint }, INK)
+            } else {
+                (if hot { PILL_HOVER } else { PILL_BG }, TEXT_HEAD)
+            };
+            ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, if paused || voted { tint } else { EDGE_DIM }));
+            let glyph = if paused { icon::PLAY } else { icon::PAUSE };
+            ui.painter().text(egui::pos2(rect.left() + 16.0 * s, rect.center().y), Align2::CENTER_CENTER, glyph, font_icon(13.5 * s), fg);
+            if let Some(g) = vg {
+                ui.painter().text(egui::pos2(rect.left() + 28.0 * s, rect.center().y), Align2::LEFT_CENTER, g.text(), font_bold(10.5 * s), fg);
+            }
+            resp.on_hover_text(tip).clicked()
         } else {
-            (if hot { PILL_HOVER } else { PILL_BG }, TEXT_HEAD)
+            false
         };
-        ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, if paused || voted { tint } else { EDGE_DIM }));
-        let glyph = if paused { icon::PLAY } else { icon::PAUSE };
-        ui.painter().text(egui::pos2(rect.left() + 16.0 * s, rect.center().y), Align2::CENTER_CENTER, glyph, font_icon(13.5 * s), fg);
-        if let Some(g) = vg {
-            ui.painter().text(egui::pos2(rect.left() + 28.0 * s, rect.center().y), Align2::LEFT_CENTER, g.text(), font_bold(10.5 * s), fg);
-        }
-        let toggle = resp.on_hover_text(tip).clicked();
 
         let day = format!("Day {}", group_digits(self.campaign.sim_days.floor() as f64));
         let (state, col) = if self.campaign.game_over.is_some() {
@@ -4383,6 +4445,14 @@ impl App {
                 .clicked()
             {
                 acts.open_scenarios = true;
+                ui.close_menu();
+            }
+            let tut_lbl = if self.tutorial.active { "Restart interactive tutorial" } else { "Play interactive tutorial" };
+            if menu_row(ui, icon::GRADUATION_CAP, tut_lbl, "", BRASS_BRIGHT)
+                .on_hover_text("Guided step-by-step tutorial in the Mediterranean")
+                .clicked()
+            {
+                acts.do_start_tutorial = true;
                 ui.close_menu();
             }
             if menu_row(ui, icon::GLOBE_HEMISPHERE_WEST, &format!("Theater: {}", self.theater), caret(MenuSection::Theater), TEXT_BODY).clicked() {
@@ -4676,6 +4746,7 @@ impl App {
         let MenuActs {
             open_scenarios,
             restart_same,
+            do_start_tutorial,
             load_path,
             start_theater,
             next_era,
@@ -4690,7 +4761,15 @@ impl App {
             self.open_start_screen();
             return;
         }
+        if do_start_tutorial {
+            self.start_tutorial();
+            return;
+        }
         if restart_same {
+            if self.tutorial.active || self.campaign.is_tutorial() {
+                self.start_tutorial();
+                return;
+            }
             let t = self.theater.clone();
             if obs {
                 self.start_observer_campaign(&t);
@@ -4924,7 +5003,8 @@ impl App {
 
     /// Banner for the active build mode plus the bottom-center command dock.
     fn command_dock(&mut self, ctx: &egui::Context) {
-        if self.campaign.awaiting_capital || self.is_observer() {
+        let tut_gates = self.tutorial.gates();
+        if self.campaign.awaiting_capital || self.is_observer() || !tut_gates.show_dock {
             self.hud.dock_rect = Rect::NOTHING;
             return;
         }
@@ -5017,14 +5097,17 @@ impl App {
                                 road_tier.is_some(),
                             ),
                         ];
-                        for (tool, key, name, sub, cost, unlocked) in specs {
+                        for (idx, (tool, key, name, sub, cost, unlocked)) in specs.into_iter().enumerate() {
+                            let tut_ok = tut_gates.dock_tools.get(idx).copied().unwrap_or(true);
+                            let tile_unlocked = unlocked && tut_ok;
+                            let tile_sub = if !tut_ok { "tutorial".to_string() } else { sub };
                             let tile = DockTile {
                                 glyph: if tool == Tool::BuildRoad { road_glyph } else { tool.glyph() },
                                 name,
-                                sub: &sub,
+                                sub: &tile_sub,
                                 key,
                                 on: self.tool == tool,
-                                unlocked,
+                                unlocked: tile_unlocked,
                                 affordable: treasury >= cost,
                                 accent: tool.accent(),
                             };
@@ -5032,13 +5115,18 @@ impl App {
                                 ui.set_max_width(300.0 * scale_of(ui));
                                 ui.label(RichText::new(tool.mode_title()).bold().color(TEXT_HEAD));
                                 ui.label(RichText::new(tool.hint()).small().color(TEXT_BODY));
-                                if !unlocked {
+                                if !tut_ok {
+                                    ui.label(RichText::new("Unlocks in a later tutorial step").small().color(BRASS));
+                                } else if !unlocked {
                                     ui.label(RichText::new("Research Imperial Highways first [T]").small().color(WARN));
                                 } else if treasury < cost {
                                     ui.label(RichText::new(format!("You need {cost:.0} gold and have {treasury:.0}")).small().color(BAD));
                                 }
                             });
-                            if resp.clicked() && unlocked {
+                            if idx < 6 {
+                                self.hud.tutorial_anchors.dock_tools[idx] = Some(resp.rect);
+                            }
+                            if resp.clicked() && tile_unlocked {
                                 self.tool = tool;
                                 if tool != Tool::BuildRoad {
                                     self.hud.road_from = None;
@@ -5054,7 +5142,8 @@ impl App {
     /// Top-right list of forces and cities (world standings in Observer Mode).
     /// Click selects & pans the camera; Shift-click adds units to the selection.
     fn outliner_panel(&mut self, ctx: &egui::Context) {
-        if self.campaign.awaiting_capital {
+        if self.campaign.awaiting_capital || (!self.is_observer() && !self.tutorial.gates().show_layers_and_forces) {
+            self.hud.outliner_left = f32::MAX;
             return;
         }
         let obs = self.is_observer();
@@ -5620,6 +5709,10 @@ impl App {
 
     /// Bottom-right map layer switches.
     fn map_layers_bar(&mut self, ctx: &egui::Context) {
+        if !self.tutorial.gates().show_layers_and_forces {
+            self.hud.layers_rect = Rect::NOTHING;
+            return;
+        }
         let screen = ctx.screen_rect();
         let s = self.settings.ui_font_scale.clamp(0.8, 1.8);
         let captions = screen.width() / s >= 1040.0;
@@ -6498,64 +6591,74 @@ impl App {
                         });
                     }
 
-                    ui.add_space(3.0);
-                    let extra_slots = c.polity_effects(me).extra_slots;
-                    let (used, slots) = (ci.used_slots(), ci.building_slots(extra_slots));
-                    ui.horizontal(|ui| {
-                        ui.label(eyebrow("Buildings"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            slot_pips(ui, used as usize, slots as usize);
-                        })
-                        .response
-                        .on_hover_text(format!(
-                            "{used} of {slots} slots used.\nVillage 1, Town 2, City 3, Metropolis 4, one more for the capital, \
-                             plus Administration techs. A Bastion shares its Fortress's slot.",
-                        ));
-                    });
-                    let gap = 5.0;
-                    let tile_w = (ui.available_width() - gap) * 0.5;
-                    let mut tiles: Vec<(CityBuilding, bool)> = ci.buildings.iter().map(|&b| (b, true)).collect();
-                    tiles.extend(
-                        CityBuilding::ALL
-                            .iter()
-                            .filter(|b| !(b.requires_port() && !ci.is_port()) && !ci.has_or_queued(**b))
-                            .map(|&b| (b, false)),
-                    );
-                    for row in tiles.chunks(2) {
+                    let tut_gates = self.tutorial.gates();
+                    if tut_gates.allow_buildings {
+                        ui.add_space(3.0);
+                        let extra_slots = c.polity_effects(me).extra_slots;
+                        let (used, slots) = (ci.used_slots(), ci.building_slots(extra_slots));
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for &(b, built) in row {
-                                if built {
-                                    let resp = building_tile(ui, tile_w, building_glyph(b), b.label(), "built", TileState::Built);
-                                    let resp = resp.on_hover_text(format!(
-                                        "{}\nUpkeep {:.2} gold a day.\nRight-click to demolish",
-                                        b.summary(),
-                                        b.upkeep()
-                                    ));
-                                    resp.context_menu(|ui| {
-                                        ui.label(RichText::new(format!("Tear down the {}?", b.label())).color(TEXT_HEAD));
-                                        ui.label(RichText::new("This frees its slot. There is no refund.").small().color(TEXT_DIM));
-                                        if ui.add(tinted_button("Demolish", BAD)).clicked() {
-                                            demolish_b = Some((ci.id, b));
-                                            ui.close_menu();
-                                        }
-                                    });
-                                    continue;
-                                }
-                                let res = c.can_build_city_upgrade(me, ci.id, b);
-                                let sub = format!("{:.0} gold · {:.0} days", c.upgrade_price(me, b), b.build_days());
-                                let state = if res.is_ok() { TileState::Ready } else { TileState::Blocked };
-                                let resp = building_tile(ui, tile_w, building_glyph(b), b.label(), &sub, state);
-                                let upkeep = format!("Upkeep {:.2} gold a day", b.upkeep());
-                                let tip = match &res {
-                                    Ok(_) => format!("{}\n{upkeep}", b.summary()),
-                                    Err(why) => format!("{}\n{upkeep}\n\n{why}", b.summary()),
-                                };
-                                if resp.on_hover_text(tip).clicked() && res.is_ok() {
-                                    build_city_b = Some((ci.id, b));
-                                }
-                            }
+                            ui.label(eyebrow("Buildings"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                slot_pips(ui, used as usize, slots as usize);
+                            })
+                            .response
+                            .on_hover_text(format!(
+                                "{used} of {slots} slots used.\nVillage 1, Town 2, City 3, Metropolis 4, one more for the capital, \
+                                 plus Administration techs. A Bastion shares its Fortress's slot.",
+                            ));
                         });
+                        let gap = 5.0;
+                        let tile_w = (ui.available_width() - gap) * 0.5;
+                        let mut tiles: Vec<(CityBuilding, bool)> = ci.buildings.iter().map(|&b| (b, true)).collect();
+                        tiles.extend(
+                            CityBuilding::ALL
+                                .iter()
+                                .filter(|b| !(b.requires_port() && !ci.is_port()) && !ci.has_or_queued(**b))
+                                .map(|&b| (b, false)),
+                        );
+                        for row in tiles.chunks(2) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for &(b, built) in row {
+                                    if built {
+                                        let resp = building_tile(ui, tile_w, building_glyph(b), b.label(), "built", TileState::Built);
+                                        let resp = resp.on_hover_text(format!(
+                                            "{}\nUpkeep {:.2} gold a day.\nRight-click to demolish",
+                                            b.summary(),
+                                            b.upkeep()
+                                        ));
+                                        resp.context_menu(|ui| {
+                                            ui.label(RichText::new(format!("Tear down the {}?", b.label())).color(TEXT_HEAD));
+                                            ui.label(RichText::new("This frees its slot. There is no refund.").small().color(TEXT_DIM));
+                                            if ui.add(tinted_button("Demolish", BAD)).clicked() {
+                                                demolish_b = Some((ci.id, b));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                    let res = if tut_gates.limit_one_building {
+                                        Err("One building is enough for this step — click Next step → to continue.".to_string())
+                                    } else {
+                                        c.can_build_city_upgrade(me, ci.id, b)
+                                    };
+                                    let sub = format!("{:.0} gold · {:.0} days", c.upgrade_price(me, b), b.build_days());
+                                    let state = if res.is_ok() { TileState::Ready } else { TileState::Blocked };
+                                    let resp = building_tile(ui, tile_w, building_glyph(b), b.label(), &sub, state);
+                                    let upkeep = format!("Upkeep {:.2} gold a day", b.upkeep());
+                                    let tip = match &res {
+                                        Ok(_) => format!("{}\n{upkeep}", b.summary()),
+                                        Err(why) => format!("{}\n{upkeep}\n\n{why}", b.summary()),
+                                    };
+                                    if resp.on_hover_text(tip).clicked() && res.is_ok() {
+                                        build_city_b = Some((ci.id, b));
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Buildings unlock in the next tutorial step.").small().color(TEXT_DIM));
                     }
 
                     let from = SiteRef::City(ci.id);
@@ -6564,9 +6667,13 @@ impl App {
                         .iter()
                         .filter(|r| !r.is_complete() && r.owner == me && (r.from == from || r.to == from))
                         .collect();
-                    let cands = match c.polity_effects(me).max_road_tier {
-                        Some(tier) => c.road_candidates_from(&self.world, me, from, tier).into_iter().take(4).map(|x| (tier, x)).collect(),
-                        None => Vec::new(),
+                    let cands = if tut_gates.dock_tools[5] {
+                        match c.polity_effects(me).max_road_tier {
+                            Some(tier) => c.road_candidates_from(&self.world, me, from, tier).into_iter().take(4).map(|x| (tier, x)).collect(),
+                            None => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
                     };
                     if !active_roads.is_empty() || !cands.is_empty() {
                         ui.add_space(4.0);
@@ -7083,9 +7190,12 @@ impl App {
                 let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 let (modifiers, press_origin, latest_pos) = ui.input(|i| (i.modifiers, i.pointer.press_origin(), i.pointer.latest_pos()));
                 let pointer_pos = response.interact_pointer_pos().or(latest_pos);
+                // On macOS, Ctrl+Click (without Cmd) is standard right-click.
+                let mac_ctrl_secondary = cfg!(target_os = "macos") && modifiers.ctrl && !modifiers.mac_cmd;
                 // Shift (or Cmd/Ctrl) + Primary drag draws a marquee selection box instead of orbiting.
                 if response.drag_started_by(egui::PointerButton::Primary)
                     && self.tool == Tool::Command
+                    && !mac_ctrl_secondary
                     && (modifiers.shift || modifiers.command || modifiers.ctrl)
                 {
                     if let Some(p) = pointer_pos {
@@ -7150,7 +7260,11 @@ impl App {
                             self.mp.ping_label.clear();
                         }
                     } else if let Some(pos) = response.interact_pointer_pos() {
-                        self.primary_click(pos, rect, modifiers.shift);
+                        if mac_ctrl_secondary {
+                            self.secondary_click(Some(pos), rect, modifiers.shift);
+                        } else {
+                            self.primary_click(pos, rect, modifiers.shift);
+                        }
                     }
                 }
                 if response.clicked_by(egui::PointerButton::Secondary) {
@@ -7818,6 +7932,9 @@ impl App {
                 halo_text(painter, sp + egui::vec2(-g.x * 0.5, -r - 6.0 - g.y), &label, font_bold(10.5 * map_s), col, 200);
             }
         }
+
+        // Pass 3d: Interactive tutorial globe beacons.
+        self.paint_tutorial_globe_beacons(painter, &proj);
 
         // Pass 4: High-visibility siege / contested overlays on top of units so nothing hides attack status.
         for (sp, atk) in active_sites {
@@ -8887,6 +9004,7 @@ impl eframe::App for App {
         self.step_camera_focus(real_dt);
         if self.screen == Screen::Playing {
             self.ingest_alerts(real_dt);
+            self.step_tutorial(real_dt);
         }
 
         self.update_music(real_dt);
@@ -8943,6 +9061,7 @@ impl eframe::App for App {
                 self.ribbons_dirty = true;
             }
         }
+        self.hud.tutorial_anchors.clear();
         self.top_bar(ctx);
         self.central(ctx);
         if !self.hud.summary.open {
@@ -8956,6 +9075,8 @@ impl eframe::App for App {
             self.ledger_window(ctx);
             self.tech_window(ctx);
             self.treaty_window(ctx);
+            self.tutorial_panel(ctx);
+            self.paint_tutorial_ui_callout(ctx);
         }
         self.campaign_banners(ctx);
         self.mp_roster_window(ctx);

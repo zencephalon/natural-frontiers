@@ -1717,25 +1717,45 @@ impl App {
             self.take_command_of(pid);
             return;
         }
+        let tut_gates = self.tutorial.gates();
         match acts.city {
             Some(CityCmd::Build(city_id, building)) => {
-                let r = self.dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id, building }).map(|a| a.message);
-                self.report("build_city_upgrade", r);
+                if !tut_gates.allow_buildings {
+                    self.set_toast("Buildings unlock in the next tutorial step.", false);
+                } else if tut_gates.limit_one_building {
+                    self.set_toast("One building is enough for this step — click Next step → to continue.", true);
+                } else {
+                    let r = self.dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id, building }).map(|a| a.message);
+                    self.report("build_city_upgrade", r);
+                }
             }
             Some(CityCmd::MassBuild(b, cids)) => {
-                let price = self.campaign.upgrade_price(me, b);
-                let mut ok = 0usize;
-                for city_id in cids {
-                    if self.dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id, building: b }).is_ok() {
-                        ok += 1;
+                if !tut_gates.allow_buildings {
+                    self.set_toast("Buildings unlock in the next tutorial step.", false);
+                } else if tut_gates.limit_one_building {
+                    self.set_toast("One building is enough for this step — click Next step → to continue.", true);
+                } else if self.tutorial.active && self.tutorial.current_step() == natural_frontiers::tutorial::TutorialStep::UpgradeCity {
+                    if let Some(&city_id) = cids.first() {
+                        let r = self
+                            .dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id, building: b })
+                            .map(|a| a.message);
+                        self.report("build_city_upgrade", r);
                     }
-                }
-                if ok > 0 {
-                    let cities = if ok == 1 { "city" } else { "cities" };
-                    let msg = format!("Ordered {} in {ok} {cities} for {:.0} gold", b.label(), ok as f32 * price);
-                    self.report("mass_city_upgrade", Ok(msg));
                 } else {
-                    self.set_toast(format!("No city could start {}", b.label()), false);
+                    let price = self.campaign.upgrade_price(me, b);
+                    let mut ok = 0usize;
+                    for city_id in cids {
+                        if self.dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id, building: b }).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    if ok > 0 {
+                        let cities = if ok == 1 { "city" } else { "cities" };
+                        let msg = format!("Ordered {} in {ok} {cities} for {:.0} gold", b.label(), ok as f32 * price);
+                        self.report("mass_city_upgrade", Ok(msg));
+                    } else {
+                        self.set_toast(format!("No city could start {}", b.label()), false);
+                    }
                 }
             }
             Some(CityCmd::CancelActive(city_id)) => {

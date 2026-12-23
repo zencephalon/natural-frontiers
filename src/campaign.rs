@@ -334,6 +334,9 @@ pub const AI_ESCORT_MIN_NET: f32 = 0.45;
 /// AI realms only defend (no offensives) during the opening days.
 pub const AI_CALM_DAYS: f32 = 30.0;
 
+/// Theater identifier for the guided interactive tutorial scenario.
+pub const TUTORIAL_THEATER: &str = "Tutorial";
+
 pub const THEATERS: [&str; 7] = [
     "Europe & Med",
     "Eurasia",
@@ -433,6 +436,14 @@ pub fn scenario_info(theater: &str) -> ScenarioInfo {
             (24.0, 15.0, 2.55),
             true,
             &[],
+        ),
+        TUTORIAL_THEATER => (
+            TUTORIAL_THEATER,
+            "Guided Central Mediterranean",
+            "A focused three-power Mediterranean sandbox to learn fluid borders, cities, sea lanes, scouting, diplomacy, and war one step at a time.",
+            (40.8, 13.8, 1.72),
+            false,
+            TUTORIAL,
         ),
         _ => (
             "Europe & Med",
@@ -1821,6 +1832,10 @@ pub struct Campaign {
     /// Observer / Watch Bots mode: every realm is commanded by the AI.
     #[serde(default)]
     pub observer: bool,
+    /// While true during the interactive tutorial, war declarations and AI
+    /// diplomatic aggressions/coalitions are locked so the player learns calmly.
+    #[serde(default)]
+    pub tutorial_peace_lock: bool,
     pub game_over: Option<String>,
     /// Structured conclusion state (`Victory`, `Defeat`, `Resigned`).
     #[serde(default)]
@@ -2200,6 +2215,33 @@ const AMERICAS: &[PolitySeed] = &[
         ports: &[("Callao", -12.05, -77.15), ("Arica", -18.48, -70.32)],
         armies: &[("Army of Peru", -13.00, -75.50)],
         fleets: &[("Pacific Squadron", -12.30, -77.60)],
+    },
+];
+
+const TUTORIAL: &[PolitySeed] = &[
+    PolitySeed {
+        name: "Rome",
+        color: C_RED,
+        cities: &[("Rome", 41.90, 12.50), ("Naples", 40.85, 14.27), ("Ravenna", 44.42, 12.20)],
+        ports: &[("Ostia", 41.73, 12.28), ("Naples", 40.85, 14.27)],
+        armies: &[("Legio I Italica", 42.35, 12.60)],
+        fleets: &[("Classis Tyrrhena", 40.50, 13.65)],
+    },
+    PolitySeed {
+        name: "Carthage",
+        color: C_PURPLE,
+        cities: &[("Carthage", 36.85, 10.32), ("Palermo", 38.12, 13.36)],
+        ports: &[("Carthage", 36.85, 10.35)],
+        armies: &[("Punic Garrison", 36.60, 9.80)],
+        fleets: &[("Punic Flotilla", 37.20, 10.60)],
+    },
+    PolitySeed {
+        name: "Greece",
+        color: C_BLUE,
+        cities: &[("Athens", 37.98, 23.73), ("Thessaloniki", 40.63, 22.94)],
+        ports: &[("Piraeus", 37.94, 23.64)],
+        armies: &[("Hellenic Guard", 39.50, 22.40)],
+        fleets: &[("Aegean Squadron", 38.20, 24.30)],
     },
 ];
 
@@ -2980,6 +3022,7 @@ impl Campaign {
             awaiting_capital: false,
             placement: PlacementState::default(),
             observer: false,
+            tutorial_peace_lock: false,
             game_over: None,
             outcome: None,
             start_era: Some(era),
@@ -3019,6 +3062,11 @@ impl Campaign {
         }
     }
 
+    /// True when this campaign is running the guided interactive tutorial theater.
+    pub fn is_tutorial(&self) -> bool {
+        self.theater == TUTORIAL_THEATER
+    }
+
     /// Start a preset theater (`THEATERS`) playing as its first polity;
     /// "Custom Start" waits for [`Campaign::found_custom_capital`].
     pub fn new(world: &ContinuumWorld, era: Era, theater: &str) -> Self {
@@ -3035,6 +3083,7 @@ impl Campaign {
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
+            TUTORIAL_THEATER => TUTORIAL,
             "Global 64" => {
                 c.awaiting_capital = true;
                 c.push_log(
@@ -3068,11 +3117,31 @@ impl Campaign {
             }
         }
         c.ensure_relations(DipState::Peace);
-        let player = &c.polities[chosen].name;
-        c.push_log(
-            Some(chosen),
-            format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
-        );
+        if theater == TUTORIAL_THEATER {
+            c.tutorial_peace_lock = true;
+            // Give the player a comfortable treasury for building, founding, roads, fleets, and scouts,
+            // and make Greece cordial so proposing an alliance succeeds smoothly.
+            if let Some(p) = c.polities.get_mut(chosen) {
+                p.treasury = 360.0;
+                p.stats.peak_treasury = p.stats.peak_treasury.max(360.0);
+                // Let the player choose their first technology during the Research step.
+                p.tech.active = None;
+            }
+            if c.polities.len() >= 3 {
+                c.adjust_goodwill(chosen, 2, 35.0);
+                c.refresh_opinions();
+            }
+            c.push_log(
+                Some(chosen),
+                "Interactive Tutorial: follow the guide at the top left one step at a time.".into(),
+            );
+        } else {
+            let player = &c.polities[chosen].name;
+            c.push_log(
+                Some(chosen),
+                format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
+            );
+        }
         c.refresh_vision();
         c.sync_peak_stats();
         c
@@ -3089,6 +3158,7 @@ impl Campaign {
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
+            TUTORIAL_THEATER => TUTORIAL,
             "Global 64" => {
                 c.awaiting_capital = true;
                 let (anchor_lat, anchor_lon) = ll(41.9, 12.5);
@@ -6005,9 +6075,25 @@ impl Campaign {
         masks
     }
 
+    /// Top up `pid`'s treasury to at least `min_gold` during the tutorial so a
+    /// spending step can never soft-lock. Returns the amount granted (if any).
+    pub fn ensure_tutorial_treasury(&mut self, pid: usize, min_gold: f32) -> f32 {
+        let Some(p) = self.polities.get_mut(pid) else { return 0.0 };
+        if p.treasury + 0.5 >= min_gold {
+            return 0.0;
+        }
+        let delta = (min_gold - p.treasury).ceil();
+        p.treasury += delta;
+        p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
+        delta
+    }
+
     fn hegemon_from_ctx(&self, alive_realms: usize, total_cities: usize, shares: &[f32]) -> Option<usize> {
         if let Some(claim) = self.supremacy {
             return Some(claim.polity);
+        }
+        if self.tutorial_peace_lock || self.is_tutorial() {
+            return None;
         }
         if self.sim_days < 120.0 || alive_realms < 3 || total_cities < 6 {
             return None;
@@ -6261,6 +6347,9 @@ impl Campaign {
     }
 
     pub fn can_declare_war(&self, a: usize, b: usize) -> Result<(), String> {
+        if self.tutorial_peace_lock {
+            return Err("War is locked until the War step of the tutorial".into());
+        }
         if a == b || a >= self.polities.len() || b >= self.polities.len() {
             return Err("Invalid realm".into());
         }
@@ -14135,6 +14224,9 @@ impl Campaign {
         if let Some(claim) = self.supremacy {
             return Some(claim.polity);
         }
+        if self.tutorial_peace_lock || self.is_tutorial() {
+            return None;
+        }
         if self.sim_days < 120.0 {
             return None;
         }
@@ -14170,6 +14262,9 @@ impl Campaign {
     /// 2. Organic war declarations driven by border friction, ambition, or hegemon pushback.
     /// 3. War-exhaustion peace treaties (sending dispatches to the player for player-facing offers).
     fn ai_diplomacy(&mut self) {
+        if self.tutorial_peace_lock {
+            return;
+        }
         let n = self.polities.len();
         if n < 2 || self.relations.len() != n {
             return;
@@ -14465,8 +14560,12 @@ impl Campaign {
         }
 
         // 2. Organic war declarations driven by border friction & frontier ambition.
+        // In the Tutorial theater, keep AI realms from starting surprise wars before
+        // the player opens hostilities themselves.
+        let tutorial_calm = self.is_tutorial()
+            && self.live_player().is_some_and(|me| self.enemies_of(me).is_empty());
         for a in 0..n {
-            if self.polities[a].is_player || !self.polities[a].alive {
+            if tutorial_calm || self.polities[a].is_player || !self.polities[a].alive {
                 continue;
             }
             let cur_wars = self.enemies_of(a).len();
