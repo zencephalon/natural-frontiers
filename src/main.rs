@@ -2549,8 +2549,38 @@ impl App {
     }
 
     fn play_sfx(&mut self, cue: SfxCue) {
+        let era = self.sfx_era();
         if let Some(sfx) = self.sfx.as_mut() {
-            sfx.play(cue);
+            sfx.play(cue, era);
+        }
+    }
+
+    /// The age the player hears: their own realm's, or the world's when watching.
+    fn sfx_era(&self) -> Era {
+        if self.is_observer() {
+            self.campaign.era
+        } else {
+            self.campaign.polity_era(self.player())
+        }
+    }
+
+    /// Sound the visible fresh fighting nearest the middle of the view, quieter
+    /// with distance and altitude and panned to its side of the screen.
+    fn play_battle_sfx(&mut self) {
+        let (lat0, lon0) = (self.camera.lat.to_degrees(), self.camera.lon.to_degrees());
+        let nearest = self
+            .campaign
+            .pulses
+            .iter()
+            .filter(|bp| bp.age < 0.5 && self.campaign.vision_at(bp.lat, bp.lon) >= 0.35)
+            .map(|bp| (great_circle_km(lat0, lon0, bp.lat, bp.lon), bp))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((km, bp)) = nearest else { return };
+        let cue = if bp.is_naval { SfxCue::BattleNaval } else { SfxCue::Battle };
+        let (gain, pan) = battle_sfx_mix(km, bp.lon - lon0, self.camera.distance);
+        let era = self.sfx_era();
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.play_at(cue, era, gain, pan);
         }
     }
 
@@ -2671,12 +2701,7 @@ impl App {
             self.sfx_prev_proposals = props;
             let pulses = self.campaign.pulses.len();
             if pulses > self.sfx_prev_pulses && !self.paused {
-                let near_me = self.campaign.pulses.iter().any(|bp| {
-                    bp.age < 0.5 && self.campaign.vision_at(bp.lat, bp.lon) >= 0.35
-                });
-                if near_me {
-                    self.play_sfx(SfxCue::Battle);
-                }
+                self.play_battle_sfx();
             }
             self.sfx_prev_pulses = pulses;
         }
@@ -6573,19 +6598,7 @@ impl App {
             self.hud.alert_cursor = seq;
             let mut pause_for: Option<Alert> = None;
             for a in fresh {
-                match a.kind {
-                    AlertKind::WarDeclared => self.play_sfx(SfxCue::WarHorn),
-                    AlertKind::SiegeBegun | AlertKind::SiegeCritical | AlertKind::EnemyApproaching => {
-                        self.play_sfx(SfxCue::SiegeBell)
-                    }
-                    AlertKind::SiteCaptured | AlertKind::SiteLost | AlertKind::CapitalLost => {
-                        self.play_sfx(SfxCue::CityCapture)
-                    }
-                    AlertKind::ArmyRouted | AlertKind::UnitDestroyed => self.play_sfx(SfxCue::Battle),
-                    AlertKind::SiegeLifted => self.play_sfx(SfxCue::TreatySeal),
-                    AlertKind::UnrestRising | AlertKind::SupremacyThreat => self.play_sfx(SfxCue::SiegeBell),
-                    AlertKind::SupremacyNews => self.play_sfx(SfxCue::Dispatch),
-                }
+                self.play_sfx(sfx_for_alert(a.kind));
                 let wants_pause = (a.kind.is_emergency() && self.settings.pause_on_siege)
                     || (a.kind.is_invasion() && self.settings.pause_on_invasion);
                 if wants_pause && pause_for.as_ref().map_or(true, |p| a.level() > p.level()) {
@@ -10407,6 +10420,33 @@ fn start_sfx(volume: f32, muted: bool) -> Option<SfxPlayer> {
     SfxPlayer::start(&paths::assets_dir().join("sfx"), volume, muted)
 }
 
+/// Loudness and pan for fighting `km` from the view centre and `dlon` degrees east of it.
+fn battle_sfx_mix(km: f32, dlon: f32, camera_distance: f32) -> (f32, f32) {
+    // Ground visible from the centre of the view to its edge, roughly.
+    let reach_km = (6371.0 * (camera_distance - 1.0) * 0.45).max(400.0);
+    let near = 1.0 / (1.0 + (km / (1.5 * reach_km)).powi(2));
+    let height = 1.0 - 0.45 * ((camera_distance - 1.2) / 1.6).clamp(0.0, 1.0);
+    let side = (dlon + 540.0).rem_euclid(360.0) - 180.0;
+    let east = if side < 0.0 { -1.0 } else { 1.0 };
+    let pan = east * (km / reach_km).min(1.0) * (side.abs() / 20.0).min(1.0) * 0.7;
+    ((near * height).max(0.25), pan)
+}
+
+fn sfx_for_alert(kind: AlertKind) -> SfxCue {
+    match kind {
+        AlertKind::EnemyApproaching => SfxCue::Approach,
+        AlertKind::SiegeBegun | AlertKind::SiegeCritical => SfxCue::SiegeBell,
+        AlertKind::SiegeLifted => SfxCue::SiegeLifted,
+        AlertKind::SiteLost | AlertKind::CapitalLost => SfxCue::CityLost,
+        AlertKind::SiteCaptured => SfxCue::CityCapture,
+        AlertKind::WarDeclared => SfxCue::WarHorn,
+        AlertKind::UnitDestroyed | AlertKind::ArmyRouted => SfxCue::Rout,
+        AlertKind::UnrestRising => SfxCue::Unrest,
+        AlertKind::SupremacyThreat => SfxCue::Supremacy,
+        AlertKind::SupremacyNews => SfxCue::Dispatch,
+    }
+}
+
 fn sfx_for_command(action: &CommandAction) -> Option<SfxCue> {
     match action {
         CommandAction::OrderArmy { .. } => Some(SfxCue::OrderArmy),
@@ -10421,17 +10461,20 @@ fn sfx_for_command(action: &CommandAction) -> Option<SfxCue> {
         | CommandAction::FoundCustomCapital { .. }
         | CommandAction::BuildCityUpgrade { .. } => Some(SfxCue::BuildCity),
         CommandAction::RaiseArmy { .. }
-        | CommandAction::BuildFleet { .. }
-        | CommandAction::RaiseScout { .. }
         | CommandAction::DeployMusteringArmy { .. } => Some(SfxCue::Recruit),
-        CommandAction::BuildRoad { .. } => Some(SfxCue::BuildRoad),
-        CommandAction::DeclareWar { .. } | CommandAction::BreakAlliance { .. } => Some(SfxCue::WarHorn),
+        CommandAction::RaiseScout { .. } => Some(SfxCue::OrderScout),
+        CommandAction::BuildFleet { .. } => Some(SfxCue::BuildFleet),
+        CommandAction::BuildRoad { tier: RoadTier::Road, .. } => Some(SfxCue::BuildRoad),
+        CommandAction::BuildRoad { tier: RoadTier::Rail, .. } => Some(SfxCue::BuildRail),
+        CommandAction::DeclareWar { .. } => Some(SfxCue::WarHorn),
+        CommandAction::BreakAlliance { .. } => Some(SfxCue::TreatyTorn),
+        CommandAction::DeclineProposal { .. } => Some(SfxCue::UiTab),
+        CommandAction::SendSubsidy { .. } => Some(SfxCue::Coin),
         CommandAction::ProposeAlliance { .. }
         | CommandAction::ProposeCoalition { .. }
         | CommandAction::OfferPeace { .. }
         | CommandAction::OfferTreaty { .. }
-        | CommandAction::AcceptProposal { .. }
-        | CommandAction::SendSubsidy { .. } => Some(SfxCue::TreatySeal),
+        | CommandAction::AcceptProposal { .. } => Some(SfxCue::TreatySeal),
         CommandAction::SetActiveTech { .. }
         | CommandAction::SetResearchFunding { .. }
         | CommandAction::SetUnitPosture { .. }
@@ -10870,5 +10913,16 @@ mod tests {
         assert!(badges[0].pos.distance(port) >= 24.0);
         assert!(badges[1].pos.distance(port) >= 24.0);
         assert!(badges[0].pos.distance(badges[1].pos) >= 26.0);
+    }
+
+    #[test]
+    fn battle_sound_is_centred_overhead_and_fades_and_pans_with_distance() {
+        let (here, centre) = battle_sfx_mix(0.0, 0.0, 1.3);
+        let (far, right) = battle_sfx_mix(2500.0, 25.0, 1.3);
+        let (_, left) = battle_sfx_mix(2500.0, 335.0, 1.3);
+        assert_eq!(centre, 0.0);
+        assert!(here > 0.9 && far < here && far >= 0.25);
+        assert!(right > 0.5 && (right + left).abs() < 1e-4, "wraps across the antimeridian");
+        assert!(battle_sfx_mix(0.0, 0.0, 2.8).0 < here, "quieter from high up");
     }
 }
