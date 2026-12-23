@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bench;
 mod ledger_ui;
 mod settings_ui;
 mod start_ui;
@@ -785,6 +786,8 @@ struct App {
     gl_driver: String,
     /// Set true when the player explicitly chose "Quit without saving".
     skip_exit_autosave: bool,
+    /// `NF_BENCH=<frames>` frame-time benchmark, when requested.
+    bench: Option<bench::Bench>,
 }
 
 /// Most alert toasts shown at once in the war room.
@@ -1105,6 +1108,7 @@ impl App {
             allow_close: false,
             gl_driver,
             skip_exit_autosave: false,
+            bench: bench::Bench::from_env(),
         })
         .map(|mut app: Self| {
             if safe_graphics_fallback {
@@ -2797,6 +2801,46 @@ impl App {
     /// Opt-in automated screenshot (see `autoshot`); the capture itself is
     /// written by [`App::handle_screenshots`]. Waits for a pending bug report so
     /// the window never closes before the report's own capture lands.
+    /// Advance the `NF_BENCH` run; returns whether one is in progress.
+    fn bench_frame(&mut self, ctx: &egui::Context) -> bool {
+        let Some(mut b) = self.bench.take() else { return false };
+        if self.needs_warmup || self.bloom_left > 0 {
+            self.bench = Some(b);
+            return true;
+        }
+        self.paused = b.paused;
+        if let Some(s) = b.speed {
+            self.speed = s;
+        }
+        if b.orbit {
+            self.camera.lon += 0.004;
+        }
+        if b.frame(self.campaign.sim_days) {
+            let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+            let extra = format!(
+                "{} {}x  {:.0}x{:.0} px  {} realms {} cities {} armies {} fleets{}",
+                self.theater,
+                self.speed,
+                size.x,
+                size.y,
+                self.campaign.polities.iter().filter(|p| p.alive).count(),
+                self.campaign.cities.len(),
+                self.campaign.armies.len(),
+                self.campaign.fleets.len(),
+                match (b.paused, b.orbit) {
+                    (true, true) => "  (paused, orbiting)",
+                    (true, false) => "  (paused)",
+                    (false, true) => "  (orbiting)",
+                    (false, false) => "",
+                },
+            );
+            b.report(self.campaign.sim_days, &extra);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.bench = Some(b);
+        true
+    }
+
     fn autoshot(&mut self, ctx: &egui::Context) {
         let Some((path, after, requested)) = self.autoshot.clone() else { return };
         if !requested && self.pending_report.is_none() && self.start.elapsed().as_secs_f32() >= after {
@@ -3532,6 +3576,7 @@ impl App {
         } else if running {
             // Collect any completed async PBO readback before stepping the campaign (zero GPU stall).
             let mut got_fresh_snapshot = false;
+            let _s = bench::scope("sim: readback");
             if gpu.sim.poll_readback(gl, &mut self.snapshot) {
                 got_fresh_snapshot = true;
                 self.campaign.on_snapshot(&self.snapshot);
@@ -3541,13 +3586,16 @@ impl App {
                     self.roads_ribbon_dirty = true;
                 }
             }
+            drop(_s);
             let frame_sim_days = real_dt * DAYS_PER_SECOND * self.speed;
             let ticks = self.sim_clock.prepare(frame_sim_days);
             let step_days = self.sim_clock.step_days();
             let mut executed = 0u32;
             let sim_start = Instant::now();
             for _ in 0..ticks {
+                let _s = bench::scope("sim: campaign tick");
                 self.campaign.tick(step_days, &self.world, &self.snapshot);
+                drop(_s);
                 self.sim_clock.commit_tick();
                 executed += 1;
                 if self.campaign.game_over.is_some() {
@@ -3572,8 +3620,10 @@ impl App {
             }
             self.since_sources += real_dt;
             if self.sources_dirty || self.since_sources >= SOURCE_PERIOD {
+                let _s = bench::scope("gl: sources");
                 let (land, sea) = self.campaign.build_gpu_sources();
                 gpu.sim.set_sources(gl, &land, &sea);
+                bench::gpu_fence(gl);
                 self.since_sources = 0.0;
                 self.sources_dirty = false;
             }
@@ -3581,14 +3631,18 @@ impl App {
                 let max_dt = self.campaign.max_gpu_substep_days();
                 let n = ((stepped_days / max_dt).ceil() as u32).clamp(1, MAX_SUBSTEPS_PER_FRAME);
                 let dt = (stepped_days / n as f32).min(0.25);
+                let _s = bench::scope("gl: fluid step");
                 let params = self.campaign.gpu_sim_params(dt);
                 gpu.sim.step(gl, &params, n);
+                bench::gpu_fence(gl);
                 self.last_substeps = n;
             }
             self.since_readback += real_dt;
             self.since_ribbons += real_dt;
             if self.since_readback >= READBACK_PERIOD {
+                let _s = bench::scope("gl: readback");
                 gpu.sim.enqueue_readback(gl);
+                bench::gpu_fence(gl);
                 self.since_readback = 0.0;
             }
             if self.since_ribbons >= 0.1 {
@@ -3626,6 +3680,7 @@ impl App {
         // Upload live vision mask only when vision changed.
         if self.vision_dirty && self.campaign.fog_active() {
             self.vision_dirty = false;
+            let _s = bench::scope("gl: vision upload");
             gpu.globe.update_vision(gl, &self.campaign.vision);
         }
 
@@ -3665,16 +3720,19 @@ impl App {
             } else {
                 if self.roads_ribbon_dirty {
                     self.roads_ribbon_dirty = false;
+                    let _s = bench::scope("ribbons: roads");
                     let roads: Vec<RibbonPath> = if self.overlays.roads { self.road_ribbons() } else { Vec::new() };
                     gpu.globe.update_roads(gl, &roads);
                 }
                 if self.lanes_ribbon_dirty {
                     self.lanes_ribbon_dirty = false;
+                    let _s = bench::scope("ribbons: lanes");
                     let lanes: Vec<RibbonPath> = if self.overlays.lanes { self.lane_ribbons() } else { Vec::new() };
                     gpu.globe.update_shipping_lanes(gl, &lanes);
                 }
                 if self.paths_dirty {
                     self.paths_dirty = false;
+                    let _s = bench::scope("ribbons: paths");
                     let paths = self.unit_paths();
                     gpu.globe.update_unit_paths(gl, &paths);
                 }
@@ -8543,15 +8601,19 @@ impl App {
                     rect,
                     callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
                         if let Ok(g) = gpu.lock() {
+                            let _s = bench::scope("gl: globe paint");
                             g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
+                            bench::gpu_fence(painter.gl());
                         }
                     })),
                 });
 
                 let painter = ui.painter_at(rect);
+                let _s = bench::scope("ui: map markers");
                 let badges = self.layout_units(rect);
                 self.paint_markers(&painter, rect, &badges);
                 self.paint_overlays(&painter, rect, hover_pos, &badges);
+                drop(_s);
                 self.paint_mp_pings(&painter, rect);
                 // Crisp colored viewport border when in a non-Command tool mode so the active mode is unmistakable.
                 if !self.is_observer() && !self.campaign.awaiting_capital && self.tool != Tool::Command {
@@ -10330,8 +10392,12 @@ impl eframe::App for App {
         }
         let now = Instant::now();
         let frame_dt = (now - self.last_frame).as_secs_f32();
-        let real_dt = frame_dt.min(0.1);
+        let mut real_dt = frame_dt.min(0.1);
         self.last_frame = now;
+        if self.bench_frame(ctx) {
+            real_dt = bench::FRAME_DT;
+        }
+        let _frame = bench::scope("update (all)");
         self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
         self.sync_theme_if_needed(ctx);
         self.handle_screenshots(ctx);
@@ -10343,6 +10409,7 @@ impl eframe::App for App {
         }
         self.step_camera_focus(real_dt);
         if self.screen == Screen::Playing {
+            let _s = bench::scope("ui: alerts");
             self.ingest_alerts(real_dt);
         }
 
@@ -10401,8 +10468,13 @@ impl eframe::App for App {
                 self.ribbons_dirty = true;
             }
         }
+        let _s = bench::scope("ui: top bar");
         self.top_bar(ctx);
+        drop(_s);
+        let _s = bench::scope("ui: central (all)");
         self.central(ctx);
+        drop(_s);
+        let _s = bench::scope("ui: panels");
         if !self.hud.summary.open {
             self.guided_tutorial_panel(ctx);
             self.supremacy_banner(ctx);
@@ -10425,6 +10497,7 @@ impl eframe::App for App {
         self.credits_window(ctx);
         self.leave_confirm_window(ctx);
         self.debug_panel(ctx);
+        drop(_s);
         if let Some((after, false)) = self.auto_report {
             if self.bloom_left == 0 && self.start.elapsed().as_secs_f32() >= after {
                 self.auto_report = Some((after, true));
@@ -10433,7 +10506,9 @@ impl eframe::App for App {
         }
         self.telemetry_frame();
         self.autoshot(ctx);
-        if (self.paused || self.campaign.awaiting_capital || self.campaign.game_over.is_some()) && self.bloom_left == 0 {
+        if self.bench.is_some() {
+            ctx.request_repaint();
+        } else if (self.paused || self.campaign.awaiting_capital || self.campaign.game_over.is_some()) && self.bloom_left == 0 {
             // Keep lane pulses and sea sheen animating, at a gentler rate.
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
@@ -10862,6 +10937,7 @@ fn main() -> eframe::Result<()> {
         depth_buffer: 24,
         multisampling,
         renderer: eframe::Renderer::Glow,
+        vsync: bench::requested().is_none(),
         ..Default::default()
     };
     let res = eframe::run_native(
