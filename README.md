@@ -70,7 +70,9 @@ Declaring war, breaking an alliance and leaving a multiplayer table each ask for
 | File | Role |
 | --- | --- |
 | `src/continuum.rs` | Loads `NFRC0001` (`continuum.bin`) + overlays; era parameters; spherical math; cached land / sea connectivity |
-| `src/gpu_sim.rs` | Influence PDE as a 4-attachment MRT fragment-shader ping-pong (fp32 fields), source splatting, 240x120 readback |
+| `src/gpu_sim.rs` | Influence PDE as a 4-attachment MRT fragment-shader ping-pong (fp32 fields) over the tiles in use, source splatting, 240x120 readback |
+| `src/view_cull.rs` | View culling and level of detail for the globe's geometry |
+| `src/bench.rs` | Frame-time benchmark (`NF_BENCH`) |
 | `src/continuum_globe.rs` | Displaced-relief globe, live influence wash, sea-control sheen, coast / river / border lines, lane and route ribbons |
 | `src/pathfind.rs` | 8-connected A* on the raster (antimeridian wrap, great-circle heuristic), string pulling + Chaikin smoothing, amphibious army routes |
 | `src/campaign.rs` | Entities, GPU source construction, sea lanes & trade trunks, movement, supply, combat, fog/LOS & scouts, diplomacy, economy, AI, theater presets |
@@ -95,9 +97,13 @@ Declaring war, breaking an alliance and leaving a multiplayer table each ask for
 cargo test --release                                # unit & integration tests
 cargo run --release --example soak_sim -- --days 500 # headless multi-power balance soak (~125 days/s)
 cargo run --release --example continuum_smoke       # real-GPU PDE calibration + geography checks + screenshot
+cargo run --release --example gpu_bench -- save.json [out_dir]  # GPU time of the fluid step and the globe
+cargo run --release --example tick_bench -- save.json [days]    # CPU time of the campaign tick
 ```
 
 `continuum_smoke` measures how far influence blooms on open plains in every era, down the Nile, Danube and Mississippi, and against the Alps, Himalaya and Sahara. It then runs the Europe & Med preset for 200 days, checks who holds which capital and sea, and writes `continuum_smoke.ppm`.
+
+To measure frame times in the app itself, run it with `NF_BENCH=<frames>`: it plays with vsync off at a fixed 1/60 s step, prints a breakdown and exits. Combine it with `--load save.json` and `NF_SPEED=16`; `NF_BENCH_ORBIT=1` turns the globe, `NF_BENCH_PAUSED=1` stays paused, and `NF_BENCH_SYNC=1` waits for the GPU after each section, which slows the frame but shows where GPU time goes. Both benchmark examples also print a hash of their final state, so a speedup can be checked for identical results. `cargo build --profile fast` gives quick optimized builds for trying things out.
 
 To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_OBSERVER=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, `NF_SELECT_CITY=1`, `NF_TOOL=1..6`, `NF_OPEN_TECH=1`, `NF_LEDGER=diplomacy|relations|cities|powers|trade|chronicle`, `NF_SETTINGS=1`, `NF_HELP=1`, `NF_HOVER=x,y` (fractions of the map), `NF_START_PAGE=saves|online`, `NF_DEMO_TABLE=lobby|play`, `NF_DEMO_SUMMARY=overview|timeline|military|economy|tech|chronicle`, `NF_DEMO_STAKES=treaty|city|army|claim` (stages a war, an occupied city and a supremacy bid), `NF_DEMO_SCOUT=lat,lon`, and `NF_TUTORIAL_STAGE=1..10`. Check layouts at `NF_FONT_SCALE=1.0` and `1.4`, and at the smallest window with `NF_WINDOW=1024x660`. Set `NF_MUSIC=0` to start without music or sound effects, or `NF_SFX=0` for no sound effects (automated captures are always silent). See `PLAN.md` for the full living roadmap and phase notes.
 

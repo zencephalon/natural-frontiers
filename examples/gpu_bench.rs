@@ -2,10 +2,11 @@
 //!
 //!     cargo run --release --example gpu_bench -- save.json [out_dir]
 //!
-//! Times `GpuFieldSim::step` and `ContinuumGlobeRenderer::paint` (2960x1840,
-//! 4x MSAA) with `glFinish`, and prints a hash of the exact fp32 field after 60
-//! substeps. With `out_dir`, also writes each view (`view_*.png`), so two builds
-//! can be compared for speed *and* for identical results.
+//! Times `GpuFieldSim::step` and `ContinuumGlobeRenderer::render` + `composite`
+//! at 2960x1840 with `glFinish`, and prints a hash of the exact fp32 field after
+//! 60 substeps. With `out_dir`, also writes the field (`field.raw`) and each view
+//! (`view_*.png`), so two builds can be compared for speed *and* for identical
+//! results. `NF_MSAA=1` draws the globe with 4x MSAA.
 
 use eframe::egui;
 use eframe::glow::{self, HasContext};
