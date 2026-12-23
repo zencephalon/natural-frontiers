@@ -755,6 +755,8 @@ impl WashTarget {
 /// and averaging the samples while compositing saves a separate resolve pass.
 struct GlobeTarget {
     size: [i32; 2],
+    /// Inner and outer radius (px) of the ring around the centre the globe's outline is in.
+    outline: [f32; 2],
     samples: i32,
     fbo: glow::Framebuffer,
     /// `TEXTURE_2D_MULTISAMPLE` when `samples > 0`, else `TEXTURE_2D`.
@@ -784,7 +786,7 @@ impl GlobeTarget {
         gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, kind, Some(tex), 0);
         gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth));
         let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-        let target = Self { size, samples, fbo, tex, depth };
+        let target = Self { size, outline: [0.0; 2], samples, fbo, tex, depth };
         if status != glow::FRAMEBUFFER_COMPLETE {
             target.destroy(gl);
             return Err(format!("{w}x{h} globe framebuffer ({samples} samples) incomplete: 0x{status:04X}"));
@@ -804,10 +806,19 @@ impl GlobeTarget {
     }
 }
 
+/// Radii (px) between which the outline of the globe can lie in an image `height`
+/// pixels tall: from a little inside sea level to past the highest relief.
+fn outline_ring(camera: &Camera, height: f32) -> [f32; 2] {
+    let px = 0.5 * height / (0.5 * camera.fov_y).tan();
+    let radius = |r: f32| px * (r / camera.distance).min(0.9999).asin().tan();
+    [radius(0.998) - 4.0, radius(1.0 + RELIEF_LIFT) + 4.0]
+}
+
 struct CompositeProgram {
     program: glow::Program,
     u_origin: Option<glow::UniformLocation>,
     u_samples: Option<glow::UniformLocation>,
+    u_outline: Option<glow::UniformLocation>,
 }
 
 impl CompositeProgram {
@@ -821,6 +832,7 @@ impl CompositeProgram {
             program,
             u_origin: gl.get_uniform_location(program, "u_origin"),
             u_samples: gl.get_uniform_location(program, "u_samples"),
+            u_outline: gl.get_uniform_location(program, "u_outline"),
         })
     }
 }
@@ -1266,6 +1278,9 @@ impl ContinuumGlobeRenderer {
                     }
                 };
             }
+            if let Some(t) = &mut self.target {
+                t.outline = outline_ring(&view.camera, view.size[1] as f32);
+            }
             if let Some(t) = &self.target {
                 let [w, h] = t.size;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
@@ -1299,6 +1314,7 @@ impl ContinuumGlobeRenderer {
             gl.use_program(Some(p.program));
             gl.uniform_2_i32(p.u_origin.as_ref(), view[0], view[1]);
             gl.uniform_1_i32(p.u_samples.as_ref(), t.samples);
+            gl.uniform_2_f32(p.u_outline.as_ref(), t.outline[0], t.outline[1]);
             let kind = GlobeTarget::kind(t.samples);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(kind, Some(t.tex));
@@ -2160,6 +2176,7 @@ void main() {
 const COMPOSITE_FRAG_SHADER: &str = r#"#version 330 core
 uniform ivec2 u_origin;
 uniform int u_samples;
+uniform vec2 u_outline;        // radii of the ring that contains the globe's outline
 out vec4 f_color;
 
 #ifdef MULTISAMPLED
@@ -2178,6 +2195,8 @@ void main() {
 #else
     ivec2 last = textureSize(u_globe, 0) - 1;
     f_color = texelFetch(u_globe, min(at, last), 0);
+    float r = distance(gl_FragCoord.xy - vec2(u_origin), 0.5 * vec2(last + 1));
+    if (r < u_outline.x || r > u_outline.y) return;
     float a = f_color.a;
     vec4 beside = vec4(texelFetch(u_globe, clamp(at + ivec2(-1, 0), ivec2(0), last), 0).a,
                        texelFetch(u_globe, clamp(at + ivec2(1, 0), ivec2(0), last), 0).a,
@@ -2990,6 +3009,40 @@ mod tests {
             for w in chain.windows(2) {
                 assert!(w[0].distance(w[1]) < 0.05, "unexpected long chord {}", w[0].distance(w[1]));
             }
+        }
+    }
+
+    #[test]
+    fn the_globe_outline_falls_inside_its_ring() {
+        for distance in [1.08, 1.85, 3.2] {
+            let camera = Camera { distance, ..Camera::default() };
+            let (eye, height) = (camera.eye(), 1840.0);
+            let to_eye = eye.normalize();
+            let side = to_eye.any_orthonormal_vector();
+            let [inner, outer] = outline_ring(&camera, height);
+            for radius in [1.0, 1.0 + RELIEF_LIFT] {
+                // Where the line of sight grazes a sphere of this radius.
+                let c = radius / distance;
+                let edge = (to_eye * c + side * (1.0 - c * c).sqrt()) * radius;
+                let ndc = camera.view_proj(1.0).project_point3(edge);
+                let r = ndc.truncate().length() * 0.5 * height;
+                assert!(inner < r && r < outer, "{r} outside {inner}..{outer} at distance {distance}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_visible_cap_covers_everything_on_screen() {
+        for distance in [1.08, 1.5, 3.2] {
+            let camera = Camera { distance, ..Camera::default() };
+            let (eye, cap) = (camera.eye(), visible_cap(camera.eye()));
+            let to_eye = eye.normalize();
+            let side = to_eye.any_orthonormal_vector();
+            // The farthest peak that can still show over the horizon.
+            let peak = 1.0 + RELIEF_LIFT;
+            let angle = (1.0 / distance).acos() + (1.0 / peak).acos();
+            let top = (to_eye * angle.cos() + side * angle.sin()) * peak;
+            assert!(top.angle_between(to_eye) <= cap);
         }
     }
 }
