@@ -55,6 +55,14 @@ const TILES_Y: usize = SIM_H / TILE_PX; // 45
 const TILE_LIST_W: usize = 1024;
 const TILE_LIST_H: usize = 64;
 const TILE_LIST_CAP: usize = TILE_LIST_W * TILE_LIST_H;
+/// Activity tiles (`180x90` of `8x8` px). Most of the world holds no influence,
+/// so the PDE only visits tiles that do, plus a one-tile ring they can spread into.
+const ACT_PX: usize = 8;
+pub(crate) const ACT_W: usize = SIM_W / ACT_PX;
+pub(crate) const ACT_H: usize = SIM_H / ACT_PX;
+/// Influence spreads at most 1 px per substep, so the one-tile ring stays exact
+/// for this many substeps before the mask has to be rebuilt.
+const ACT_SUBSTEPS: u32 = ACT_PX as u32;
 
 /// Legacy 8-polity dense binary sidecar magic (`*.field`).
 pub const FIELD_SNAPSHOT_MAGIC_V1: &[u8; 8] = b"NFRS0001";
@@ -928,6 +936,61 @@ impl CondKey {
     }
 }
 
+/// Single-attachment `R8UI` target holding one activity bitmask per tile
+/// (bit 0 = land, bit 1 = sea, bit 2 = just fell idle).
+struct ActTarget {
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+}
+
+impl ActTarget {
+    unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
+        let tex = create_texture(
+            gl,
+            ACT_W,
+            ACT_H,
+            glow::R8UI,
+            glow::RED_INTEGER,
+            glow::UNSIGNED_BYTE,
+            glow::NEAREST,
+            None,
+        )?;
+        let fbo = gl.create_framebuffer()?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            return Err(format!("activity framebuffer incomplete: 0x{status:04X}"));
+        }
+        Ok(Self { fbo, tex })
+    }
+
+    unsafe fn bind_draw(&self, gl: &glow::Context) {
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+        gl.color_mask(true, true, true, true);
+        gl.viewport(0, 0, ACT_W as i32, ACT_H as i32);
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_texture(self.tex);
+    }
+}
+
+/// Which tiles [`GpuFieldSim::pool_activity`] has to look into.
+#[derive(Clone, Copy)]
+enum PoolGate {
+    /// All of them.
+    Open,
+    /// Those set in an activity mask.
+    Activity(glow::Texture),
+    /// Those whose `90x45` source bin is not empty.
+    Header(glow::Texture),
+}
+
 struct SimUniforms {
     u_dt: Option<glow::UniformLocation>,
     u_polity_params: Option<glow::UniformLocation>,
@@ -974,6 +1037,27 @@ pub struct GpuFieldSim {
     src_field: SparseMrtTarget,
     fields: [SparseMrtTarget; 2],
     cur: usize,
+    /// Tiles holding any source, any influence, and any influence plus the
+    /// one-tile ring it can reach before the next rebuild.
+    act_src: ActTarget,
+    act_raw: ActTarget,
+    /// The previous mask feeds the next one, so tiles that fall idle get wiped.
+    act: [ActTarget; 2],
+    act_cur: usize,
+    /// Whether `act[act_cur]` covers everything in `fields[cur]`.
+    act_valid: bool,
+    /// Substeps `act[act_cur]` still covers, and how many it has already seen.
+    act_left: u32,
+    act_age: u32,
+    /// Substeps that must still start from a full clear, because their target
+    /// may hold influence outside the activity mask.
+    full_clears: u32,
+    /// Bumped whenever `fields[cur]` changes, so renderers can cache what they derive.
+    version: u64,
+    act_pool_program: glow::Program,
+    act_pool_u_gate_mode: Option<glow::UniformLocation>,
+    act_grow_program: glow::Program,
+    act_grow_u_keep: Option<glow::UniformLocation>,
     readback: SparseMrtTarget,
     cond_target: CondMrtTarget,
     cond_key: Option<CondKey>,
@@ -1153,7 +1237,23 @@ impl GpuFieldSim {
             };
             let pbos = [create_pbo_set()?, create_pbo_set()?];
 
-            let sim_program = compile_program(gl, FULLSCREEN_VERT_SHADER, SIM_FRAG_SHADER)
+            let act_src = ActTarget::new(gl)?;
+            let act_raw = ActTarget::new(gl)?;
+            let act = [ActTarget::new(gl)?, ActTarget::new(gl)?];
+            let act_pool_program = compile_program(gl, FULLSCREEN_VERT_SHADER, ACT_POOL_FRAG_SHADER)
+                .map_err(|e| format!("activity pool program: {e}"))?;
+            let act_grow_program = compile_program(gl, FULLSCREEN_VERT_SHADER, ACT_GROW_FRAG_SHADER)
+                .map_err(|e| format!("activity grow program: {e}"))?;
+            gl.use_program(Some(act_pool_program));
+            set_sampler(gl, act_pool_program, "u_land_vals", 0);
+            set_sampler(gl, act_pool_program, "u_sea_vals", 1);
+            set_sampler(gl, act_pool_program, "u_gate", 2);
+            gl.use_program(Some(act_grow_program));
+            set_sampler(gl, act_grow_program, "u_raw", 0);
+            set_sampler(gl, act_grow_program, "u_src", 1);
+            set_sampler(gl, act_grow_program, "u_prev", 2);
+
+            let sim_program = compile_program(gl, ACT_TILE_VERT_SHADER, SIM_FRAG_SHADER)
                 .map_err(|e| format!("sim program: {e}"))?;
             let cond_bake_program = compile_program(gl, FULLSCREEN_VERT_SHADER, COND_BAKE_FRAG_SHADER)
                 .map_err(|e| format!("cond bake program: {e}"))?;
@@ -1181,6 +1281,7 @@ impl GpuFieldSim {
                 ("u_sea_k03", 10),
                 ("u_sea_k47", 11),
                 ("u_cell_flags", 12),
+                ("u_act", 13),
             ] {
                 set_sampler(gl, sim_program, name, unit);
             }
@@ -1218,6 +1319,7 @@ impl GpuFieldSim {
             for (i, name) in ["u_land_ids", "u_land_vals", "u_sea_ids", "u_sea_vals"].iter().enumerate() {
                 set_sampler(gl, down_program, name, i as i32);
             }
+            set_sampler(gl, down_program, "u_act", 4);
             let down_u_inv_max = gl.get_uniform_location(down_program, "u_inv_max");
 
             gl.use_program(Some(seed_program));
@@ -1285,6 +1387,19 @@ impl GpuFieldSim {
                 src_field,
                 fields,
                 cur: 0,
+                act_src,
+                act_raw,
+                act,
+                act_cur: 0,
+                act_valid: false,
+                act_left: 0,
+                act_age: 0,
+                full_clears: 2,
+                version: 0,
+                act_pool_u_gate_mode: gl.get_uniform_location(act_pool_program, "u_gate_mode"),
+                act_grow_u_keep: gl.get_uniform_location(act_grow_program, "u_keep"),
+                act_pool_program,
+                act_grow_program,
                 readback,
                 cond_target,
                 cond_key: None,
@@ -1322,7 +1437,7 @@ impl GpuFieldSim {
                 infra_patch_buf: Vec::new(),
             };
             gl.disable(glow::SCISSOR_TEST);
-            sim.src_field.clear(gl);
+            sim.clear_sources(gl);
             sim.fields[0].clear(gl);
             sim.fields[1].clear(gl);
             saved.restore(gl);
@@ -1360,6 +1475,11 @@ impl GpuFieldSim {
             self.fields[1].destroy(gl);
             self.readback.destroy(gl);
             self.cond_target.destroy(gl);
+            for a in [&self.act_src, &self.act_raw, &self.act[0], &self.act[1]] {
+                a.destroy(gl);
+            }
+            gl.delete_program(self.act_pool_program);
+            gl.delete_program(self.act_grow_program);
             gl.delete_program(self.sim_program);
             gl.delete_program(self.cond_bake_program);
             gl.delete_program(self.src_bake_program);
@@ -1391,6 +1511,24 @@ impl GpuFieldSim {
         let t = &self.fields[self.cur].tex;
         [t[2], t[3]]
     }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    /// Tile mask covering all current influence: bit 0 = land, bit 1 = sea.
+    pub(crate) fn activity_tex(&mut self, gl: &glow::Context) -> glow::Texture {
+        if !self.act_valid {
+            unsafe {
+                let saved = SavedGlState::capture(gl);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                self.update_activity(gl);
+                saved.restore(gl);
+            }
+        }
+        self.act[self.act_cur].tex
+    }
     pub fn sim_days(&self) -> f64 {
         self.sim_days
     }
@@ -1413,6 +1551,9 @@ impl GpuFieldSim {
             saved.restore(gl);
         }
         self.cur = 0;
+        self.act_valid = false;
+        self.full_clears = 2;
+        self.version += 1;
         self.sim_days = 0.0;
     }
 
@@ -1618,7 +1759,7 @@ impl GpuFieldSim {
             gl.disable(glow::CULL_FACE);
 
             if self.land_src_count == 0 && self.sea_src_count == 0 {
-                self.src_field.clear(gl);
+                self.clear_sources(gl);
             } else {
                 self.src_field.bind_draw(gl);
                 gl.use_program(Some(self.src_bake_program));
@@ -1630,9 +1771,69 @@ impl GpuFieldSim {
                 for u in 0..3 {
                     bind_tex(gl, u, None);
                 }
+                self.pool_activity(gl, &self.src_field, &self.act_src, PoolGate::Header(self.tile_header_tex));
             }
+            self.act_left = 0;
             saved.restore(gl);
         }
+    }
+
+    unsafe fn clear_sources(&self, gl: &glow::Context) {
+        self.src_field.clear(gl);
+        self.act_src.bind_draw(gl);
+        gl.clear_buffer_u32_slice(glow::COLOR, 0, &[0; 4]);
+    }
+
+    /// Mark every tile of `dst` whose `8x8` px block holds any value in `field`,
+    /// looking only where `gate` allows for one.
+    unsafe fn pool_activity(&self, gl: &glow::Context, field: &SparseMrtTarget, dst: &ActTarget, gate: PoolGate) {
+        let (mode, gate_tex) = match gate {
+            PoolGate::Open => (0, None),
+            PoolGate::Activity(t) => (1, Some(t)),
+            PoolGate::Header(t) => (2, Some(t)),
+        };
+        dst.bind_draw(gl);
+        gl.use_program(Some(self.act_pool_program));
+        gl.uniform_1_i32(self.act_pool_u_gate_mode.as_ref(), mode);
+        gl.bind_vertex_array(Some(self.vao));
+        bind_tex(gl, 0, Some(field.tex[1]));
+        bind_tex(gl, 1, Some(field.tex[3]));
+        bind_tex(gl, 2, gate_tex.or(Some(self.act_src.tex)));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        for i in 0..3 {
+            bind_tex(gl, i, None);
+        }
+    }
+
+    /// Rebuild the activity mask from the current field and sources; exact for
+    /// the next [`ACT_SUBSTEPS`] substeps.
+    unsafe fn update_activity(&mut self, gl: &glow::Context) {
+        let prev = self.act[self.act_cur].tex;
+        let gate = if self.act_valid { PoolGate::Activity(prev) } else { PoolGate::Open };
+        self.pool_activity(gl, &self.fields[self.cur], &self.act_raw, gate);
+
+        // Both ping-pong targets may still hold what the previous mask covered;
+        // a tile it was already wiping needs one substep per target.
+        let keep = match (self.act_valid, self.act_age) {
+            (false, _) => 0,
+            (true, 0 | 1) => 7,
+            (true, _) => 3,
+        };
+        self.act_cur = 1 - self.act_cur;
+        self.act[self.act_cur].bind_draw(gl);
+        gl.use_program(Some(self.act_grow_program));
+        gl.uniform_1_u32(self.act_grow_u_keep.as_ref(), keep);
+        gl.bind_vertex_array(Some(self.vao));
+        bind_tex(gl, 0, Some(self.act_raw.tex));
+        bind_tex(gl, 1, Some(self.act_src.tex));
+        bind_tex(gl, 2, Some(prev));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        for i in 0..3 {
+            bind_tex(gl, i, None);
+        }
+        self.act_valid = true;
+        self.act_left = ACT_SUBSTEPS;
+        self.act_age = 0;
     }
 
     /// Upload the `1440 x 720` `R8` infrastructure raster (`0` = wilderness,
@@ -1756,6 +1957,7 @@ impl GpuFieldSim {
         if substeps == 0 {
             return;
         }
+        self.version += 1;
         let mut polity_params = [0.0f32; MAX_POLITIES * 4];
         for i in 0..MAX_POLITIES {
             polity_params[i * 4] = params.polity_land_diff[i];
@@ -1773,7 +1975,6 @@ impl GpuFieldSim {
             self.ensure_conductance(gl, params);
 
             gl.use_program(Some(self.sim_program));
-            gl.bind_vertex_array(Some(self.vao));
             let u = &self.sim_uniforms;
             if let Some(loc) = &u.u_dt { gl.uniform_1_f32(Some(loc), params.dt); }
             if let Some(loc) = &u.u_polity_params { gl.uniform_4_f32_slice(Some(loc), &polity_params); }
@@ -1782,25 +1983,44 @@ impl GpuFieldSim {
             if let Some(loc) = &u.u_sea_compete { gl.uniform_1_f32(Some(loc), params.sea_compete); }
             if let Some(loc) = &u.u_src_target { gl.uniform_1_f32(Some(loc), params.source_target.min(FIELD_MAX)); }
 
-            for i in 0..4 {
-                bind_tex(gl, 4 + i as u32, Some(self.src_field.tex[i]));
-            }
-            for i in 0..5 {
-                bind_tex(gl, 8 + i as u32, Some(self.cond_target.tex[i]));
-            }
-
-            for _ in 0..substeps {
-                let next = 1 - self.cur;
-                self.fields[next].bind_draw(gl);
-                for i in 0..4 {
-                    bind_tex(gl, i as u32, Some(self.fields[self.cur].tex[i]));
+            let mut left = substeps;
+            while left > 0 {
+                if !self.act_valid || self.act_left == 0 {
+                    self.update_activity(gl);
                 }
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                self.cur = next;
-                self.sim_days += params.dt as f64;
+                let burst = left.min(self.act_left);
+                left -= burst;
+                self.act_left -= burst;
+                self.act_age += burst;
+
+                gl.use_program(Some(self.sim_program));
+                gl.bind_vertex_array(Some(self.vao));
+                for i in 0..4 {
+                    bind_tex(gl, 4 + i as u32, Some(self.src_field.tex[i]));
+                }
+                for i in 0..5 {
+                    bind_tex(gl, 8 + i as u32, Some(self.cond_target.tex[i]));
+                }
+                bind_tex(gl, 13, Some(self.act[self.act_cur].tex));
+                for _ in 0..burst {
+                    let next = 1 - self.cur;
+                    // Tiles outside the mask are empty in both targets already.
+                    if self.full_clears > 0 {
+                        self.full_clears -= 1;
+                        self.fields[next].clear(gl);
+                    } else {
+                        self.fields[next].bind_draw(gl);
+                    }
+                    for i in 0..4 {
+                        bind_tex(gl, i as u32, Some(self.fields[self.cur].tex[i]));
+                    }
+                    gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (ACT_W * ACT_H) as i32);
+                    self.cur = next;
+                    self.sim_days += params.dt as f64;
+                }
             }
 
-            for unit in 0..13 {
+            for unit in 0..14 {
                 bind_tex(gl, unit, None);
             }
             saved.restore(gl);
@@ -1902,6 +2122,9 @@ impl GpuFieldSim {
             saved.restore(gl);
         }
         self.cur = 0;
+        self.act_valid = false;
+        self.full_clears = 2;
+        self.version += 1;
         self.sim_days = snap.sim_days;
         Ok(())
     }
@@ -1984,6 +2207,9 @@ impl GpuFieldSim {
             saved.restore(gl);
         }
         self.cur = dst_idx;
+        self.act_valid = false;
+        self.full_clears = 2;
+        self.version += 1;
         self.sim_days = snap.sim_days;
         Ok(())
     }
@@ -2020,6 +2246,26 @@ impl GpuFieldSim {
         }
     }
 
+    unsafe fn draw_downsample(&mut self, gl: &glow::Context) {
+        if !self.act_valid {
+            self.update_activity(gl);
+        }
+        self.readback.bind_draw(gl);
+        gl.use_program(Some(self.down_program));
+        gl.bind_vertex_array(Some(self.vao));
+        if let Some(loc) = &self.down_u_inv_max {
+            gl.uniform_1_f32(Some(loc), 1.0);
+        }
+        for i in 0..4 {
+            bind_tex(gl, i as u32, Some(self.fields[self.cur].tex[i]));
+        }
+        bind_tex(gl, 4, Some(self.act[self.act_cur].tex));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        for i in 0..5 {
+            bind_tex(gl, i, None);
+        }
+    }
+
     /// Enqueue a non-blocking GPU downsample + async PBO pack (returns immediately
     /// without stalling the CPU-GPU pipeline). Poll completion via [`Self::poll_readback`].
     pub fn enqueue_readback(&mut self, gl: &glow::Context) {
@@ -2035,19 +2281,7 @@ impl GpuFieldSim {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
 
-            self.readback.bind_draw(gl);
-            gl.use_program(Some(self.down_program));
-            gl.bind_vertex_array(Some(self.vao));
-            if let Some(loc) = &self.down_u_inv_max {
-                gl.uniform_1_f32(Some(loc), 1.0);
-            }
-            for i in 0..4 {
-                bind_tex(gl, i as u32, Some(self.fields[self.cur].tex[i]));
-            }
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            for i in 0..4 {
-                bind_tex(gl, i, None);
-            }
+            self.draw_downsample(gl);
 
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.readback.fbo));
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
@@ -2128,19 +2362,7 @@ impl GpuFieldSim {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
 
-            self.readback.bind_draw(gl);
-            gl.use_program(Some(self.down_program));
-            gl.bind_vertex_array(Some(self.vao));
-            if let Some(loc) = &self.down_u_inv_max {
-                gl.uniform_1_f32(Some(loc), 1.0);
-            }
-            for i in 0..4 {
-                bind_tex(gl, i as u32, Some(self.fields[self.cur].tex[i]));
-            }
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            for i in 0..4 {
-                bind_tex(gl, i, None);
-            }
+            self.draw_downsample(gl);
 
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.readback.fbo));
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
@@ -2279,10 +2501,82 @@ impl GpuFieldSim {
 // ---------------------------------------------------------------------------
 
 /// Attributeless full-screen triangle.
-const FULLSCREEN_VERT_SHADER: &str = r#"#version 330 core
+pub(crate) const FULLSCREEN_VERT_SHADER: &str = r#"#version 330 core
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+/// `8x8` px block -> 1 tile: does any texel hold land (bit 0) or sea (bit 1) influence?
+const ACT_POOL_FRAG_SHADER: &str = r#"#version 330 core
+uniform sampler2D u_land_vals;
+uniform sampler2D u_sea_vals;
+uniform usampler2D u_gate;
+uniform int u_gate_mode;       // 0 = look everywhere, 1 = activity mask, 2 = source bins
+layout(location = 0) out uint o_act;
+
+bool any_value(sampler2D vals, ivec2 base) {
+    for (int j = 0; j < 8; ++j) {
+        for (int i = 0; i < 8; ++i) {
+            if (texelFetch(vals, base + ivec2(i, j), 0).x > 0.0) return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    ivec2 tile = ivec2(gl_FragCoord.xy);
+    o_act = 0u;
+    if (u_gate_mode == 1 && texelFetch(u_gate, tile, 0).r == 0u) return;
+    if (u_gate_mode == 2) {
+        uvec4 bin = texelFetch(u_gate, tile / 2, 0);   // (land start, count, sea start, count)
+        if ((bin.g | bin.a) == 0u) return;
+    }
+    ivec2 base = tile * 8;
+    o_act = (any_value(u_land_vals, base) ? 1u : 0u) | (any_value(u_sea_vals, base) ? 2u : 0u);
+}
+"#;
+
+/// Grow the occupied tiles by the ring influence can reach (longitude wraps).
+/// Tiles of the previous mask that fell idle get bit 2: drawn once more, as empty.
+const ACT_GROW_FRAG_SHADER: &str = r#"#version 330 core
+uniform usampler2D u_raw;
+uniform usampler2D u_src;
+uniform usampler2D u_prev;
+uniform uint u_keep;           // bits of the previous mask that still need wiping
+layout(location = 0) out uint o_act;
+
+void main() {
+    ivec2 size = textureSize(u_raw, 0);
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    uint act = 0u;
+    for (int j = -1; j <= 1; ++j) {
+        int y = c.y + j;
+        if (y < 0 || y >= size.y) continue;
+        for (int i = -1; i <= 1; ++i) {
+            ivec2 q = ivec2((c.x + i + size.x) % size.x, y);
+            // A source can bloom and spread within the same burst of substeps.
+            act |= texelFetch(u_raw, q, 0).r | texelFetch(u_src, q, 0).r;
+        }
+    }
+    if (act == 0u && (texelFetch(u_prev, c, 0).r & u_keep) != 0u) act = 4u;
+    o_act = act;
+}
+"#;
+
+/// One quad per active tile; idle tiles collapse outside the clip volume.
+const ACT_TILE_VERT_SHADER: &str = r#"#version 330 core
+uniform usampler2D u_act;
+flat out uint v_act;
+
+void main() {
+    ivec2 tiles = textureSize(u_act, 0);
+    ivec2 t = ivec2(gl_InstanceID % tiles.x, gl_InstanceID / tiles.x);
+    v_act = texelFetch(u_act, t, 0).r;
+    vec2 corner = vec2(t + ivec2(gl_VertexID & 1, gl_VertexID >> 1));
+    gl_Position = v_act == 0u ? vec4(2.0, 2.0, 2.0, 1.0)
+                              : vec4(corner / vec2(tiles) * 2.0 - 1.0, 0.0, 1.0);
 }
 "#;
 
@@ -2601,6 +2895,8 @@ uniform sampler2D  u_cell_flags;
 uniform float u_dt;
 // Per-polity (land_diff, land_decay, sea_scale, sea_decay) for up to 64 polities.
 uniform vec4 u_polity_params[64];
+// Which fields can be non-empty in this tile (bit 0 = land, bit 1 = sea).
+flat in uint v_act;
 uniform float u_shelf_decay;
 uniform float u_compete;
 uniform float u_sea_compete;
@@ -2616,7 +2912,7 @@ const int SIM_H = 720;
 const float FIELD_MAX = 1.5;
 const float INV_FIELD_MAX = 1.0 / 1.5;
 const uint EMPTY_ID = 255u;
-const int CAND_MAX = 8;
+const uint NO_ID = 256u;   // free candidate slot; matches no polity
 
 const ivec2 NB[8] = ivec2[8](
     ivec2( 1,  0), ivec2(-1,  0), ivec2( 0,  1), ivec2( 0, -1),
@@ -2638,43 +2934,6 @@ void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
         ids.w = id;
         vals.w = v;
     }
-}
-
-int find_or_add(
-    inout uint cid[CAND_MAX],
-    inout float ccur[CAND_MAX],
-    inout float cnb[CAND_MAX],
-    inout float csrc[CAND_MAX],
-    inout int cn,
-    uint id,
-    float score
-) {
-    for (int k = 0; k < cn; ++k) {
-        if (cid[k] == id) return k;
-    }
-    if (cn < CAND_MAX) {
-        int idx = cn;
-        cid[idx] = id;
-        ccur[idx] = 0.0;
-        cnb[idx] = 0.0;
-        csrc[idx] = 0.0;
-        cn += 1;
-        return idx;
-    }
-    int min_k = 0;
-    float min_s = ccur[0] + cnb[0] + csrc[0];
-    for (int k = 1; k < CAND_MAX; ++k) {
-        float s = ccur[k] + cnb[k] + csrc[k];
-        if (s < min_s) { min_s = s; min_k = k; }
-    }
-    if (score > min_s) {
-        cid[min_k] = id;
-        ccur[min_k] = 0.0;
-        cnb[min_k] = 0.0;
-        csrc[min_k] = 0.0;
-        return min_k;
-    }
-    return -1;
 }
 
 void acc_nb_single(
@@ -2707,6 +2966,108 @@ void acc_nb_single(
     nb_sum += kl * nv.x;
 }
 
+// Fold one neighbour into `nb` when every polity it holds is already one of
+// the cell's own four; otherwise flag the set as open.
+void acc_nb_closed(
+    ivec2 c,
+    ivec2 o,
+    float kl,
+    usampler2D id_tex,
+    sampler2D val_tex,
+    uvec4 ids,
+    inout vec4 nb,
+    inout bool open_set
+) {
+    if (open_set || kl <= 0.0) return;
+    int ny = c.y + o.y;
+    if (ny < 0 || ny >= SIM_H) return;
+    int nx = c.x + o.x;
+    if (nx < 0) nx += SIM_W; else if (nx >= SIM_W) nx -= SIM_W;
+    ivec2 q = ivec2(nx, ny);
+    vec4 nv = texelFetch(val_tex, q, 0) * FIELD_MAX;
+    if (nv.x <= 0.0) return;
+    uvec4 ni = texelFetch(id_tex, q, 0);
+    vec4 ma = vec4(equal(ids, ni.xxxx));
+    vec4 mb = vec4(equal(ids, ni.yyyy));
+    vec4 mc = vec4(equal(ids, ni.zzzz));
+    vec4 md = vec4(equal(ids, ni.wwww));
+    vec4 held = vec4(greaterThan(nv, vec4(0.0)));
+    if (dot(ma + mb + mc + md, vec4(1.0)) < dot(held, vec4(1.0))) {
+        open_set = true;
+        return;
+    }
+    vec4 w = kl * nv;
+    nb += ma * w.x + mb * w.y + mc * w.z + md * w.w;
+}
+
+// Shared cells whose sources and neighbours bring in no polity beyond the
+// cell's own top four (most contested land). False when the general path is needed.
+bool step_field_closed(
+    ivec2 c,
+    bool is_land_pass,
+    bool is_land_cell,
+    float flag_val,
+    vec4 cur,
+    vec4 s_vals,
+    vec4 k03,
+    vec4 k47,
+    usampler2D id_tex,
+    sampler2D val_tex,
+    usampler2D src_id_tex,
+    out uvec4 out_ids,
+    out vec4 out_vals
+) {
+    out_ids = uvec4(EMPTY_ID);
+    out_vals = vec4(0.0);
+    if (cur.x <= 0.0) return false;
+    // Unused slots must match nothing, not even another empty slot.
+    uvec4 ids = texelFetch(id_tex, c, 0);
+    ids += uvec4(equal(ids, uvec4(EMPTY_ID)));
+
+    vec4 src = vec4(0.0);
+    if (s_vals.x > 0.0) {
+        uvec4 si = texelFetch(src_id_tex, c, 0);
+        vec4 ma = vec4(equal(ids, si.xxxx));
+        vec4 mb = vec4(equal(ids, si.yyyy));
+        vec4 mc = vec4(equal(ids, si.zzzz));
+        vec4 md = vec4(equal(ids, si.wwww));
+        vec4 held = vec4(greaterThan(s_vals, vec4(0.0)));
+        if (dot(ma + mb + mc + md, vec4(1.0)) < dot(held, vec4(1.0))) return false;
+        src = ma * s_vals.x + mb * s_vals.y + mc * s_vals.z + md * s_vals.w;
+    }
+
+    vec4 nb = vec4(0.0);
+    bool open_set = false;
+    acc_nb_closed(c, NB[0], k03.x, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[1], k03.y, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[2], k03.z, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[3], k03.w, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[4], k47.x, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[5], k47.y, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[6], k47.z, id_tex, val_tex, ids, nb, open_set);
+    acc_nb_closed(c, NB[7], k47.w, id_tex, val_tex, ids, nb, open_set);
+    if (open_set) return false;
+
+    float sum_k = dot(k03, vec4(1.0)) + dot(k47, vec4(1.0));
+    float total = cur.x + cur.y + cur.z + cur.w;
+    vec4 p0 = u_polity_params[min(ids.x, 63u)];
+    vec4 p1 = u_polity_params[min(ids.y, 63u)];
+    vec4 p2 = u_polity_params[min(ids.z, 63u)];
+    vec4 p3 = u_polity_params[min(ids.w, 63u)];
+    vec4 diff = is_land_pass ? vec4(p0.x, p1.x, p2.x, p3.x) : vec4(p0.z, p1.z, p2.z, p3.z);
+    vec4 dec = is_land_pass
+        ? (is_land_cell ? vec4(p0.y, p1.y, p2.y, p3.y) * flag_val : vec4(u_shelf_decay))
+        : vec4(p0.w, p1.w, p2.w, p3.w) * flag_val;
+    float comp = is_land_pass ? u_compete : u_sea_compete;
+    vec4 den = 1.0 + u_dt * (diff * sum_k + src + dec + comp * (total - cur));
+    vec4 next_v = clamp((cur + u_dt * (diff * nb + src * u_src_target)) / den, 0.0, FIELD_MAX);
+    top4_insert(out_ids, out_vals, ids.x, next_v.x);
+    top4_insert(out_ids, out_vals, ids.y, next_v.y);
+    top4_insert(out_ids, out_vals, ids.z, next_v.z);
+    top4_insert(out_ids, out_vals, ids.w, next_v.w);
+    return true;
+}
+
 void step_field_multi(
     ivec2 c,
     bool is_land_pass,
@@ -2725,72 +3086,94 @@ void step_field_multi(
     out_ids = uvec4(EMPTY_ID);
     out_vals = vec4(0.0);
 
-    uint  cid[CAND_MAX];
-    float ccur[CAND_MAX];
-    float cnb[CAND_MAX];
-    float csrc[CAND_MAX];
-    int cn = 0;
-
+    // Up to eight candidates in two vector halves; the cell's own four come first.
+    uvec4 id0 = uvec4(NO_ID), id1 = uvec4(NO_ID);
+    vec4 cur0 = vec4(0.0), cur1 = vec4(0.0);
+    vec4 nb0 = vec4(0.0), nb1 = vec4(0.0);
+    vec4 src0 = vec4(0.0), src1 = vec4(0.0);
+    int n = 0;
     if (cur_vals.x > 0.0) {
-        uvec4 cur_ids = texelFetch(id_tex, c, 0);
-        for (int s = 0; s < 4; ++s) {
-            float v = cur_vals[s];
-            uint id = cur_ids[s];
-            if (v <= 0.0 || id >= EMPTY_ID) break;
-            int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, v);
-            if (idx >= 0) ccur[idx] += v;
-        }
-    }
-    if (s_vals.x > 0.0) {
-        uvec4 s_ids = texelFetch(src_id_tex, c, 0);
-        for (int s = 0; s < 4; ++s) {
-            float v = s_vals[s];
-            uint id = s_ids[s];
-            if (v <= 0.0 || id >= EMPTY_ID) break;
-            int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, v);
-            if (idx >= 0) csrc[idx] += v;
-        }
+        id0 = texelFetch(id_tex, c, 0);
+        id0 += uvec4(equal(id0, uvec4(EMPTY_ID)));
+        cur0 = cur_vals;
+        n = int(dot(vec4(greaterThan(cur_vals, vec4(0.0))), vec4(1.0)));
     }
 
-    float ks[8] = float[8](k03.x, k03.y, k03.z, k03.w, k47.x, k47.y, k47.z, k47.w);
-    for (int i = 0; i < 8; ++i) {
-        float kl = ks[i];
-        if (kl <= 0.0) continue;
-        ivec2 o = NB[i];
-        int ny = c.y + o.y;
-        if (ny < 0 || ny >= SIM_H) continue;
-        int nx = c.x + o.x;
-        if (nx < 0) nx += SIM_W; else if (nx >= SIM_W) nx -= SIM_W;
-        ivec2 q = ivec2(nx, ny);
-        vec4 nv = texelFetch(val_tex, q, 0) * FIELD_MAX;
-        if (nv.x <= 0.0) continue;
-        uvec4 ni = texelFetch(id_tex, q, 0);
+    // i = -1 folds in the cell's sources, 0..7 its neighbours.
+    for (int i = (s_vals.x > 0.0 ? -1 : 0); i < 8; ++i) {
+        vec4 nv;
+        uvec4 ni;
+        if (i < 0) {
+            nv = s_vals;
+            ni = texelFetch(src_id_tex, c, 0);
+        } else {
+            float kl = i < 4 ? k03[i] : k47[i - 4];
+            if (kl <= 0.0) continue;
+            ivec2 q = c + NB[i];
+            if (q.y < 0 || q.y >= SIM_H) continue;
+            if (q.x < 0) q.x += SIM_W; else if (q.x >= SIM_W) q.x -= SIM_W;
+            nv = texelFetch(val_tex, q, 0) * FIELD_MAX;
+            if (nv.x <= 0.0) continue;
+            nv *= kl;
+            ni = texelFetch(id_tex, q, 0);
+        }
         for (int s = 0; s < 4; ++s) {
-            float v = nv[s];
-            uint id = ni[s];
+            float v = nv.x;
+            uint id = ni.x;
             if (v <= 0.0 || id >= EMPTY_ID) break;
-            float contrib = kl * v;
-            int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, contrib);
-            if (idx >= 0) cnb[idx] += contrib;
+            nv = nv.yzwx;
+            ni = ni.yzwx;
+            bvec4 b0 = equal(id0, uvec4(id));
+            bvec4 b1 = equal(id1, uvec4(id));
+            if (!any(b0) && !any(b1)) {
+                int slot = n;
+                if (n < 8) {
+                    n += 1;
+                } else {
+                    vec4 s0 = cur0 + nb0 + src0;
+                    vec4 s1 = cur1 + nb1 + src1;
+                    vec4 h = min(s0, s1);
+                    float lo = min(min(h.x, h.y), min(h.z, h.w));
+                    if (v <= lo) continue;
+                    slot = s0.x == lo ? 0 : s0.y == lo ? 1 : s0.z == lo ? 2 : s0.w == lo ? 3
+                         : s1.x == lo ? 4 : s1.y == lo ? 5 : s1.z == lo ? 6 : 7;
+                }
+                b0 = equal(ivec4(0, 1, 2, 3), ivec4(slot));
+                b1 = equal(ivec4(4, 5, 6, 7), ivec4(slot));
+                id0 += uvec4(b0) * (id - id0);
+                id1 += uvec4(b1) * (id - id1);
+                vec4 k0 = vec4(not(b0));
+                vec4 k1 = vec4(not(b1));
+                cur0 *= k0; nb0 *= k0; src0 *= k0;
+                cur1 *= k1; nb1 *= k1; src1 *= k1;
+            }
+            if (i < 0) {
+                src0 += vec4(b0) * v;
+                src1 += vec4(b1) * v;
+            } else {
+                nb0 += vec4(b0) * v;
+                nb1 += vec4(b1) * v;
+            }
         }
     }
+    if (n == 0) return;
 
-    if (cn > 0) {
-        float sum_k = dot(k03, vec4(1.0)) + dot(k47, vec4(1.0));
-        float total = 0.0;
-        for (int k = 0; k < cn; ++k) total += ccur[k];
-        float comp = is_land_pass ? u_compete : u_sea_compete;
-        for (int k = 0; k < cn; ++k) {
-            uint id = cid[k];
-            vec4 pp = u_polity_params[min(id, 63u)];
-            float diff = is_land_pass ? pp.x : pp.z;
-            float dec = is_land_pass ? (is_land_cell ? (pp.y * flag_val) : u_shelf_decay) : (pp.w * flag_val);
-            float cur = ccur[k];
-            float src = csrc[k];
-            float den = 1.0 + u_dt * (diff * sum_k + src + dec + comp * (total - cur));
-            float next_v = clamp((cur + u_dt * (diff * cnb[k] + src * u_src_target)) / den, 0.0, FIELD_MAX);
-            top4_insert(out_ids, out_vals, id, next_v);
-        }
+    float sum_k = dot(k03, vec4(1.0)) + dot(k47, vec4(1.0));
+    float total = cur0.x + cur0.y + cur0.z + cur0.w + cur1.x + cur1.y + cur1.z + cur1.w;
+    float comp = is_land_pass ? u_compete : u_sea_compete;
+    for (int k = 0; k < n; ++k) {
+        uint id = id0.x;
+        vec4 pp = u_polity_params[min(id, 63u)];
+        float diff = is_land_pass ? pp.x : pp.z;
+        float dec = is_land_pass ? (is_land_cell ? (pp.y * flag_val) : u_shelf_decay) : (pp.w * flag_val);
+        float den = 1.0 + u_dt * (diff * sum_k + src0.x + dec + comp * (total - cur0.x));
+        float next_v = clamp((cur0.x + u_dt * (diff * nb0.x + src0.x * u_src_target)) / den, 0.0, FIELD_MAX);
+        top4_insert(out_ids, out_vals, id, next_v);
+        // Rotate the next candidate into the first slot.
+        id0 = uvec4(id0.yzw, id1.x); id1 = id1.yzwx;
+        cur0 = vec4(cur0.yzw, cur1.x); cur1 = cur1.yzwx;
+        nb0 = vec4(nb0.yzw, nb1.x); nb1 = nb1.yzwx;
+        src0 = vec4(src0.yzw, src1.x); src1 = src1.yzwx;
     }
 }
 
@@ -2881,6 +3264,12 @@ void step_field(
         }
     }
 
+    if (step_field_closed(
+        c, is_land_pass, is_land_cell, flag_val,
+        cur_raw * FIELD_MAX, s_vals, k03, k47,
+        id_tex, val_tex, src_id_tex,
+        out_ids, out_vals
+    )) return;
     step_field_multi(
         c, is_land_pass, is_land_cell, flag_val,
         cur_raw * FIELD_MAX, s_vals, k03, k47,
@@ -2895,7 +3284,7 @@ void main() {
 
     uvec4 out_l_ids = uvec4(EMPTY_ID);
     vec4  out_l_vals = vec4(0.0);
-    if (flags.r != 0.0) {
+    if (flags.r != 0.0 && (v_act & 1u) != 0u) {
         step_field(
             c, true, flags.r > 0.0, flags.r,
             u_land_ids, u_land_vals, u_src_land_ids, u_src_land_vals, u_land_k03, u_land_k47,
@@ -2905,7 +3294,7 @@ void main() {
 
     uvec4 out_s_ids = uvec4(EMPTY_ID);
     vec4  out_s_vals = vec4(0.0);
-    if (flags.g > 0.0) {
+    if (flags.g > 0.0 && (v_act & 2u) != 0u) {
         step_field(
             c, false, false, flags.g,
             u_sea_ids, u_sea_vals, u_src_sea_ids, u_src_sea_vals, u_sea_k03, u_sea_k47,
@@ -2928,6 +3317,7 @@ uniform sampler2D u_land_vals;
 uniform usampler2D u_sea_ids;
 uniform sampler2D u_sea_vals;
 uniform float u_inv_max;
+uniform usampler2D u_act;
 
 layout(location = 0) out uvec4 o_land_ids;
 layout(location = 1) out vec4  o_land_vals;
@@ -3003,8 +3393,16 @@ void max_pool(ivec2 base, usampler2D id_tex, sampler2D val_tex, out uvec4 out_id
 
 void main() {
     ivec2 base = ivec2(floor(gl_FragCoord.xy)) * 6;
-    max_pool(base, u_land_ids, u_land_vals, o_land_ids, o_land_vals);
-    max_pool(base, u_sea_ids, u_sea_vals, o_sea_ids, o_sea_vals);
+    ivec2 t0 = base >> 3;
+    ivec2 t1 = (base + 5) >> 3;
+    uint act = texelFetch(u_act, t0, 0).r | texelFetch(u_act, ivec2(t1.x, t0.y), 0).r
+             | texelFetch(u_act, ivec2(t0.x, t1.y), 0).r | texelFetch(u_act, t1, 0).r;
+    o_land_ids = uvec4(EMPTY_ID);
+    o_land_vals = vec4(0.0);
+    o_sea_ids = uvec4(EMPTY_ID);
+    o_sea_vals = vec4(0.0);
+    if ((act & 1u) != 0u) max_pool(base, u_land_ids, u_land_vals, o_land_ids, o_land_vals);
+    if ((act & 2u) != 0u) max_pool(base, u_sea_ids, u_sea_vals, o_sea_ids, o_sea_vals);
 }
 "#;
 
