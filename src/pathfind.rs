@@ -146,7 +146,7 @@ pub fn sea_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f
 /// land without crossing high mountain barriers or major rivers (letting A*
 /// route around peaks, coastlines, and toward bridges when needed).
 pub fn land_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f32)) -> bool {
-    if world.river_crossing_rank(a, b) >= 5 {
+    if world.has_river_crossing_at_least(a, b, 5) {
         return false;
     }
     let ua = latlon_to_unit(a.0, a.1);
@@ -762,6 +762,10 @@ struct Scratch {
     g: Vec<f32>,
     parent: Vec<u32>,
     heap: MinHeap4,
+    /// L2-resident bitset (`w * h` bits, ~130 KB) of 3×3 city-bridge pixels for O(1) lookup.
+    bridge_bits: Vec<u64>,
+    /// Reusable crossing scratch buffer for `segment_cost` (avoids per-chord Vec allocations).
+    river_hits: Vec<(f32, u8, f32, f32)>,
 }
 
 impl Scratch {
@@ -773,6 +777,7 @@ impl Scratch {
             self.g = vec![0.0; w * h];
             self.parent = vec![0; w * h];
             self.heap = MinHeap4::with_capacity(8192);
+            self.bridge_bits = vec![0u64; (w * h + 63) / 64];
             self.gen = 0;
         } else {
             self.heap.clear();
@@ -782,6 +787,48 @@ impl Scratch {
             self.stamp.fill(0);
             self.closed.fill(0);
             self.gen = 1;
+        }
+    }
+
+    fn stamp_bridges(&mut self, w: usize, h: usize, bridge_px: &[(usize, usize)]) {
+        let h_i32 = h as i32;
+        let w_m1 = w - 1;
+        for &(bx, by) in bridge_px {
+            let y0 = (by as i32 - 1).max(0) as usize;
+            let y1 = (by as i32 + 1).min(h_i32 - 1) as usize;
+            let xs = [
+                if bx == 0 { w_m1 } else { bx - 1 },
+                bx,
+                if bx == w_m1 { 0 } else { bx + 1 },
+            ];
+            for y in y0..=y1 {
+                let row = y * w;
+                for &x in &xs {
+                    let idx = row + x;
+                    self.bridge_bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+    }
+
+    fn clear_bridges(&mut self, w: usize, h: usize, bridge_px: &[(usize, usize)]) {
+        let h_i32 = h as i32;
+        let w_m1 = w - 1;
+        for &(bx, by) in bridge_px {
+            let y0 = (by as i32 - 1).max(0) as usize;
+            let y1 = (by as i32 + 1).min(h_i32 - 1) as usize;
+            let xs = [
+                if bx == 0 { w_m1 } else { bx - 1 },
+                bx,
+                if bx == w_m1 { 0 } else { bx + 1 },
+            ];
+            for y in y0..=y1 {
+                let row = y * w;
+                for &x in &xs {
+                    let idx = row + x;
+                    self.bridge_bits[idx >> 6] = 0;
+                }
+            }
         }
     }
 }
@@ -802,8 +849,8 @@ struct CostModel<'a> {
     road_profile: RoadSpeedProfile,
     /// Precomputed 8-neighbor cross-river rank per land pixel (`None` for Sea).
     river_edges: Option<&'a [u32]>,
-    /// Friendly city pixel coordinates providing permanent bridges.
-    bridge_px: &'a [(usize, usize)],
+    /// Pre-stamped 3×3 friendly city-bridge bitset (`None` when sea or no bridges).
+    bridge_bits: Option<&'a [u64]>,
 }
 
 impl<'a> CostModel<'a> {
@@ -813,7 +860,7 @@ impl<'a> CostModel<'a> {
         mode: Mode,
         roads: Option<&'a [u8]>,
         road_profile: RoadSpeedProfile,
-        bridge_px: &'a [(usize, usize)],
+        bridge_bits: Option<&'a [u64]>,
     ) -> Self {
         let base_mult = match mode {
             Mode::Land => world.land_base_mult_table(era),
@@ -827,39 +874,39 @@ impl<'a> CostModel<'a> {
             roads,
             road_profile,
             river_edges,
-            bridge_px,
+            bridge_bits,
         }
     }
 
     #[inline]
-    fn near_city_bridge_px(&self, x: usize, y: usize) -> bool {
-        let w = self.world.width;
-        self.bridge_px.iter().any(|&(bx, by)| {
-            if y.abs_diff(by) > 1 {
-                return false;
-            }
-            let dx = x.abs_diff(bx);
-            dx <= 1 || dx + 1 >= w
-        })
+    fn near_city_bridge_idx(&self, idx: usize) -> bool {
+        self.bridge_bits
+            .is_some_and(|bits| ((bits[idx >> 6] >> (idx & 63)) & 1) != 0)
     }
 
     #[inline]
-    fn is_bridged_edge(&self, x: usize, y: usize, nx: usize, ny: usize, ni: usize, nn: usize) -> bool {
+    fn is_bridged_edge(&self, ni: usize, nn: usize) -> bool {
         if let Some(r) = self.roads {
             if r[ni] != 0 && r[nn] != 0 {
                 return true;
             }
         }
-        !self.bridge_px.is_empty() && (self.near_city_bridge_px(x, y) || self.near_city_bridge_px(nx, ny))
+        if let Some(bits) = self.bridge_bits {
+            if ((bits[ni >> 6] >> (ni & 63)) & 1) != 0 || ((bits[nn >> 6] >> (nn & 63)) & 1) != 0 {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
     fn is_bridged_point(&self, lat: f32, lon: f32) -> bool {
         let (x, y) = self.world.latlon_to_px(lat, lon);
+        let w = self.world.width;
+        let idx = y * w + x;
         if let Some(r) = self.roads {
-            let w = self.world.width;
             let h = self.world.height;
-            if r[y * w + x] != 0 {
+            if r[idx] != 0 {
                 return true;
             }
             // Roads rasterize onto 0.25° pixels; check 4-neighbors so a river line falling
@@ -875,7 +922,7 @@ impl<'a> CostModel<'a> {
                 }
             }
         }
-        !self.bridge_px.is_empty() && self.near_city_bridge_px(x, y)
+        self.near_city_bridge_idx(idx)
     }
 
     /// Cheapest possible per-km multiplier (exact lower bound).
@@ -946,7 +993,21 @@ const NEIGH: [(i32, i32); 8] = RASTER_NEIGH;
 /// Raw A*; returns the pixel chain from start to goal (inclusive) and the
 /// cumulative cost at each pixel. If `max_f` is `Some(cap)`, aborts as soon as
 /// the minimum `f` in the open set exceeds `cap`.
-fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget: usize, max_f: Option<f32>) -> Option<RawPath> {
+#[allow(clippy::too_many_arguments)]
+fn astar_with_scratch(
+    model: &CostModel,
+    m: &Metric,
+    gen: u32,
+    stamp: &mut [u32],
+    closed: &mut [u32],
+    g_arr: &mut [f32],
+    parent: &mut [u32],
+    heap: &mut MinHeap4,
+    start: (usize, usize),
+    goal: (usize, usize),
+    budget: usize,
+    max_f: Option<f32>,
+) -> Option<RawPath> {
     let world = model.world;
     let (w, h) = (world.width, world.height);
     let base_mult = model.base_mult;
@@ -956,152 +1017,139 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
     let road_profile = model.road_profile;
     let river_edges = model.river_edges;
 
-    SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
-        sc.prepare(w, h);
-        let sc = &mut *sc;
-        let gen = sc.gen;
-        let m = sc.metric.as_ref().unwrap();
-        let hmul = if max_f.is_some() {
-            model.min_mult()
-        } else {
-            model.heuristic_mult()
-        };
-        let goal_u = m.unit(goal.0, goal.1);
-        let si = (start.1 * w + start.0) as u32;
-        let gi = (goal.1 * w + goal.0) as u32;
+    let hmul = if max_f.is_some() {
+        model.min_mult()
+    } else {
+        model.heuristic_mult()
+    };
+    let goal_u = m.unit(goal.0, goal.1);
+    let si = (start.1 * w + start.0) as u32;
+    let gi = (goal.1 * w + goal.0) as u32;
 
-        let stamp = &mut sc.stamp;
-        let closed = &mut sc.closed;
-        let g_arr = &mut sc.g;
-        let parent = &mut sc.parent;
-        let heap = &mut sc.heap;
+    stamp[si as usize] = gen;
+    g_arr[si as usize] = 0.0;
+    parent[si as usize] = si;
+    heap.push(HeapItem {
+        f: m.chord_km(m.unit(start.0, start.1), goal_u) * hmul,
+        node: si,
+    });
+    let mut pops = 0usize;
+    let mut found = false;
 
-        stamp[si as usize] = gen;
-        g_arr[si as usize] = 0.0;
-        parent[si as usize] = si;
-        heap.push(HeapItem {
-            f: m.chord_km(m.unit(start.0, start.1), goal_u) * hmul,
-            node: si,
-        });
-        let mut pops = 0usize;
-        let mut found = false;
+    let h_i32 = h as i32;
+    let w_m1 = w - 1;
 
-        let h_i32 = h as i32;
-        let w_m1 = w - 1;
+    let f_cap = max_f.unwrap_or(f32::INFINITY);
+    while let Some(HeapItem { f, node }) = heap.pop() {
+        if f > f_cap {
+            break;
+        }
+        let ni = node as usize;
+        if closed[ni] == gen {
+            continue;
+        }
+        closed[ni] = gen;
+        if node == gi {
+            found = true;
+            break;
+        }
+        pops += 1;
+        if pops > budget {
+            break;
+        }
+        let y = ni / w;
+        let x = ni - y * w;
+        let g0 = g_arr[ni];
+        let m0 = model.px_mult_idx(ni);
+        let e0 = if is_land { elev_m[ni].max(0.0) } else { 0.0 };
+        let rb0 = roads.map_or(0, |r| r[ni]);
+        let re = river_edges.map_or(0, |t| t[ni]);
 
-        let f_cap = max_f.unwrap_or(f32::INFINITY);
-        while let Some(HeapItem { f, node }) = heap.pop() {
-            if f > f_cap {
-                break;
-            }
-            let ni = node as usize;
-            if closed[ni] == gen {
+        for (dir, &(dx, dy)) in NEIGH.iter().enumerate() {
+            let ny_i = y as i32 + dy;
+            if ny_i < 0 || ny_i >= h_i32 {
                 continue;
             }
-            closed[ni] = gen;
-            if node == gi {
-                found = true;
-                break;
+            let nx = if dx == -1 {
+                if x == 0 { w_m1 } else { x - 1 }
+            } else if dx == 1 {
+                if x == w_m1 { 0 } else { x + 1 }
+            } else {
+                x
+            };
+            let ny = ny_i as usize;
+            let nn = ny * w + nx;
+            if closed[nn] == gen {
+                continue;
             }
-            pops += 1;
-            if pops > budget {
-                break;
+            let bm1 = base_mult[nn];
+            if bm1 <= 0.0 {
+                continue;
             }
-            let y = ni / w;
-            let x = ni - y * w;
-            let g0 = g_arr[ni];
-            let m0 = model.px_mult_idx(ni);
-            let e0 = if is_land { elev_m[ni].max(0.0) } else { 0.0 };
-            let rb0 = roads.map_or(0, |r| r[ni]);
-            let re = river_edges.map_or(0, |t| t[ni]);
-
-            for (dir, &(dx, dy)) in NEIGH.iter().enumerate() {
-                let ny_i = y as i32 + dy;
-                if ny_i < 0 || ny_i >= h_i32 {
-                    continue;
-                }
-                let nx = if dx == -1 {
-                    if x == 0 { w_m1 } else { x - 1 }
-                } else if dx == 1 {
-                    if x == w_m1 { 0 } else { x + 1 }
-                } else {
-                    x
-                };
-                let ny = ny_i as usize;
-                let nn = ny * w + nx;
-                if closed[nn] == gen {
-                    continue;
-                }
-                let bm1 = base_mult[nn];
-                if bm1 <= 0.0 {
-                    continue;
-                }
-                let km = m.step_km(y, ny, dx, dy);
-                let m1 = if let Some(r) = roads {
-                    if r[nn] != 0 {
-                        model.px_mult_idx(nn)
-                    } else {
-                        bm1
-                    }
+            let km = m.step_km(y, ny, dx, dy);
+            let m1 = if let Some(r) = roads {
+                if r[nn] != 0 {
+                    model.px_mult_idx(nn)
                 } else {
                     bm1
-                };
-                let mut step_c = km * 0.5 * (m0 + m1);
-                if is_land {
-                    let e1 = elev_m[nn].max(0.0);
-                    let climb = e1 - e0;
-                    if climb != 0.0 {
-                        let grade_cost = if climb > 0.0 { climb * (1.0 / 40.0) } else { (-climb) * (1.0 / 160.0) };
-                        if let Some(r) = roads {
-                            let rb = rb0.min(r[nn]);
-                            if rb != 0 {
-                                step_c += grade_cost / road_profile.for_byte(rb).0;
-                            } else {
-                                step_c += grade_cost;
-                            }
+                }
+            } else {
+                bm1
+            };
+            let mut step_c = km * 0.5 * (m0 + m1);
+            if is_land {
+                let e1 = elev_m[nn].max(0.0);
+                let climb = e1 - e0;
+                if climb != 0.0 {
+                    let grade_cost = if climb > 0.0 { climb * (1.0 / 40.0) } else { (-climb) * (1.0 / 160.0) };
+                    if let Some(r) = roads {
+                        let rb = rb0.min(r[nn]);
+                        if rb != 0 {
+                            step_c += grade_cost / road_profile.for_byte(rb).0;
                         } else {
                             step_c += grade_cost;
                         }
-                    }
-                    if re != 0 {
-                        let cr = ((re >> (dir * 3)) & 7) as u8;
-                        if cr > 0 && !model.is_bridged_edge(x, y, nx, ny, ni, nn) {
-                            step_c += unbridged_river_cost(cr);
-                        }
+                    } else {
+                        step_c += grade_cost;
                     }
                 }
-                let g1 = g0 + step_c;
-                if stamp[nn] != gen || g1 < g_arr[nn] {
-                    let f = g1 + m.chord_km(m.unit(nx, ny), goal_u) * hmul;
-                    if f <= f_cap {
-                        stamp[nn] = gen;
-                        g_arr[nn] = g1;
-                        parent[nn] = node;
-                        heap.push(HeapItem { f, node: nn as u32 });
+                if re != 0 {
+                    let cr = ((re >> (dir * 3)) & 7) as u8;
+                    if cr > 0 && !model.is_bridged_edge(ni, nn) {
+                        step_c += unbridged_river_cost(cr);
                     }
                 }
             }
-        }
-        if !found {
-            return None;
-        }
-        let mut chain = Vec::new();
-        let mut cost = Vec::new();
-        let mut cur = gi;
-        loop {
-            let c = cur as usize;
-            chain.push((c % w, c / w));
-            cost.push(g_arr[c]);
-            if cur == si {
-                break;
+            let g1 = g0 + step_c;
+            if stamp[nn] != gen || g1 < g_arr[nn] {
+                let f = g1 + m.chord_km(m.unit(nx, ny), goal_u) * hmul;
+                if f <= f_cap {
+                    stamp[nn] = gen;
+                    g_arr[nn] = g1;
+                    parent[nn] = node;
+                    heap.push(HeapItem { f, node: nn as u32 });
+                }
             }
-            cur = parent[c];
         }
-        chain.reverse();
-        cost.reverse();
-        Some((chain, cost))
-    })
+    }
+    if !found {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut cost = Vec::new();
+    let mut cur = gi;
+    loop {
+        let c = cur as usize;
+        chain.push((c % w, c / w));
+        cost.push(g_arr[c]);
+        if cur == si {
+            break;
+        }
+        cur = parent[c];
+    }
+    chain.reverse();
+    cost.reverse();
+    Some((chain, cost))
 }
 
 /// Fast `asin` approximation on `[-1, 1]` (Abramowitz & Stegun 4.4.46, max err < 2e-7 rad).
@@ -1180,13 +1228,33 @@ fn unwrap_chain(chain: &[(usize, usize)], w: usize) -> Vec<(f32, f32)> {
 }
 
 /// Sample the great-circle arc between two continuous pixel positions (the
-/// same arc the renderer and unit movement follow). Returns the
-/// terrain-weighted cost, or `None` if it crosses an impassable pixel.
-fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) -> Option<f32> {
+/// same arc the renderer and unit movement follow). Returns `Some(cost)` if
+/// passable and within `max_cost`, or `None` otherwise.
+fn segment_cost(
+    model: &CostModel,
+    _m: &Metric,
+    a: (f32, f32),
+    b: (f32, f32),
+    max_cost: f32,
+    river_hits: &mut Vec<(f32, u8, f32, f32)>,
+) -> Option<f32> {
     let world = model.world;
     let (w, h) = (world.width, world.height);
     let (la, lo) = px_to_latlon_f(world, a.0, a.1);
     let (lb, lob) = px_to_latlon_f(world, b.0, b.1);
+    let is_land = model.mode == Mode::Land;
+    let mut cost = 0.0f32;
+    if is_land {
+        world.river_crossings_along_into((la, lo), (lb, lob), river_hits);
+        for &(_, rank, clat, clon) in river_hits.iter() {
+            if !model.is_bridged_point(clat, clon) {
+                cost += unbridged_river_cost(rank);
+                if cost > max_cost {
+                    return None;
+                }
+            }
+        }
+    }
     let ua = latlon_to_unit(la, lo);
     let ub = latlon_to_unit(lb, lob);
     let total_km = ua.dot(ub).clamp(-1.0, 1.0).acos() * EARTH_RADIUS_KM;
@@ -1196,8 +1264,6 @@ fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) ->
     let n = ((total_km / target_step).ceil() as usize).max(1);
     let step_km = total_km / n as f32;
     let inv_n = 1.0 / n as f32;
-    let is_land = model.mode == Mode::Land;
-    let mut cost = 0.0;
     let mut prev_idx = usize::MAX;
     let mut prev_mult = 0.0f32;
     for k in 0..=n {
@@ -1229,6 +1295,9 @@ fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) ->
                         }
                     }
                 }
+                if cost > max_cost {
+                    return None;
+                }
             }
             prev_idx = idx;
             prev_mult = cur_mult;
@@ -1236,14 +1305,7 @@ fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) ->
             cost += step_km * prev_mult;
         }
     }
-    if is_land {
-        for (rank, clat, clon) in world.river_crossings_along((la, lo), (lb, lob)) {
-            if !model.is_bridged_point(clat, clon) {
-                cost += unbridged_river_cost(rank);
-            }
-        }
-    }
-    Some(cost)
+    (cost <= max_cost).then_some(cost)
 }
 
 /// Fast passability-only check along a great-circle chord (for Chaikin smoothing).
@@ -1276,14 +1338,20 @@ fn segment_passable(model: &CostModel, a: (f32, f32), b: (f32, f32)) -> bool {
 
 /// Greedy line-of-sight string pulling using galloping + binary search so long
 /// straight legs take O(log N) visibility checks instead of O(N^2).
-fn string_pull(model: &CostModel, m: &Metric, pts: &[(f32, f32)], cum: &[f32]) -> Vec<(f32, f32)> {
+fn string_pull(
+    model: &CostModel,
+    m: &Metric,
+    pts: &[(f32, f32)],
+    cum: &[f32],
+    river_hits: &mut Vec<(f32, u8, f32, f32)>,
+) -> Vec<(f32, f32)> {
     let len = pts.len();
     if len <= 2 {
         return pts.to_vec();
     }
-    let ok = |i: usize, j: usize| -> bool {
-        let raw = cum[j] - cum[i];
-        segment_cost(model, m, pts[i], pts[j]).is_some_and(|c| c <= raw * 1.04 + 2.0)
+    let mut ok = |i: usize, j: usize| -> bool {
+        let max_cost = (cum[j] - cum[i]) * 1.04 + 2.0;
+        segment_cost(model, m, pts[i], pts[j], max_cost, river_hits).is_some()
     };
     let mut out = vec![pts[0]];
     let mut i = 0;
@@ -1359,8 +1427,8 @@ fn chaikin(model: &CostModel, _m: &Metric, pts: &[(f32, f32)], iterations: usize
                 if let Some((_, clat, clon)) = model.world.river_crossing(ql, rl) {
                     if !model.is_bridged_point(clat, clon) {
                         let bl = px_to_latlon_f(model.world, b.0, b.1);
-                        let orig_crossed = model.world.river_crossing_rank(ql, bl) > 0
-                            || model.world.river_crossing_rank(bl, rl) > 0;
+                        let orig_crossed = model.world.has_river_crossing_at_least(ql, bl, 1)
+                            || model.world.has_river_crossing_at_least(bl, rl, 1);
                         if !orig_crossed {
                             ok = false;
                         }
@@ -1397,7 +1465,6 @@ fn route(
     bridge_px: &[(usize, usize)],
     max_f: Option<f32>,
 ) -> Option<RasterRoute> {
-    let model = CostModel::new(world, era, mode, roads, road_profile, bridge_px);
     let snap = |p: (f32, f32), r: i32| -> Option<(f32, f32)> {
         match mode {
             Mode::Land => world.nearest_land_near(p.0, p.1, era, r),
@@ -1426,16 +1493,46 @@ fn route(
         Mode::Land => LAND_POP_BUDGET,
         Mode::Sea => SEA_POP_BUDGET,
     };
-    let (chain, cum) = astar(&model, (sx, sy), (gx, gy), budget, max_f)?;
-    let total_cost = *cum.last().unwrap_or(&0.0);
-
-    let smoothed = SCRATCH.with(|cell| {
-        let sc = cell.borrow();
-        let m = sc.metric.as_ref().unwrap();
-        let pts = unwrap_chain(&chain, world.width);
-        let pulled = string_pull(&model, m, &pts, &cum);
-        chaikin(&model, m, &pulled, 2)
-    });
+    let (w, h) = (world.width, world.height);
+    let (smoothed, total_cost, min_mult) = SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.prepare(w, h);
+        let has_bridges = mode == Mode::Land && !bridge_px.is_empty();
+        if has_bridges {
+            sc.stamp_bridges(w, h, bridge_px);
+        }
+        let res = {
+            let sc = &mut *sc;
+            let bridge_bits = has_bridges.then_some(sc.bridge_bits.as_slice());
+            let model = CostModel::new(world, era, mode, roads, road_profile, bridge_bits);
+            let m = sc.metric.as_ref().unwrap();
+            let raw = astar_with_scratch(
+                &model,
+                m,
+                sc.gen,
+                &mut sc.stamp,
+                &mut sc.closed,
+                &mut sc.g,
+                &mut sc.parent,
+                &mut sc.heap,
+                (sx, sy),
+                (gx, gy),
+                budget,
+                max_f,
+            );
+            raw.map(|(chain, cum)| {
+                let total_cost = *cum.last().unwrap_or(&0.0);
+                let pts = unwrap_chain(&chain, w);
+                let pulled = string_pull(&model, m, &pts, &cum, &mut sc.river_hits);
+                let smoothed = chaikin(&model, m, &pulled, 2);
+                (smoothed, total_cost, model.min_mult())
+            })
+        };
+        if has_bridges {
+            sc.clear_bridges(w, h, bridge_px);
+        }
+        res
+    })?;
 
     let mut points: Vec<(f32, f32)> = smoothed.iter().map(|&(fx, fy)| px_to_latlon_f(world, fx, fy)).collect();
     if let Some(p) = points.first_mut() {
@@ -1447,7 +1544,7 @@ fn route(
     let km = polyline_km(&points);
     Some(RasterRoute {
         points,
-        cost_km: total_cost.max(km * model.min_mult()),
+        cost_km: total_cost.max(km * min_mult),
         km,
     })
 }

@@ -227,6 +227,8 @@ pub const ARMY_COMBAT_SPEED_MULT: f32 = 0.60;
 pub const FORDING_SPEED_MULT: f32 = 0.30;
 /// Radius (km) around a completed friendly city that provides a permanent bridge over rivers.
 pub const CITY_BRIDGE_KM: f32 = 35.0;
+/// Angular latitude pre-filter (rad) for [`CITY_BRIDGE_KM`].
+const CITY_BRIDGE_RAD: f32 = CITY_BRIDGE_KM / crate::continuum::EARTH_RADIUS_KM;
 /// Maximum chase leash (km) for auto-latched `Engage` fleet pursuits before returning to hold.
 pub const FLEET_AUTO_LEASH_KM: f32 = 650.0;
 /// Maximum chase leash (km) for auto-latched `Engage` army pursuits.
@@ -10825,6 +10827,7 @@ impl Campaign {
         }
         self.cities.iter().any(|c| {
             !c.is_under_construction()
+                && (cross_lat - c.lat).abs() <= CITY_BRIDGE_RAD
                 && self.is_friendly(owner, c.owner)
                 && great_circle_km(cross_lat, cross_lon, c.lat, c.lon) <= CITY_BRIDGE_KM
         })
@@ -10839,10 +10842,12 @@ impl Campaign {
         waypoints: &[(f32, f32, bool)],
     ) -> Vec<RouteRiverCrossing> {
         let mut out: Vec<RouteRiverCrossing> = Vec::new();
+        let mut hits: Vec<(f32, u8, f32, f32)> = Vec::new();
         let mut prev = start;
         for &(la, lo, sea) in waypoints {
             if !sea {
-                for (rank, clat, clon) in world.river_crossings_along(prev, (la, lo)) {
+                world.river_crossings_along_into(prev, (la, lo), &mut hits);
+                for &(_, rank, clat, clon) in &hits {
                     if let Some(last) = out.last_mut() {
                         if great_circle_km(last.lat, last.lon, clat, clon) < 15.0 {
                             if rank > last.rank {
@@ -12545,46 +12550,7 @@ impl Campaign {
             .filter(|c| !c.is_under_construction() && c.is_port())
             .map(|c| (c.owner, c.lat, c.lon))
             .collect();
-        let city_bridges: Vec<(usize, f32, f32)> = self
-            .cities
-            .iter()
-            .filter(|c| !c.is_under_construction())
-            .map(|c| (c.owner, c.lat, c.lon))
-            .collect();
         let n_pol = self.polities.len();
-        let mut friend_mask = vec![0u64; n_pol];
-        for p in 0..n_pol.min(MAX_POLITIES) {
-            let mut fm = 0u64;
-            for q in 0..n_pol.min(MAX_POLITIES) {
-                if self.is_friendly(p, q) {
-                    fm |= 1u64 << q;
-                }
-            }
-            friend_mask[p] = fm;
-        }
-        let is_bridged_step = |owner: usize, clat: f32, clon: f32| -> bool {
-            if let Some(g) = road_grid {
-                let (x, y) = world.latlon_to_px(clat, clon);
-                if g[y * SIM_W + x] != 0 {
-                    return true;
-                }
-                for &(dx, dy) in &crate::continuum::RASTER_NEIGH[..4] {
-                    let ny = y as i32 + dy;
-                    if ny < 0 || ny >= SIM_H as i32 {
-                        continue;
-                    }
-                    let nx = (x as i32 + dx).rem_euclid(SIM_W as i32) as usize;
-                    if g[ny as usize * SIM_W + nx] != 0 {
-                        return true;
-                    }
-                }
-            }
-            let fm = friend_mask.get(owner).copied().unwrap_or(0);
-            city_bridges.iter().any(|&(co, la, lo)| {
-                (co == owner || (co < MAX_POLITIES && (fm & (1u64 << co)) != 0))
-                    && great_circle_km(clat, clon, la, lo) <= CITY_BRIDGE_KM
-            })
-        };
         // Pier-side embarkation gate for AI armies: precompute threat tables ONLY for AI
         // polities that currently have a land army within a few waypoints of embarking.
         let is_player: Vec<bool> = self.polities.iter().map(|p| p.is_player).collect();
@@ -12614,6 +12580,38 @@ impl Campaign {
                     .collect();
             }
         }
+        // Split-borrow `cities` and `relations` directly so we avoid per-tick bridge /
+        // diplomacy allocations; bridge checks only run on the rare steps that cross a river.
+        let cities = &self.cities;
+        let relations = &self.relations;
+        let is_bridged_step = |owner: usize, clat: f32, clon: f32| -> bool {
+            if let Some(g) = road_grid {
+                let (x, y) = world.latlon_to_px(clat, clon);
+                if g[y * SIM_W + x] != 0 {
+                    return true;
+                }
+                for &(dx, dy) in &crate::continuum::RASTER_NEIGH[..4] {
+                    let ny = y as i32 + dy;
+                    if ny < 0 || ny >= SIM_H as i32 {
+                        continue;
+                    }
+                    let nx = (x as i32 + dx).rem_euclid(SIM_W as i32) as usize;
+                    if g[ny as usize * SIM_W + nx] != 0 {
+                        return true;
+                    }
+                }
+            }
+            cities.iter().any(|c| {
+                !c.is_under_construction()
+                    && (clat - c.lat).abs() <= CITY_BRIDGE_RAD
+                    && (c.owner == owner
+                        || relations
+                            .get(owner)
+                            .and_then(|row| row.get(c.owner))
+                            .is_some_and(|r| r.state == DipState::Alliance))
+                    && great_circle_km(clat, clon, c.lat, c.lon) <= CITY_BRIDGE_KM
+            })
+        };
         let mut landings: Vec<(usize, String, bool)> = Vec::new();
         for a in &mut self.armies {
             let start_pos = (a.lat, a.lon);
@@ -16167,8 +16165,7 @@ impl Campaign {
                         if great_circle_km(el, eo, tl, to) >= 200.0 {
                             return false;
                         }
-                        let cross = world.river_crossing_rank((tl, to), (el, eo));
-                        let ratio = if cross >= 4 { 1.55 } else { 1.25 };
+                        let ratio = if world.has_river_crossing_at_least((tl, to), (el, eo), 4) { 1.55 } else { 1.25 };
                         covered_men + cmen > enemy_men * ratio
                     })
                 });
@@ -16239,7 +16236,7 @@ impl Campaign {
                         .first()
                         .and_then(|&(cid, _, _)| self.army(cid))
                         .map_or(0.90, |a| {
-                            if world.river_crossing_rank((a.lat, a.lon), (el, eo)) >= 4 {
+                            if world.has_river_crossing_at_least((a.lat, a.lon), (el, eo), 4) {
                                 1.25
                             } else {
                                 0.90
@@ -16364,8 +16361,8 @@ impl Campaign {
                         }
                     };
                     let mut def_mult = self.defense_at(world, snap, owner, sl, so);
-                    if let Some((rank, clat, clon)) = world.river_crossing((al, ao), (sl, so)) {
-                        if rank >= 3 && !self.is_crossing_bridged(world, pid, clat, clon) {
+                    if let Some((rank, clat, clon)) = world.river_crossing_at_least((al, ao), (sl, so), 3) {
+                        if !self.is_crossing_bridged(world, pid, clat, clon) {
                             def_mult += crate::continuum::river_defense_bonus(rank) * 0.70;
                         }
                     }

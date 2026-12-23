@@ -2455,9 +2455,9 @@ float land_k(Px c, Px n, vec2 off) {
         float road_w = min(c.road, n.road);
         if (bank_step > 0.0 && road_w <= 0.05) {
             vec2 rf = (c.rank >= n.rank) ? c.flow : n.flow;
-            float rfl = length(rf);
-            if (rfl > 0.2) {
-                float align = abs(dot(normalize(off), rf / rfl));
+            float rfl2 = dot(rf, rf);
+            if (rfl2 > 0.04) {
+                float align = abs(dot(off, rf)) * inversesqrt(dot(off, off) * rfl2);
                 // Unbridged cross-river drag at river banks: influence pools against major river
                 // frontiers unless carried across by a constructed highway or railway bridge,
                 // while in-channel steps keep full river corridor conductance around bends.

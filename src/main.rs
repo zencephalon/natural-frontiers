@@ -19,8 +19,8 @@ use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, AlertTracker, Thre
 use natural_frontiers::campaign::{
     destination, fmt_men, scenarios,
     stakes::{SUPREMACY_DAYS, SUPREMACY_RATIO, TREATY_MAX_CITIES},
-    warmup_substeps, Campaign, City, ContactKind, DipState, NationPreview, OverlandTrunk, PeaceTerms,
-    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
+    warmup_substeps, Army, Campaign, City, ContactKind, DipState, NationPreview, OverlandTrunk, PeaceTerms,
+    ProposalKind, PursuitTarget, RouteRiverCrossing, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
     ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
     SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
@@ -578,6 +578,23 @@ struct HudState {
     rel_show_truces: bool,
     rel_show_tensions: bool,
     rel_show_cordial: bool,
+    /// Per-army cached route river crossings shared between inspector and map Pass 2d.
+    route_xings_cache: std::cell::RefCell<Vec<(u32, RouteXingsKey, Vec<RouteRiverCrossing>)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RouteXingsKey {
+    owner: usize,
+    lat_bits: u32,
+    lon_bits: u32,
+    wp_len: usize,
+    first_wp: (u32, u32, bool),
+    mid_wp: (u32, u32, bool),
+    last_wp: (u32, u32, bool),
+    sim_days_bits: u64,
+    roads_len: usize,
+    cities_len: usize,
+    log_seq: u64,
 }
 
 impl Default for HudState {
@@ -624,6 +641,7 @@ impl Default for HudState {
             rel_show_truces: true,
             rel_show_tensions: true,
             rel_show_cordial: false,
+            route_xings_cache: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -6142,9 +6160,10 @@ impl App {
                     pts.extend(a.waypoints.iter().map(|w| (w.0, w.1)));
                     let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
                     let how = if a.waypoints.iter().any(|w| w.2) { ", partly by sea" } else { "" };
-                    let xings = c.route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints);
-                    let unbridged = xings.iter().filter(|x| !x.bridged).count();
-                    let bridged = xings.len() - unbridged;
+                    let (unbridged, bridged) = self.with_cached_route_crossings(a, |xings| {
+                        let u = xings.iter().filter(|x| !x.bridged).count();
+                        (u, xings.len() - u)
+                    });
                     let river_note = if unbridged > 0 {
                         let s = if unbridged == 1 { "unbridged ford" } else { "unbridged fords" };
                         format!(", {unbridged} {s}")
@@ -7375,6 +7394,40 @@ impl App {
         }
     }
 
+    fn with_cached_route_crossings<R>(&self, a: &Army, f: impl FnOnce(&[RouteRiverCrossing]) -> R) -> R {
+        let c = &self.campaign;
+        let first = a.waypoints.first().copied().unwrap_or((0.0, 0.0, false));
+        let mid = a.waypoints.get(a.waypoints.len() / 2).copied().unwrap_or((0.0, 0.0, false));
+        let last = a.waypoints.last().copied().unwrap_or((0.0, 0.0, false));
+        let key = RouteXingsKey {
+            owner: a.owner,
+            lat_bits: a.lat.to_bits(),
+            lon_bits: a.lon.to_bits(),
+            wp_len: a.waypoints.len(),
+            first_wp: (first.0.to_bits(), first.1.to_bits(), first.2),
+            mid_wp: (mid.0.to_bits(), mid.1.to_bits(), mid.2),
+            last_wp: (last.0.to_bits(), last.1.to_bits(), last.2),
+            sim_days_bits: c.sim_days.to_bits(),
+            roads_len: c.roads.len(),
+            cities_len: c.cities.len(),
+            log_seq: c.log_seq(),
+        };
+        let mut cache = self.hud.route_xings_cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(id, _, _)| *id == a.id) {
+            if cache[pos].1 != key {
+                cache[pos].1 = key;
+                cache[pos].2 = c.route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints);
+            }
+            return f(&cache[pos].2);
+        }
+        let xings = c.route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((a.id, key, xings));
+        f(&cache.last().unwrap().2)
+    }
+
     fn paint_markers(&self, painter: &egui::Painter, rect: Rect, badges: &[UnitBadge]) {
         let c = &self.campaign;
         let zoomed = self.camera.distance < 1.9;
@@ -7637,26 +7690,28 @@ impl App {
             if a.waypoints.is_empty() || (human != Some(a.owner) && !c.is_visible_to_player(a.lat, a.lon)) {
                 continue;
             }
-            for x in c.route_river_crossings(&self.world, a.owner, (a.lat, a.lon), &a.waypoints) {
-                let Some(sp) = self.screen(x.lat, x.lon, rect) else { continue };
-                if x.bridged {
-                    painter.circle_filled(sp, 3.6 * badge_s, Color32::from_rgba_unmultiplied(150, 215, 165, 220));
-                    painter.circle_stroke(sp, 3.6 * badge_s, Stroke::new(1.0_f32, Color32::from_black_alpha(190)));
-                } else {
-                    let r = 5.2 * badge_s;
-                    let dia = vec![
-                        sp + egui::vec2(0.0, -r),
-                        sp + egui::vec2(r, 0.0),
-                        sp + egui::vec2(0.0, r),
-                        sp + egui::vec2(-r, 0.0),
-                    ];
-                    painter.add(egui::Shape::convex_polygon(
-                        dia,
-                        Color32::from_rgba_unmultiplied(235, 155, 55, 225),
-                        Stroke::new(1.2_f32, Color32::from_rgb(45, 22, 10)),
-                    ));
+            self.with_cached_route_crossings(a, |xings| {
+                for x in xings {
+                    let Some(sp) = self.screen_with(&proj, x.lat, x.lon) else { continue };
+                    if x.bridged {
+                        painter.circle_filled(sp, 3.6 * badge_s, Color32::from_rgba_unmultiplied(150, 215, 165, 220));
+                        painter.circle_stroke(sp, 3.6 * badge_s, Stroke::new(1.0_f32, Color32::from_black_alpha(190)));
+                    } else {
+                        let r = 5.2 * badge_s;
+                        let dia = vec![
+                            sp + egui::vec2(0.0, -r),
+                            sp + egui::vec2(r, 0.0),
+                            sp + egui::vec2(0.0, r),
+                            sp + egui::vec2(-r, 0.0),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            dia,
+                            Color32::from_rgba_unmultiplied(235, 155, 55, 225),
+                            Stroke::new(1.2_f32, Color32::from_rgb(45, 22, 10)),
+                        ));
+                    }
                 }
-            }
+            });
         }
 
         // Pass 3: Fanned unit badges (leader lines first, then non-selected units, then selected unit on top).

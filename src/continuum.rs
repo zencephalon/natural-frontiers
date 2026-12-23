@@ -75,30 +75,53 @@ struct RiverSeg {
 
 /// 1°×1° spatial index over `overlays.rivers` for O(1) exact river-crossing queries.
 struct RiverIndex {
-    segs: Vec<RiverSeg>,
-    /// CSR offsets into `cell_segs` for `360 * 180` 1-degree cells (`y * 360 + x`).
+    /// Highest rank of any river segment touching each cell (`0` = empty; L2-cached fast reject).
+    cell_max_rank: Vec<u8>,
+    /// CSR offsets into `cell_segs` for `W * H` cells (`y * W + x`).
     offsets: Vec<u32>,
-    cell_segs: Vec<u32>,
+    /// Inline river segments per cell, sorted by `rank` descending for early exit.
+    cell_segs: Vec<RiverSeg>,
+    /// Highest rank present anywhere in the index.
+    max_rank: u8,
+    /// True when every segment spans `< 1.0` rad in longitude (guarantees wrap-free AABB fast path).
+    short_segs: bool,
 }
 
 impl RiverIndex {
     const W: usize = 360;
     const H: usize = 180;
 
+    #[inline]
+    fn lon_to_cx(lon: f32) -> i32 {
+        ((lon + PI) * (Self::W as f32 / TAU)).floor() as i32
+    }
+
+    #[inline]
+    fn lat_to_cy(lat: f32) -> usize {
+        (((FRAC_PI_2 - lat) * (Self::H as f32 / PI)).floor() as i32).clamp(0, Self::H as i32 - 1) as usize
+    }
+
     fn build(rivers: &[OverlayPolyline]) -> Self {
         let mut segs = Vec::new();
+        let mut max_rank = 0u8;
+        let mut short_segs = true;
         for poly in rivers {
             if poly.rank == 0 || poly.points.len() < 2 {
                 continue;
             }
+            max_rank = max_rank.max(poly.rank);
             for w in poly.points.windows(2) {
                 let (a_lat, a_lon) = w[0];
                 let (b_lat, b_lon) = w[1];
-                if (b_lon - a_lon).abs() > PI {
+                let dlon = (b_lon - a_lon).abs();
+                if dlon > PI {
                     continue;
                 }
-                if (b_lat - a_lat).abs() < 1e-7 && (b_lon - a_lon).abs() < 1e-7 {
+                if (b_lat - a_lat).abs() < 1e-7 && dlon < 1e-7 {
                     continue;
+                }
+                if dlon >= 1.0 || a_lon < -PI || a_lon > PI || b_lon < -PI || b_lon > PI {
+                    short_segs = false;
                 }
                 segs.push(RiverSeg {
                     a_lat,
@@ -112,22 +135,21 @@ impl RiverIndex {
 
         let n_cells = Self::W * Self::H;
         let mut counts = vec![0u32; n_cells];
-        let lon_to_cx = |lon: f32| -> i32 {
-            ((lon + PI) * (Self::W as f32 / TAU)).floor() as i32
-        };
-        let lat_to_cy = |lat: f32| -> usize {
-            (((FRAC_PI_2 - lat) * (Self::H as f32 / PI)).floor() as i32).clamp(0, Self::H as i32 - 1) as usize
-        };
+        let mut cell_max_rank = vec![0u8; n_cells];
 
         for s in &segs {
-            let x0 = lon_to_cx(s.a_lon.min(s.b_lon));
-            let x1 = lon_to_cx(s.a_lon.max(s.b_lon));
-            let y0 = lat_to_cy(s.a_lat.max(s.b_lat));
-            let y1 = lat_to_cy(s.a_lat.min(s.b_lat));
+            let x0 = Self::lon_to_cx(s.a_lon.min(s.b_lon));
+            let x1 = Self::lon_to_cx(s.a_lon.max(s.b_lon));
+            let y0 = Self::lat_to_cy(s.a_lat.max(s.b_lat));
+            let y1 = Self::lat_to_cy(s.a_lat.min(s.b_lat));
             for cy in y0..=y1 {
                 for cx in x0..=x1 {
                     let wx = cx.rem_euclid(Self::W as i32) as usize;
-                    counts[cy * Self::W + wx] += 1;
+                    let idx = cy * Self::W + wx;
+                    counts[idx] += 1;
+                    if s.rank > cell_max_rank[idx] {
+                        cell_max_rank[idx] = s.rank;
+                    }
                 }
             }
         }
@@ -136,27 +158,47 @@ impl RiverIndex {
         for i in 0..n_cells {
             offsets[i + 1] = offsets[i] + counts[i];
         }
-        let mut cell_segs = vec![0u32; offsets[n_cells] as usize];
+        let mut cell_segs = vec![
+            RiverSeg {
+                a_lat: 0.0,
+                a_lon: 0.0,
+                b_lat: 0.0,
+                b_lon: 0.0,
+                rank: 0,
+            };
+            offsets[n_cells] as usize
+        ];
         let mut write = offsets[..n_cells].to_vec();
-        for (si, s) in segs.iter().enumerate() {
-            let x0 = lon_to_cx(s.a_lon.min(s.b_lon));
-            let x1 = lon_to_cx(s.a_lon.max(s.b_lon));
-            let y0 = lat_to_cy(s.a_lat.max(s.b_lat));
-            let y1 = lat_to_cy(s.a_lat.min(s.b_lat));
+        for &s in &segs {
+            let x0 = Self::lon_to_cx(s.a_lon.min(s.b_lon));
+            let x1 = Self::lon_to_cx(s.a_lon.max(s.b_lon));
+            let y0 = Self::lat_to_cy(s.a_lat.max(s.b_lat));
+            let y1 = Self::lat_to_cy(s.a_lat.min(s.b_lat));
             for cy in y0..=y1 {
                 for cx in x0..=x1 {
                     let wx = cx.rem_euclid(Self::W as i32) as usize;
                     let idx = cy * Self::W + wx;
-                    cell_segs[write[idx] as usize] = si as u32;
+                    cell_segs[write[idx] as usize] = s;
                     write[idx] += 1;
                 }
             }
         }
 
+        // Sort each cell's segments by rank descending so rank-threshold queries can break early.
+        for cell in 0..n_cells {
+            let s = offsets[cell] as usize;
+            let e = offsets[cell + 1] as usize;
+            if e - s > 1 {
+                cell_segs[s..e].sort_unstable_by(|a, b| b.rank.cmp(&a.rank));
+            }
+        }
+
         Self {
-            segs,
+            cell_max_rank,
             offsets,
             cell_segs,
+            max_rank,
+            short_segs,
         }
     }
 
@@ -181,110 +223,243 @@ impl RiverIndex {
         lon
     }
 
+    /// Exact segment-segment intersection test returning `Some(t)` in `(1e-5, 1 - 1e-5]`.
     #[inline]
-    fn cell_has_rivers(&self, cx: usize, cy: usize) -> bool {
-        let idx = cy * Self::W + cx;
-        self.offsets[idx] < self.offsets[idx + 1]
+    fn intersect_seg(
+        seg: &RiverSeg,
+        p0x: f32,
+        p0y: f32,
+        rx: f32,
+        ry: f32,
+        p_min_lat: f32,
+        p_max_lat: f32,
+        p_min_lon: f32,
+        p_max_lon: f32,
+        no_wrap: bool,
+    ) -> Option<f32> {
+        let s_min_lat = seg.a_lat.min(seg.b_lat);
+        let s_max_lat = seg.a_lat.max(seg.b_lat);
+        if s_max_lat < p_min_lat || s_min_lat > p_max_lat {
+            return None;
+        }
+        let (q0x, sx) = if no_wrap {
+            let s_min_lon = seg.a_lon.min(seg.b_lon);
+            let s_max_lon = seg.a_lon.max(seg.b_lon);
+            if s_max_lon < p_min_lon || s_min_lon > p_max_lon {
+                return None;
+            }
+            (seg.a_lon, seg.b_lon - seg.a_lon)
+        } else {
+            let q0x = p0x + Self::wrap_dlon(p0x, seg.a_lon);
+            (q0x, seg.b_lon - seg.a_lon)
+        };
+        let sy = seg.b_lat - seg.a_lat;
+        let denom = rx * sy - ry * sx;
+        if denom.abs() < 1e-12 {
+            return None;
+        }
+        let qpx = q0x - p0x;
+        let qpy = seg.a_lat - p0y;
+        let num_t = qpx * sy - qpy * sx;
+        let num_u = qpx * ry - qpy * rx;
+        // Division-free bounds reject; only divide when an actual crossing occurs.
+        if denom > 0.0 {
+            if !(num_t > 1e-5 * denom && num_t <= (1.0 - 1e-5) * denom && num_u >= 0.0 && num_u <= denom) {
+                return None;
+            }
+        } else if !(num_t < 1e-5 * denom && num_t >= (1.0 - 1e-5) * denom && num_u <= 0.0 && num_u >= denom) {
+            return None;
+        }
+        Some(num_t / denom)
+    }
+
+    /// Visit every cell entered by segment `a -> b` (row-clipped so diagonal spans are O(dx + dy)).
+    #[inline]
+    fn visit_cells(
+        &self,
+        a: (f32, f32),
+        b: (f32, f32),
+        mut f: impl FnMut(usize, f32, f32, f32, f32, f32, f32, f32, f32, bool) -> bool,
+    ) {
+        let ry = b.0 - a.0;
+        let rx = Self::wrap_dlon(a.1, b.1);
+        if ry.abs() < 1e-7 && rx.abs() < 1e-7 {
+            return;
+        }
+        let p0x = a.1;
+        let p0y = a.0;
+        let p1x = p0x + rx;
+        let p1y = b.0;
+
+        let p_min_lon = p0x.min(p1x);
+        let p_max_lon = p0x.max(p1x);
+        let p_min_lat = p0y.min(p1y);
+        let p_max_lat = p0y.max(p1y);
+
+        let x0 = Self::lon_to_cx(p_min_lon);
+        let x1 = Self::lon_to_cx(p_max_lon);
+        // Guard against degenerate full-globe spans (> 60° longitude).
+        if (x1 - x0) > (Self::W as i32 / 6) {
+            return;
+        }
+        let y0 = Self::lat_to_cy(p_max_lat);
+        let y1 = Self::lat_to_cy(p_min_lat);
+        let no_wrap = self.short_segs && x0 >= 0 && x1 < Self::W as i32;
+
+        if x0 == x1 && y0 == y1 {
+            let wx = if no_wrap { x0 as usize } else { x0.rem_euclid(Self::W as i32) as usize };
+            let cell = y0 * Self::W + wx;
+            let _ = f(cell, p0x, p0y, rx, ry, p_min_lat, p_max_lat, p_min_lon, p_max_lon, no_wrap);
+            return;
+        }
+
+        if y0 == y1 || x0 == x1 {
+            for cy in y0..=y1 {
+                let row = cy * Self::W;
+                for cx in x0..=x1 {
+                    let wx = if no_wrap { cx as usize } else { cx.rem_euclid(Self::W as i32) as usize };
+                    if !f(row + wx, p0x, p0y, rx, ry, p_min_lat, p_max_lat, p_min_lon, p_max_lon, no_wrap) {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Row-clipped traversal for multi-row, multi-column segments.
+        let lat_step = PI / Self::H as f32;
+        let inv_ry = 1.0 / ry;
+        for cy in y0..=y1 {
+            let lat_top = FRAC_PI_2 - cy as f32 * lat_step;
+            let lat_bot = lat_top - lat_step;
+            let ta = ((lat_top - p0y) * inv_ry).clamp(0.0, 1.0);
+            let tb = ((lat_bot - p0y) * inv_ry).clamp(0.0, 1.0);
+            let la = p0x + ta * rx;
+            let lb = p0x + tb * rx;
+            let rx0 = Self::lon_to_cx(la.min(lb) - 1e-6).max(x0);
+            let rx1 = Self::lon_to_cx(la.max(lb) + 1e-6).min(x1);
+            let row = cy * Self::W;
+            for cx in rx0..=rx1 {
+                let wx = if no_wrap { cx as usize } else { cx.rem_euclid(Self::W as i32) as usize };
+                if !f(row + wx, p0x, p0y, rx, ry, p_min_lat, p_max_lat, p_min_lon, p_max_lon, no_wrap) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Strongest river polyline rank (`0` = none) crossed along `a -> b`, zero allocations.
+    #[inline]
+    fn max_crossing_rank(&self, a: (f32, f32), b: (f32, f32)) -> u8 {
+        let mut best = 0u8;
+        let max_r = self.max_rank;
+        self.visit_cells(a, b, |cell, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap| {
+            if self.cell_max_rank[cell] <= best {
+                return true;
+            }
+            let start = self.offsets[cell] as usize;
+            let end = self.offsets[cell + 1] as usize;
+            for seg in &self.cell_segs[start..end] {
+                if seg.rank <= best {
+                    break;
+                }
+                if Self::intersect_seg(seg, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap).is_some() {
+                    best = seg.rank;
+                    if best >= max_r {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            true
+        });
+        best
+    }
+
+    /// True if any river segment with `rank >= min_rank` crosses `a -> b` (zero allocs, early exit).
+    #[inline]
+    fn has_crossing_at_least(&self, a: (f32, f32), b: (f32, f32), min_rank: u8) -> bool {
+        let mut found = false;
+        self.visit_cells(a, b, |cell, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap| {
+            if self.cell_max_rank[cell] < min_rank {
+                return true;
+            }
+            let start = self.offsets[cell] as usize;
+            let end = self.offsets[cell + 1] as usize;
+            for seg in &self.cell_segs[start..end] {
+                if seg.rank < min_rank {
+                    break;
+                }
+                if Self::intersect_seg(seg, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap).is_some() {
+                    found = true;
+                    return false;
+                }
+            }
+            true
+        });
+        found
+    }
+
+    /// Strongest river crossing with `rank >= min_rank` along `a -> b`, zero allocations.
+    #[inline]
+    fn strongest_crossing(&self, a: (f32, f32), b: (f32, f32), min_rank: u8) -> Option<(u8, f32, f32)> {
+        let mut best_rank = min_rank.saturating_sub(1);
+        let mut best_pos = (0.0f32, 0.0f32);
+        let mut hit = false;
+        let max_r = self.max_rank;
+        self.visit_cells(a, b, |cell, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap| {
+            if self.cell_max_rank[cell] <= best_rank {
+                return true;
+            }
+            let start = self.offsets[cell] as usize;
+            let end = self.offsets[cell + 1] as usize;
+            for seg in &self.cell_segs[start..end] {
+                if seg.rank <= best_rank {
+                    break;
+                }
+                if let Some(t) = Self::intersect_seg(seg, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap) {
+                    best_rank = seg.rank;
+                    best_pos = (p0y + t * ry, Self::norm_lon(p0x + t * rx));
+                    hit = true;
+                    if best_rank >= max_r {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            true
+        });
+        hit.then_some((best_rank, best_pos.0, best_pos.1))
     }
 
     /// Collect all distinct river crossings along segment `a -> b` into `out` as `(t, rank, lat, lon)`.
     /// Near-coincident vertex hits (within `2e-3` in `t`) are merged keeping the highest rank.
     fn crossings_along(&self, a: (f32, f32), b: (f32, f32), out: &mut Vec<(f32, u8, f32, f32)>) {
         out.clear();
-        let dlat = b.0 - a.0;
-        let dlon = Self::wrap_dlon(a.1, b.1);
-        if dlat.abs() < 1e-7 && dlon.abs() < 1e-7 {
-            return;
-        }
-        let p0x = a.1;
-        let p0y = a.0;
-        let p1x = p0x + dlon;
-        let p1y = b.0;
-
-        let lon_to_cx = |lon: f32| -> i32 { ((lon + PI) * (Self::W as f32 / TAU)).floor() as i32 };
-        let lat_to_cy = |lat: f32| -> usize {
-            (((FRAC_PI_2 - lat) * (Self::H as f32 / PI)).floor() as i32).clamp(0, Self::H as i32 - 1) as usize
-        };
-        let x0 = lon_to_cx(p0x.min(p1x));
-        let x1 = lon_to_cx(p0x.max(p1x));
-        let y0 = lat_to_cy(p0y.max(p1y));
-        let y1 = lat_to_cy(p0y.min(p1y));
-
-        // Guard against degenerate full-globe spans.
-        if (x1 - x0) > 60 {
-            return;
-        }
-
-        let mut seen_stack = [u32::MAX; 64];
-        let mut seen_len = 0usize;
-        let mut seen_heap: Vec<u32> = Vec::new();
-        let single_cell = x0 == x1 && y0 == y1;
-
-        for cy in y0..=y1 {
-            for cx in x0..=x1 {
-                let wx = cx.rem_euclid(Self::W as i32) as usize;
-                let cell = cy * Self::W + wx;
-                let start = self.offsets[cell] as usize;
-                let end = self.offsets[cell + 1] as usize;
-                for &si in &self.cell_segs[start..end] {
-                    if !single_cell {
-                        let dup = if seen_heap.is_empty() {
-                            seen_stack[..seen_len].contains(&si)
-                        } else {
-                            seen_heap.contains(&si)
-                        };
-                        if dup {
-                            continue;
-                        }
-                        if seen_heap.is_empty() && seen_len < seen_stack.len() {
-                            seen_stack[seen_len] = si;
-                            seen_len += 1;
-                        } else {
-                            if seen_heap.is_empty() {
-                                seen_heap.extend_from_slice(&seen_stack[..seen_len]);
-                            }
-                            seen_heap.push(si);
-                        }
+        self.visit_cells(a, b, |cell, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap| {
+            if self.cell_max_rank[cell] == 0 {
+                return true;
+            }
+            let start = self.offsets[cell] as usize;
+            let end = self.offsets[cell + 1] as usize;
+            for seg in &self.cell_segs[start..end] {
+                let Some(t) = Self::intersect_seg(seg, p0x, p0y, rx, ry, min_la, max_la, min_lo, max_lo, no_wrap) else {
+                    continue;
+                };
+                let clat = p0y + t * ry;
+                let clon = Self::norm_lon(p0x + t * rx);
+                if let Some(prev) = out.iter_mut().find(|x| (x.0 - t).abs() < 2e-3) {
+                    if seg.rank > prev.1 {
+                        prev.1 = seg.rank;
+                        prev.2 = clat;
+                        prev.3 = clon;
                     }
-
-                    let seg = self.segs[si as usize];
-                    let q0x = p0x + Self::wrap_dlon(p0x, seg.a_lon);
-                    let q0y = seg.a_lat;
-                    let q1x = q0x + Self::wrap_dlon(seg.a_lon, seg.b_lon);
-                    let q1y = seg.b_lat;
-
-                    let rx = p1x - p0x;
-                    let ry = p1y - p0y;
-                    let sx = q1x - q0x;
-                    let sy = q1y - q0y;
-                    let denom = rx * sy - ry * sx;
-                    if denom.abs() < 1e-12 {
-                        continue;
-                    }
-                    let qpx = q0x - p0x;
-                    let qpy = q0y - p0y;
-                    let t = (qpx * sy - qpy * sx) / denom;
-                    if !(t > 1e-5 && t <= 1.0 - 1e-5) {
-                        continue;
-                    }
-                    let u = (qpx * ry - qpy * rx) / denom;
-                    if !(0.0..=1.0).contains(&u) {
-                        continue;
-                    }
-                    let clat = p0y + t * ry;
-                    let clon = Self::norm_lon(p0x + t * rx);
-                    if let Some(prev) = out.iter_mut().find(|x| (x.0 - t).abs() < 2e-3) {
-                        if seg.rank > prev.1 {
-                            prev.1 = seg.rank;
-                            prev.2 = clat;
-                            prev.3 = clon;
-                        }
-                    } else {
-                        out.push((t, seg.rank, clat, clon));
-                    }
+                } else {
+                    out.push((t, seg.rank, clat, clon));
                 }
             }
-        }
+            true
+        });
         if out.len() > 1 {
             out.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
@@ -949,17 +1124,27 @@ impl ContinuumWorld {
 
     /// Strongest river polyline crossed along segment `a -> b`, returning
     /// `(rank, cross_lat_rad, cross_lon_rad)` if any river is crossed.
+    #[inline]
     pub fn river_crossing(&self, a: (f32, f32), b: (f32, f32)) -> Option<(u8, f32, f32)> {
-        let mut hits = Vec::new();
-        self.river_index().crossings_along(a, b, &mut hits);
-        hits.into_iter()
-            .max_by_key(|x| x.1)
-            .map(|(_, rank, lat, lon)| (rank, lat, lon))
+        self.river_index().strongest_crossing(a, b, 1)
+    }
+
+    /// Strongest river polyline with `rank >= min_rank` crossed along `a -> b`.
+    #[inline]
+    pub fn river_crossing_at_least(&self, a: (f32, f32), b: (f32, f32), min_rank: u8) -> Option<(u8, f32, f32)> {
+        self.river_index().strongest_crossing(a, b, min_rank)
     }
 
     /// Strongest river polyline rank (`0` = none, `2..=5` = minor..great river) crossed along `a -> b`.
+    #[inline]
     pub fn river_crossing_rank(&self, a: (f32, f32), b: (f32, f32)) -> u8 {
-        self.river_crossing(a, b).map_or(0, |x| x.0)
+        self.river_index().max_crossing_rank(a, b)
+    }
+
+    /// True if any river polyline with `rank >= min_rank` crosses `a -> b`.
+    #[inline]
+    pub fn has_river_crossing_at_least(&self, a: (f32, f32), b: (f32, f32), min_rank: u8) -> bool {
+        self.river_index().has_crossing_at_least(a, b, min_rank)
     }
 
     /// All distinct river crossings along `a -> b` ordered by travel fraction, as `(rank, lat, lon)`.
@@ -969,49 +1154,117 @@ impl ContinuumWorld {
         hits.into_iter().map(|(_, rank, lat, lon)| (rank, lat, lon)).collect()
     }
 
+    /// Populate `out` with all distinct river crossings along `a -> b` ordered by travel fraction
+    /// as `(t, rank, lat, lon)`, reusing `out`'s allocation across calls.
+    #[inline]
+    pub fn river_crossings_along_into(&self, a: (f32, f32), b: (f32, f32), out: &mut Vec<(f32, u8, f32, f32)>) {
+        self.river_index().crossings_along(a, b, out);
+    }
+
     /// Precomputed per-pixel 8-neighbor cross-river rank table (3 bits per `RASTER_NEIGH` direction).
     pub fn river_edge_cross_table(&self) -> &[u32] {
         self.river_edge_cross.get_or_init(|| {
-            let ri = self.river_index();
+            // Segment-driven rasterization over the ~7k river segments: each segment only
+            // touches its small pixel bounding box and tests the 4 undirected forward edges,
+            // setting both endpoints' 3-bit slots symmetrically.
+            const FWD_DIRS: [(usize, usize, i32, i32); 4] = [
+                (0, 1, 1, 0),
+                (2, 3, 0, 1),
+                (4, 7, 1, 1),
+                (5, 6, -1, 1),
+            ];
             let (w, h) = (self.width, self.height);
             let mut out = vec![0u32; w * h];
-            let mut hits = Vec::new();
-            for y in 0..h {
-                // 0.25° raster pixel `y` maps to 1° cell `cy = y / 4` (for 1440x720).
-                let cy = (y * RiverIndex::H / h).min(RiverIndex::H - 1);
-                let cy0 = cy.saturating_sub(1);
-                let cy1 = (cy + 1).min(RiverIndex::H - 1);
-                for x in 0..w {
-                    let cx = (x * RiverIndex::W / w).min(RiverIndex::W - 1);
-                    let mut near = false;
-                    'check: for ny in cy0..=cy1 {
-                        for dx in -1i32..=1 {
-                            let wx = (cx as i32 + dx).rem_euclid(RiverIndex::W as i32) as usize;
-                            if ri.cell_has_rivers(wx, ny) {
-                                near = true;
-                                break 'check;
+            let px_lon: Vec<f32> = (0..w).map(|x| ((x as f32 + 0.5) / w as f32) * TAU - PI).collect();
+            let px_lat: Vec<f32> = (0..h).map(|y| FRAC_PI_2 - ((y as f32 + 0.5) / h as f32) * PI).collect();
+            let inv_tau = w as f32 / TAU;
+            let inv_pi = h as f32 / PI;
+            let w_i32 = w as i32;
+            let h_i32 = h as i32;
+
+            for poly in &self.overlays.rivers {
+                let rank = poly.rank.min(7);
+                if rank == 0 || poly.points.len() < 2 {
+                    continue;
+                }
+                let rank_u32 = rank as u32;
+                for win in poly.points.windows(2) {
+                    let (a_lat, a_lon) = win[0];
+                    let (b_lat, b_lon) = win[1];
+                    let dlon = b_lon - a_lon;
+                    if dlon.abs() > PI {
+                        continue;
+                    }
+                    if (b_lat - a_lat).abs() < 1e-7 && dlon.abs() < 1e-7 {
+                        continue;
+                    }
+                    let seg = RiverSeg {
+                        a_lat,
+                        a_lon,
+                        b_lat,
+                        b_lon,
+                        rank,
+                    };
+                    let s_min_lon = a_lon.min(b_lon);
+                    let s_max_lon = a_lon.max(b_lon);
+                    let s_min_lat = a_lat.min(b_lat);
+                    let s_max_lat = a_lat.max(b_lat);
+
+                    let px0 = ((s_min_lon + PI) * inv_tau - 0.5).floor() as i32 - 1;
+                    let px1 = ((s_max_lon + PI) * inv_tau - 0.5).ceil() as i32 + 1;
+                    let py0 = (((FRAC_PI_2 - s_max_lat) * inv_pi - 0.5).floor() as i32 - 1).clamp(0, h_i32 - 1);
+                    let py1 = (((FRAC_PI_2 - s_min_lat) * inv_pi - 0.5).ceil() as i32 + 1).clamp(0, h_i32 - 1);
+
+                    for py in py0..=py1 {
+                        let y = py as usize;
+                        let p0y = px_lat[y];
+                        for px in px0..=px1 {
+                            let x = px.rem_euclid(w_i32) as usize;
+                            let p0x = px_lon[x];
+                            let idx = y * w + x;
+                            let cur_packed = out[idx];
+                            for &(dir, opp, dx, dy) in &FWD_DIRS {
+                                let ny_i = py + dy;
+                                if ny_i >= h_i32 {
+                                    continue;
+                                }
+                                let ny = ny_i as usize;
+                                let nx = (x as i32 + dx).rem_euclid(w_i32) as usize;
+                                let nidx = ny * w + nx;
+                                let cur_f = (cur_packed >> (dir * 3)) & 7;
+                                let cur_r = (out[nidx] >> (opp * 3)) & 7;
+                                if cur_f >= rank_u32 && cur_r >= rank_u32 {
+                                    continue;
+                                }
+                                let p1y = px_lat[ny];
+                                let rx = RiverIndex::wrap_dlon(p0x, px_lon[nx]);
+                                let ry = p1y - p0y;
+                                let p1x = p0x + rx;
+                                let no_wrap = (dx == 0) || (x > 0 && x + 1 < w);
+                                if RiverIndex::intersect_seg(
+                                    &seg,
+                                    p0x,
+                                    p0y,
+                                    rx,
+                                    ry,
+                                    p0y.min(p1y),
+                                    p0y.max(p1y),
+                                    p0x.min(p1x),
+                                    p0x.max(p1x),
+                                    no_wrap,
+                                )
+                                .is_some()
+                                {
+                                    if rank_u32 > cur_f {
+                                        out[idx] = (out[idx] & !(7 << (dir * 3))) | (rank_u32 << (dir * 3));
+                                    }
+                                    if rank_u32 > cur_r {
+                                        out[nidx] = (out[nidx] & !(7 << (opp * 3))) | (rank_u32 << (opp * 3));
+                                    }
+                                }
                             }
                         }
                     }
-                    if !near {
-                        continue;
-                    }
-                    let a = self.px_to_latlon(x, y);
-                    let mut packed = 0u32;
-                    for (dir, &(dx, dy)) in RASTER_NEIGH.iter().enumerate() {
-                        let ny = y as i32 + dy;
-                        if ny < 0 || ny >= h as i32 {
-                            continue;
-                        }
-                        let nx = (x as i32 + dx).rem_euclid(w as i32) as usize;
-                        let b = self.px_to_latlon(nx, ny as usize);
-                        ri.crossings_along(a, b, &mut hits);
-                        let rank = hits.iter().map(|h| h.1).max().unwrap_or(0).min(7);
-                        if rank > 0 {
-                            packed |= (rank as u32) << (dir * 3);
-                        }
-                    }
-                    out[y * w + x] = packed;
                 }
             }
             out
