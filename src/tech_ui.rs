@@ -152,6 +152,7 @@ impl App {
         };
         let eta = |rp: f32| if rate > 1e-3 { rp / rate } else { f32::INFINITY };
 
+        let tech_spot = self.active_spotlight();
         modal("tech_window").anchor(Align2::CENTER_TOP, [0.0, y]).show(ctx, |ui| {
             ui.set_width(w);
             let top = ui.cursor().top();
@@ -190,16 +191,29 @@ impl App {
                         .iter()
                         .map(|f| if *f == ResearchFunding::None { "None".to_string() } else { format!("{}", f.gold_per_day()) })
                         .collect();
-                    if let Some(k) = segmented(ui, "patronage", &labels, on, true) {
+                    let spot_pat = tech_spot == Spotlight::TechPatronage;
+                    let pat_scope = ui.scope(|ui| {
+                        let picked = segmented(ui, "patronage", &labels, on, true);
+                        let lbl_col = if spot_pat { BRASS_BRIGHT } else { TEXT_BODY };
+                        let mut lbl = RichText::new(iconed(icon::COINS, "Patronage, gold a day")).color(lbl_col);
+                        if spot_pat {
+                            lbl = lbl.bold();
+                        }
+                        ui.label(lbl).on_hover_ui(|ui| {
+                            ui.set_width(230.0 * s);
+                            ui.label(RichText::new("Turn spare gold into research. Stops by itself when the treasury is empty.").color(TEXT_BODY));
+                            for f in ResearchFunding::ALL.into_iter().skip(1) {
+                                tip_row(ui, &format!("{} gold a day", f.gold_per_day()), &format!("{:+.1} research", f.bonus_rp_per_day()), RESEARCH);
+                            }
+                        });
+                        picked
+                    });
+                    if spot_pat {
+                        self.paint_spotlight_rect(ui.painter(), pat_scope.response.rect.expand2(egui::vec2(5.0, 2.0)), 6.0);
+                    }
+                    if let Some(k) = pat_scope.inner {
                         pick_funding = Some(ResearchFunding::ALL[k]);
                     }
-                    ui.label(RichText::new(iconed(icon::COINS, "Patronage, gold a day")).color(TEXT_BODY)).on_hover_ui(|ui| {
-                        ui.set_width(230.0 * s);
-                        ui.label(RichText::new("Turn spare gold into research. Stops by itself when the treasury is empty.").color(TEXT_BODY));
-                        for f in ResearchFunding::ALL.into_iter().skip(1) {
-                            tip_row(ui, &format!("{} gold a day", f.gold_per_day()), &format!("{:+.1} research", f.bonus_rp_per_day()), RESEARCH);
-                        }
-                    });
                 });
             });
             ui.add_space(8.0);
@@ -255,6 +269,9 @@ impl App {
                             TechState::Locked => format!("{:.0} points", tech.cost_rp()),
                         };
                         tech_card(ui, rect, tech, state, frac, &foot, resp.hovered(), hovered == Some(tech));
+                        if tech_spot == Spotlight::TechPick && state == TechState::Ready {
+                            self.paint_spotlight_rect(ui.painter(), rect, 6.0);
+                        }
                         if can && resp.clicked() {
                             pick_tech = Some(tech);
                         }

@@ -177,12 +177,33 @@ pub enum GuidedEvent {
     EngagedOrBlockaded = 27,
     CapturedCity = 28,
     OfferedPeaceOrWon = 29,
+    ReturnedToCommand = 30,
+    SentSubsidy = 31,
 }
 
 impl GuidedEvent {
     #[inline]
     pub const fn bit(self) -> u64 {
         1u64 << (self as u8)
+    }
+
+    /// True when this objective requires clicking to select/order units or cities
+    /// on the globe (so being stuck in a build mode `2`–`6` would block it).
+    pub const fn needs_command_mode(self) -> bool {
+        matches!(
+            self,
+            Self::SelectedOwnArmy
+                | Self::OrderedArmy
+                | Self::HaltedUnit
+                | Self::ReturnedToCommand
+                | Self::SplitArmy
+                | Self::ChangedPosture
+                | Self::MergedArmies
+                | Self::InspectedPort
+                | Self::OrderedFleet
+                | Self::OrderedScout
+                | Self::SetWarTarget
+        )
     }
 }
 
@@ -199,6 +220,10 @@ pub enum Spotlight {
     TopCities,
     TopResearch,
     TopLedger,
+    /// Inside the Research window: available tech cards.
+    TechPick,
+    /// Inside the Research window: top-right `Patronage, gold a day` selector.
+    TechPatronage,
 }
 
 /// Where to draw the golden Tutorial compass beacon on the globe and where
@@ -301,13 +326,18 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     StageSpec {
         title: "Raising & Maneuvering Forces",
         short_title: "Maneuvers",
-        briefing: "Armies draft men from the arable basin around a friendly city—draining a basin lowers local harvest until it regrows. Split [S] to cover two fronts, Merge [M] to mass strength, and toggle Posture [P] between Engage and Hold.",
+        briefing: "Build tools (keys 2–6) make clicks place things instead of selecting units—always press 1, Esc, or click Done to return to Command mode. Armies draft men from the arable basin around a friendly city; Split [S] to divide forces, Merge [M] to mass them, and toggle Posture [P] between Engage and Hold.",
         tip: "Mustering armies can be paused, deployed early, or cancelled in their inspector. Shift-click, Shift-drag a box, or double-click to multi-select; press X on friendly land to disband and return 80% of men home.",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::RaisedArmy,
                 label: "Press 3 (Army) and click near Paris or Lyon to start a muster",
                 spotlight: Spotlight::Dock(3),
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::ReturnedToCommand,
+                label: "Switch back to Command mode to select units again (press 1, Esc, or click Done)",
+                spotlight: Spotlight::Dock(1),
             },
             ObjectiveSpec {
                 event: GuidedEvent::SplitArmy,
@@ -337,7 +367,7 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     StageSpec {
         title: "Cities, Buildings & Roads",
         short_title: "Cities & Roads",
-        briefing: "Press 2 (City) to reveal the fertility heatmap and found a settlement inside your glowing frontier—coastal sites become Ports! Click any city to construct upgrades inside its slots, or press 6 (Road) to link two cities.",
+        briefing: "Press 2 (City) to reveal the fertility heatmap and found a settlement inside your glowing frontier—coastal sites become Ports! Return to Command [1 / Esc] to click any city and build upgrades, or press 6 (Road) to link two cities.",
         tip: "Granaries boost levies, Markets earn tax, Universities generate research, Depots speed reinforcement, and Fortresses double siege hold. Highways bridge rivers, speed marches, and carry overland trade. Manage all cities in Cities [B].",
         objectives: &[
             ObjectiveSpec {
@@ -347,12 +377,12 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
             },
             ObjectiveSpec {
                 event: GuidedEvent::BuiltCityUpgrade,
-                label: "Click Paris (or open Cities [B]) and build any city upgrade",
+                label: "Return to Command [1/Esc], click Paris (or open Cities [B]), and build any upgrade",
                 spotlight: Spotlight::TopCities,
             },
             ObjectiveSpec {
                 event: GuidedEvent::BuiltRoad,
-                label: "Press 6 (Road), click Paris, then click Lyon (or another city)",
+                label: "Press 6 (Road), click Paris, then click Lyon (press Esc when done)",
                 spotlight: Spotlight::Dock(6),
             },
         ],
@@ -369,11 +399,11 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
         title: "Ports, Fleets & Sea Lanes",
         short_title: "Sea Power",
         briefing: "Coastal ports link automatically into maritime shipping lanes that fund your treasury and boost coastal authority. Notice your Brest–Marseille lane squeezing past Spain at Gibraltar—hostile fleets there can choke your trade!",
-        tip: "Ordering an army across water embarks it via a friendly port, but convoys are vulnerable to fleets and open-beach landings leave troops exposed. Ports also unlock Drydocks, Coastal Batteries, and Custom Houses.",
+        tip: "Remember to press 1 or Esc (Command) whenever you want to click a port or select a fleet. Ordering an army across water embarks it via a friendly port, but convoys are vulnerable to fleets and open-beach landings leave troops exposed.",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::InspectedPort,
-                label: "Click Marseille or Brest to inspect its harbour and shipping lanes",
+                label: "In Command mode [1/Esc], click Marseille or Brest to inspect its shipping lanes",
                 spotlight: Spotlight::Inspector,
             },
             ObjectiveSpec {
@@ -394,7 +424,7 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     StageSpec {
         title: "Research & State Finances",
         short_title: "Tech & Economy",
-        briefing: "Open Research [T] to explore 36 technologies across 6 branches—unlocking Tier 2 advances your realm into the Rail Era (Railways, Steamships, Telegraph). Spend surplus gold on Research Patronage to accelerate breakthroughs.",
+        briefing: "Open Research [T] to explore 36 technologies across 6 branches—unlocking Tier 2 advances your realm into the Rail Era (Railways, Steamships, Telegraph). Use Patronage in the top-right of Research to turn spare gold into faster breakthroughs.",
         tip: "Open the Ledger [L] to compare Powers, Trade, and Chronicle. Large realms pay Governing Costs, and an idle gold hoard leaks to Graft—keep investing in cities, roads, forces, and research.",
         objectives: &[
             ObjectiveSpec {
@@ -404,17 +434,17 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
             },
             ObjectiveSpec {
                 event: GuidedEvent::PickedTech,
-                label: "Select a technology to research (e.g. Railways or Steamships)",
-                spotlight: Spotlight::TopResearch,
+                label: "Click any brass-edged tech card to switch research (e.g. Steam & Ironclads)",
+                spotlight: Spotlight::TechPick,
             },
             ObjectiveSpec {
                 event: GuidedEvent::SetResearchFunding,
-                label: "Raise Research Patronage above 0g/d inside the Research window",
-                spotlight: Spotlight::TopResearch,
+                label: "Click 1.5 or higher next to 'Patronage, gold a day' (top-right of Research)",
+                spotlight: Spotlight::TechPatronage,
             },
             ObjectiveSpec {
                 event: GuidedEvent::OpenedLedger,
-                label: "Press L (or click Ledger) to check Powers and Trade",
+                label: "Close Research and press L (or click Ledger) to check Powers and Trade",
                 spotlight: Spotlight::TopLedger,
             },
         ],
@@ -426,7 +456,7 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
         title: "Fog of War & Scouting",
         short_title: "Scouts & Fog",
         briefing: "Terrain stays clear like an atlas, while rival units hide in Military Fog until spotted—leaving 45-day last-seen ghosts if they vanish. High ground boosts vision and mountain ridges block it. AI realms obey the exact same fog.",
-        tip: "Press 5 (Scout) to raise fast, long-sighted riders who can even launch dispatch boats from any coast. Right-clicking a visible enemy unit orders Pursuit to shadow or chase them.",
+        tip: "Press 5 (Scout) to raise fast, long-sighted riders who can even launch dispatch boats from any coast, then press 1 or Esc (Command) to select and order them. Right-clicking a visible enemy unit orders Pursuit.",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::RaisedScout,
@@ -435,7 +465,7 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
             },
             ObjectiveSpec {
                 event: GuidedEvent::OrderedScout,
-                label: "Select your Scout and right-click across the Pyrenees toward Spain",
+                label: "Switch to Command [1/Esc], select your Scout, and right-click toward Spain",
                 spotlight: Spotlight::Inspector,
             },
             ObjectiveSpec {
@@ -451,8 +481,8 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     StageSpec {
         title: "Diplomacy & Alliances",
         short_title: "Diplomacy",
-        briefing: "Campaigns open at peace. Open Diplomacy [D] (and Relations [G]) to read opinion drivers. Send Gold Subsidies to warm relations, or forge an Alliance for shared vision, supply, trade lanes, and mutual defense.",
-        tip: "In longer games, strained allies may ask for subsidies and runaway leaders spark Coalitions. Setting an Allied War Target tells your ally where to focus its armies and fleets.",
+        briefing: "Campaigns open at peace. Open Diplomacy [D] (and Relations [G]) to read opinion drivers. Send a Gold Subsidy to warm relations, then forge an Alliance with Britain for shared vision, supply, trade lanes, and mutual defense.",
+        tip: "In regular campaigns, strained allies may ask for subsidies and runaway leaders spark Coalitions. Once you declare war in the next stage, Britain will fight alongside you and follow your Allied War Target!",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::OpenedDiplomacy,
@@ -460,14 +490,14 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 spotlight: Spotlight::TopDiplomacy,
             },
             ObjectiveSpec {
-                event: GuidedEvent::ForgedAlliance,
-                label: "Propose an Alliance with Britain (they welcome your pact!)",
+                event: GuidedEvent::SentSubsidy,
+                label: "Send a Gold Subsidy to Britain in Diplomacy [D] to build goodwill",
                 spotlight: Spotlight::TopDiplomacy,
             },
             ObjectiveSpec {
-                event: GuidedEvent::SetWarTarget,
-                label: "Click Barcelona or Zaragoza and set an Allied War Target for Britain",
-                spotlight: Spotlight::Inspector,
+                event: GuidedEvent::ForgedAlliance,
+                label: "Propose an Alliance with Britain (they welcome your pact!)",
+                spotlight: Spotlight::TopDiplomacy,
             },
         ],
         beacon: Some(BeaconTarget::FriendlyCapital),
@@ -477,17 +507,22 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     StageSpec {
         title: "War, Sieges & Occupation",
         short_title: "War & Sieges",
-        briefing: "Time for steel! Declare War on Spain (requires a second click to confirm)—allied Britain joins you and the peace guard lifts. Outnumbered, flanked, cut-off, or fording armies lose Morale and Rout for 8 days.",
+        briefing: "Time for steel! Declare War on Spain (requires a second click to confirm)—allied Britain joins you and you can now mark a Spanish city as a War Target for Britain. Outnumbered, flanked, cut-off, or fording armies lose Morale and Rout for 8 days.",
         tip: "Park a fleet off Barcelona to blockade Spanish trade. Besiege a city from the same river bank and hold ~4 days to capture it. Newly taken cities start Restless—keep an army nearby to garrison them or they revolt after 30 days!",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::DeclaredWar,
-                label: "Declare War on Spain in Diplomacy [D] or from a Spanish city",
+                label: "Declare War on Spain in Diplomacy [D] (allied Britain joins you!)",
                 spotlight: Spotlight::TopDiplomacy,
             },
             ObjectiveSpec {
+                event: GuidedEvent::SetWarTarget,
+                label: "In Command [1/Esc], click Barcelona or Zaragoza and click 'Mark for allies'",
+                spotlight: Spotlight::Inspector,
+            },
+            ObjectiveSpec {
                 event: GuidedEvent::EngagedOrBlockaded,
-                label: "Engage Spanish forces or blockade Barcelona with a fleet",
+                label: "Engage Spanish forces on land or sea, or blockade Barcelona with a fleet",
                 spotlight: Spotlight::None,
             },
             ObjectiveSpec {
@@ -597,6 +632,16 @@ impl GuidedTutorial {
             }
         }
         Spotlight::None
+    }
+
+    /// The first unfinished objective in the current stage, if any.
+    pub fn next_objective(&self) -> Option<&'static ObjectiveSpec> {
+        let st = self.current()?;
+        st.objectives
+            .iter()
+            .enumerate()
+            .find(|(i, _)| !self.objective_done(*i))
+            .map(|(_, obj)| obj)
     }
 
     /// Record a player action or live campaign milestone. Returns `true` if this
@@ -739,10 +784,27 @@ mod tests {
         assert!(!g.objective_done(1));
         assert_eq!(g.active_spotlight(), Spotlight::TopCities);
 
-        // Stage 9 (index 8) drops the peace guard.
+        // Jump to Stage 6 (index 5): check TechPick and TechPatronage spotlights.
+        g.go_to(5);
+        assert_eq!(g.active_spotlight(), Spotlight::TopResearch);
+        assert!(g.record(GuidedEvent::OpenedResearch));
+        assert_eq!(g.active_spotlight(), Spotlight::TechPick);
+        assert!(g.record(GuidedEvent::PickedTech));
+        assert_eq!(g.active_spotlight(), Spotlight::TechPatronage);
+
+        // Stage 8 (index 7) covers Diplomacy, Subsidy, and Alliance (all while at peace).
+        g.go_to(7);
+        assert!(g.should_peace_guard());
+        assert!(g.record(GuidedEvent::OpenedDiplomacy));
+        assert!(g.record(GuidedEvent::SentSubsidy));
+        assert!(g.record(GuidedEvent::ForgedAlliance));
+        assert!(g.stage_complete());
+
+        // Stage 9 (index 8) drops the peace guard and covers War -> War Target -> Engage -> Capture.
         g.go_to(8);
         assert!(!g.should_peace_guard());
         assert!(g.record(GuidedEvent::DeclaredWar));
+        assert!(g.record(GuidedEvent::SetWarTarget));
         assert!(g.record(GuidedEvent::EngagedOrBlockaded));
         assert!(g.record(GuidedEvent::CapturedCity));
         assert!(g.stage_complete());

@@ -3217,10 +3217,10 @@ impl Campaign {
         c.ensure_relations(DipState::Peace);
         if theater == TUTORIAL_THEATER {
             c.tutorial_peace_guard = true;
-            // Give the player a comfortable treasury cushion so every tutorial build,
-            // road, scout, fleet, and subsidy step can be practiced without awkward waits.
+            // Give the player a generous treasury cushion so every tutorial army, city,
+            // upgrade, road, fleet, scout, and subsidy step can be practiced without hitting a gold wall.
             if let Some(p) = c.polities.get_mut(chosen) {
-                p.treasury = START_TREASURY + 180.0;
+                p.treasury = START_TREASURY + 380.0;
             }
             // Keep Spain's opening frontier host modest so a new commander's first war is fair.
             for a in &mut c.armies {
@@ -3257,6 +3257,29 @@ impl Campaign {
     /// Enable or lift the Tutorial's peaceful opening guard.
     pub fn set_tutorial_peace_guard(&mut self, guarded: bool) {
         self.tutorial_peace_guard = guarded;
+    }
+
+    /// True in the Tutorial scenario while Spain (polity 2) still stands, so an allied
+    /// Britain stays loyal through the war and war-target stages instead of dissolving
+    /// the pact over 3-power balance-of-power fear.
+    pub fn tutorial_ally_protected(&self, partner: usize) -> bool {
+        self.is_tutorial()
+            && self.polities.get(partner).is_some_and(|p| p.is_player)
+            && self.polities.get(2).is_some_and(|p| p.alive)
+    }
+
+    /// Top up a Tutorial player's treasury to `target_gold` if it fell below `min_gold`.
+    pub fn grant_tutorial_stipend(&mut self, pid: usize, min_gold: f32, target_gold: f32) -> bool {
+        if !self.is_tutorial() {
+            return false;
+        }
+        if let Some(p) = self.polities.get_mut(pid) {
+            if p.is_player && p.alive && p.treasury < min_gold {
+                p.treasury = target_gold;
+                return true;
+            }
+        }
+        false
     }
 
     /// Start a theater in Observer Mode where every realm is AI-controlled.
@@ -6016,7 +6039,7 @@ impl Campaign {
     /// Whether `partner` has grown so dominant (or so few powers remain) that `ally`'s
     /// balance-of-power fear outgrows any subsidy or goodwill.
     pub fn endgame_break_reason(&self, ally: usize, partner: usize) -> Option<String> {
-        if self.tutorial_peace_guard || self.sim_days < 120.0 || ally == partner {
+        if self.tutorial_peace_guard || self.tutorial_ally_protected(partner) || self.sim_days < 120.0 || ally == partner {
             return None;
         }
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
@@ -6229,7 +6252,7 @@ impl Campaign {
         total_cities: usize,
         shares: &[f32],
     ) -> Option<String> {
-        if self.tutorial_peace_guard || self.sim_days < 120.0 || ally == partner {
+        if self.tutorial_peace_guard || self.tutorial_ally_protected(partner) || self.sim_days < 120.0 || ally == partner {
             return None;
         }
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
@@ -14664,7 +14687,8 @@ impl Campaign {
                     continue;
                 }
                 // Graduated subsidy / concession demands when an alliance feels strained.
-                if pact_age < ALLIANCE_MIN_STRAIN_AGE_DAYS
+                if self.tutorial_ally_protected(b)
+                    || pact_age < ALLIANCE_MIN_STRAIN_AGE_DAYS
                     || self.sim_days < self.relations[a][b].loyalty_until
                     || has_prop(&self.proposals, a, b)
                 {
@@ -17539,6 +17563,18 @@ pub(crate) mod tests {
         assert!(!c.tutorial_peace_guard);
         assert!(c.are_at_war(0, 2));
         assert!(c.are_at_war(1, 2), "Allied Britain joins France against Spain");
+        // Even after France grows strong on Day 240+, Britain must stay allied while Spain stands
+        // so the player can practice Allied War Targets without sudden pact collapse.
+        c.sim_days = 240.0;
+        c.polities[0].land_mass = 800.0;
+        for _ in 0..10 {
+            c.ai_diplomacy();
+        }
+        assert!(c.are_allied(0, 1), "Britain must stay allied during Tutorial war against Spain");
+        // Stipend tops up a spent treasury cleanly.
+        c.polities[0].treasury = 40.0;
+        assert!(c.grant_tutorial_stipend(0, 120.0, 160.0));
+        assert!((c.polities[0].treasury - 160.0).abs() < 0.01);
     }
 
     #[test]

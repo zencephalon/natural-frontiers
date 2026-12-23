@@ -764,6 +764,8 @@ struct App {
     tutorial: TutorialState,
     /// Full 10-stage interactive curriculum for the dedicated `"Tutorial"` scenario.
     guided_tutorial: GuidedTutorial,
+    /// Previous frame's active dock tool (used by the Tutorial to detect returning to Command mode).
+    prev_tool: Tool,
     /// Persistent user settings (`<user_data_dir>/saves/settings.json`).
     settings: Settings,
     /// Last applied typography / UI scale / display mode so viewport updates fire only when changed.
@@ -1091,6 +1093,7 @@ impl App {
             sfx_prev_pulses: 0,
             tutorial,
             guided_tutorial: GuidedTutorial::inactive(),
+            prev_tool: Tool::Command,
             settings,
             applied_ui_font_scale,
             applied_ui_scale,
@@ -1735,6 +1738,7 @@ impl App {
                 }
                 self.record_guided(GuidedEvent::EngagedOrBlockaded);
             }
+            CommandAction::SendSubsidy { .. } => self.record_guided(GuidedEvent::SentSubsidy),
             CommandAction::ProposeAlliance { .. } | CommandAction::AcceptProposal { .. } => {
                 let me = self.player();
                 if !self.campaign.allies_of(me).is_empty() {
@@ -1754,9 +1758,29 @@ impl App {
     /// so every tutorial objective checks off honestly and can never soft-lock.
     fn sync_guided_tutorial_from_state(&mut self) {
         if !self.guided_tutorial.active {
+            self.prev_tool = self.tool;
             return;
         }
+        if self.prev_tool != Tool::Command && self.tool == Tool::Command {
+            self.record_guided(GuidedEvent::ReturnedToCommand);
+        }
+        self.prev_tool = self.tool;
         let me = self.player();
+        // Ensure a player experimenting freely in earlier build stages never hits a gold wall
+        // on Fleet (Stage 5), Scout (Stage 7), or Subsidy (Stage 8) objectives.
+        let need_gold = match self.guided_tutorial.stage {
+            2 if !self.guided_tutorial.objective_done(0) => Some((ARMY_MUSTER_START_GOLD + 25.0, 160.0)),
+            3 if !self.guided_tutorial.stage_complete() => Some((self.campaign.city_price(me) + 20.0, 180.0)),
+            4 if !self.guided_tutorial.objective_done(2) => Some((self.campaign.fleet_price(me) + 5.0, (self.campaign.fleet_price(me) + 60.0).max(160.0))),
+            6 if !self.guided_tutorial.objective_done(0) => Some((SCOUT_COST + 5.0, 120.0)),
+            7 if !self.guided_tutorial.objective_done(1) => Some((65.0, 150.0)),
+            _ => None,
+        };
+        if let Some((min_g, target_g)) = need_gold {
+            if self.campaign.grant_tutorial_stipend(me, min_g, target_g) {
+                self.set_toast(format!("Tutorial stipend: treasury topped up to {target_g:.0}g for this stage."), true);
+            }
+        }
         // Selection & HUD observations.
         match &self.selection {
             Selection::Army(id) => {
@@ -1829,6 +1853,9 @@ impl App {
             if !c.allies_of(me).is_empty() {
                 world_events.push(GuidedEvent::ForgedAlliance);
             }
+            if c.polities.get(me).is_some_and(|p| p.stats.subsidies_sent > 0.0) {
+                world_events.push(GuidedEvent::SentSubsidy);
+            }
             if c.war_target_of(me).is_some() {
                 world_events.push(GuidedEvent::SetWarTarget);
             }
@@ -1837,9 +1864,13 @@ impl App {
             }
             let combat_or_blockade = c.armies.iter().any(|a| a.owner == me && a.in_combat)
                 || c.fleets.iter().any(|f| f.owner == me && f.in_combat)
-                || c.cities
-                    .iter()
-                    .any(|ci| c.are_at_war(me, ci.owner) && ci.harbour.as_ref().is_some_and(|h| h.blockade > 0.05));
+                || c.cities.iter().any(|ci| {
+                    c.are_at_war(me, ci.owner)
+                        && (ci.siege_by == Some(me) || ci.harbour.as_ref().is_some_and(|h| h.blockade > 0.05))
+                })
+                || c.polities
+                    .get(me)
+                    .is_some_and(|p| p.stats.kills_k > 0.1 || p.stats.cities_captured > 0 || p.stats.ports_captured > 0);
             if combat_or_blockade {
                 world_events.push(GuidedEvent::EngagedOrBlockaded);
             }
@@ -1916,6 +1947,14 @@ impl App {
 
     fn active_spotlight(&self) -> Spotlight {
         if self.guided_tutorial.active && !self.is_observer() {
+            if self.tool != Tool::Command
+                && self
+                    .guided_tutorial
+                    .next_objective()
+                    .is_some_and(|o| o.event.needs_command_mode())
+            {
+                return Spotlight::Dock(1);
+            }
             self.guided_tutorial.active_spotlight()
         } else {
             Spotlight::None
@@ -1989,6 +2028,12 @@ impl App {
         let mut jump_to: Option<usize> = None;
         let mut toggle_collapse = false;
         let mut focus_beacon = false;
+        let mut exit_build_mode = false;
+        let stuck_in_build_mode = self.tool != Tool::Command
+            && self
+                .guided_tutorial
+                .next_objective()
+                .is_some_and(|o| o.event.needs_command_mode());
         let beacon = self.guided_beacon_coords();
 
         let area = egui::Area::new(egui::Id::new("guided_tutorial_panel"))
@@ -2118,6 +2163,26 @@ impl App {
                                 ui.add_space(2.0);
                                 ui.label(RichText::new(st.briefing).color(TEXT_BODY));
                             }
+                            if stuck_in_build_mode {
+                                ui.add_space(5.0);
+                                card_frame(BRASS_WASH, BRASS_BRIGHT, egui::Margin::symmetric(8.0, 5.0)).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "In {} mode — press Esc or 1 (Command) to select units again.",
+                                                self.tool.mode_title()
+                                            ))
+                                            .small()
+                                            .bold()
+                                            .color(TEXT_HEAD),
+                                        );
+                                        if ui.add(tinted_button("Command [1]", BRASS)).clicked() {
+                                            exit_build_mode = true;
+                                        }
+                                    });
+                                });
+                            }
                             ui.add_space(6.0);
                             well_frame(egui::Margin::symmetric(9.0, 7.0)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -2194,6 +2259,11 @@ impl App {
         if toggle_collapse {
             self.play_sfx(SfxCue::UiTab);
             self.guided_tutorial.collapsed = !self.guided_tutorial.collapsed;
+        }
+        if exit_build_mode {
+            self.play_sfx(SfxCue::UiClick);
+            self.tool = Tool::Command;
+            self.hud.road_from = None;
         }
         if focus_beacon {
             if let Some((la, lo, dist, _)) = beacon {
