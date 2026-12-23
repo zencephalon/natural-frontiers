@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod film;
 mod ledger_ui;
 mod settings_ui;
 mod start_ui;
@@ -788,6 +789,8 @@ struct App {
     skip_exit_autosave: bool,
     /// `NF_BENCH=<frames>` frame-time benchmark, when requested.
     bench: Option<bench::Bench>,
+    /// `NF_FILM=<shot.json>` scripted recording, when requested.
+    film: Option<film::Film>,
     /// The globe as laid out by this frame's UI, waiting to be drawn.
     globe_view: Option<GlobeView>,
     /// False in a `--safe-graphics` session, whatever the settings say.
@@ -1113,6 +1116,7 @@ impl App {
             gl_driver,
             skip_exit_autosave: false,
             bench: bench::Bench::from_env(),
+            film: film::Film::from_env(),
             globe_view: None,
             msaa_allowed: !safe_graphics_requested(),
         })
@@ -1946,7 +1950,7 @@ impl App {
     }
 
     fn paint_spotlight_rect(&self, painter: &egui::Painter, rect: Rect, rounding: f32) {
-        let pulse = 0.5 + 0.5 * (self.start.elapsed().as_secs_f32() * 4.5).sin();
+        let pulse = 0.5 + 0.5 * (self.anim_time() * 4.5).sin();
         let alpha = (135.0 + 115.0 * pulse) as u8;
         painter.rect_stroke(
             rect.expand(1.5),
@@ -2546,6 +2550,10 @@ impl App {
                 _ => None,
             })
         });
+        if let (Some(f), Some(img)) = (self.film.as_mut(), shot.as_ref()) {
+            f.push(img);
+            return;
+        }
         let Some(img) = shot else {
             if self
                 .pending_report
@@ -2630,6 +2638,9 @@ impl App {
 
     fn play_sfx(&mut self, cue: SfxCue) {
         let era = self.sfx_era();
+        if let Some(f) = self.film.as_mut() {
+            f.note("sfx", json!({ "cue": format!("{cue:?}"), "era": era, "gain": 1.0, "pan": 0.0 }));
+        }
         if let Some(sfx) = self.sfx.as_mut() {
             sfx.play(cue, era);
         }
@@ -2659,6 +2670,9 @@ impl App {
         let cue = if bp.is_naval { SfxCue::BattleNaval } else { SfxCue::Battle };
         let (gain, pan) = battle_sfx_mix(km, bp.lon - lon0, self.camera.distance);
         let era = self.sfx_era();
+        if let Some(f) = self.film.as_mut() {
+            f.note("sfx", json!({ "cue": format!("{cue:?}"), "era": era, "gain": gain, "pan": pan }));
+        }
         if let Some(sfx) = self.sfx.as_mut() {
             sfx.play_at(cue, era, gain, pan);
         }
@@ -2779,6 +2793,13 @@ impl App {
                 self.play_sfx(SfxCue::Dispatch);
             }
             self.sfx_prev_proposals = props;
+            let pulses = self.campaign.pulses.len();
+            if pulses > self.sfx_prev_pulses && !self.paused {
+                self.play_battle_sfx();
+            }
+            self.sfx_prev_pulses = pulses;
+        }
+        if self.film.is_some() && self.is_observer() {
             let pulses = self.campaign.pulses.len();
             if pulses > self.sfx_prev_pulses && !self.paused {
                 self.play_battle_sfx();
@@ -3583,6 +3604,10 @@ impl App {
             // Collect any completed async PBO readback before stepping the campaign (zero GPU stall).
             let mut got_fresh_snapshot = false;
             let _s = bench::scope("sim: readback");
+            // While filming, the readback asked for last frame always lands on this one.
+            if self.film.is_some() {
+                unsafe { glow::HasContext::finish(gl) };
+            }
             if gpu.sim.poll_readback(gl, &mut self.snapshot) {
                 got_fresh_snapshot = true;
                 self.campaign.on_snapshot(&self.snapshot);
@@ -3608,7 +3633,7 @@ impl App {
                     self.sim_clock.reset_remainder();
                     break;
                 }
-                if executed < ticks && sim_start.elapsed() >= SIM_TICK_FRAME_BUDGET {
+                if executed < ticks && self.film.is_none() && sim_start.elapsed() >= SIM_TICK_FRAME_BUDGET {
                     self.sim_clock.reset_remainder();
                     break;
                 }
@@ -5649,7 +5674,7 @@ impl App {
         if sieges.is_empty() && props.is_empty() && lanes.is_empty() && !over {
             return;
         }
-        let pulse = 0.5 + 0.5 * (self.start.elapsed().as_secs_f32() * 5.0).sin();
+        let pulse = 0.5 + 0.5 * (self.anim_time() * 5.0).sin();
         let pill = |ui: &mut egui::Ui, glyph: &str, text: String, bg: Color32, edge: Color32, tip: &str| {
             let resp = egui::Frame::none()
                 .fill(bg)
@@ -6781,7 +6806,7 @@ impl App {
         let ui_s = self.settings.ui_font_scale;
         let top_off = (self.top_bar_h() + 10.0).max(self.hud.tutorial_bottom);
         let w = (270.0 * (1.0 + (ui_s - 1.0) * 0.7)).clamp(260.0, 420.0);
-        let pulse = 0.5 + 0.5 * (self.start.elapsed().as_secs_f32() * 5.0).sin();
+        let pulse = 0.5 + 0.5 * (self.anim_time() * 5.0).sin();
         let mut jump: Option<(f32, f32, Option<Selection>)> = None;
         let mut dismiss: Option<u64> = None;
         let mut toggle_collapse = false;
@@ -6932,7 +6957,7 @@ impl App {
         if self.hud.threats.is_empty() || self.campaign.awaiting_capital {
             return;
         }
-        let t = self.start.elapsed().as_secs_f32();
+        let t = self.anim_time();
         for th in &self.hud.threats {
             let Some(p) = self.screen(th.lat, th.lon, rect) else { continue };
             let (col, speed) = match th.kind {
@@ -8593,7 +8618,7 @@ impl App {
                     show_borders: self.overlays.borders,
                     land_alpha: 0.72,
                     sea_overlay_alpha: if self.overlays.sea { 0.65 } else { 0.0 },
-                    time: self.start.elapsed().as_secs_f32(),
+                    time: self.anim_time(),
                     suez_open: p.suez_open,
                     panama_open: p.panama_open,
                     fog_enabled: self.campaign.fog_active(),
@@ -8604,15 +8629,23 @@ impl App {
 
                 let painter = ui.painter_at(rect);
                 let _s = bench::scope("ui: map markers");
-                let badges = self.layout_units(rect);
-                self.paint_markers(&painter, rect, &badges);
-                self.paint_overlays(&painter, rect, hover_pos, &badges);
+                let mut badges = self.layout_units(rect);
+                if let Some(f) = self.film.as_mut() {
+                    f.map_rect = rect;
+                    if f.shot.hide.iter().any(|h| h == "units") {
+                        badges.clear();
+                    }
+                }
+                if self.film.as_ref().map_or(true, |f| !f.shot.hide.iter().any(|h| h == "markers")) {
+                    self.paint_markers(&painter, rect, &badges);
+                    self.paint_overlays(&painter, rect, hover_pos, &badges);
+                }
                 drop(_s);
                 self.paint_mp_pings(&painter, rect);
                 // Crisp colored viewport border when in a non-Command tool mode so the active mode is unmistakable.
                 if !self.is_observer() && !self.campaign.awaiting_capital && self.tool != Tool::Command {
                     let accent = self.tool.accent();
-                    let pulse = 0.72 + 0.28 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
+                    let pulse = 0.72 + 0.28 * (self.anim_time() * 3.0).sin();
                     let col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (175.0 * pulse) as u8);
                     painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(3.0_f32, col));
                 }
@@ -8789,7 +8822,7 @@ impl App {
     fn paint_markers(&self, painter: &egui::Painter, rect: Rect, badges: &[UnitBadge]) {
         let c = &self.campaign;
         let zoomed = self.camera.distance < 1.9;
-        let t_anim = self.start.elapsed().as_secs_f32();
+        let t_anim = self.anim_time();
         let map_s = self.settings.map_font_scale;
         let badge_s = (1.0 + (map_s - 1.0) * 0.55).clamp(0.85, 1.35);
         let supply_rim = |s: &SupplyStatus| match s {
@@ -9980,7 +10013,9 @@ impl App {
                 tips.insert(1, MapTip::Rule);
             }
         }
-        paint_map_tip(painter, pos, rect, ui_s, &tips);
+        if !self.film.as_ref().is_some_and(|f| f.shot.hide.iter().any(|h| h == "tips")) {
+            paint_map_tip(painter, pos, rect, ui_s, &tips);
+        }
     }
 }
 
@@ -10455,14 +10490,17 @@ impl App {
                 self.ribbons_dirty = true;
             }
         }
+        let panels = self.film.as_ref().map_or(true, |f| f.shot.hud);
         let _s = bench::scope("ui: top bar");
-        self.top_bar(ctx);
+        if panels {
+            self.top_bar(ctx);
+        }
         drop(_s);
         let _s = bench::scope("ui: central (all)");
         self.central(ctx);
         drop(_s);
         let _s = bench::scope("ui: panels");
-        if !self.hud.summary.open {
+        if panels && !self.hud.summary.open {
             self.guided_tutorial_panel(ctx);
             self.supremacy_banner(ctx);
             self.outliner_panel(ctx);
@@ -10475,7 +10513,9 @@ impl App {
             self.tech_window(ctx);
             self.treaty_window(ctx);
         }
-        self.campaign_banners(ctx);
+        if panels {
+            self.campaign_banners(ctx);
+        }
         self.tutorial_card(ctx);
         self.mp_roster_window(ctx);
         self.mp_chat_window(ctx);
@@ -10493,7 +10533,7 @@ impl App {
         }
         self.telemetry_frame();
         self.autoshot(ctx);
-        if self.bench.is_some() {
+        if self.bench.is_some() || self.film.is_some() {
             ctx.request_repaint();
         } else if (self.paused || self.campaign.awaiting_capital || self.campaign.game_over.is_some()) && self.bloom_left == 0 {
             // Keep lane pulses and sea sheen animating, at a gentler rate.
@@ -10504,7 +10544,163 @@ impl App {
     }
 }
 
+impl App {
+    /// Steady seconds for pulses and shimmer; follows the shot while filming.
+    pub(crate) fn anim_time(&self) -> f32 {
+        self.film.as_ref().map_or_else(|| self.start.elapsed().as_secs_f32(), |f| f.clock() as f32)
+    }
+
+    /// Let influence spread from an empty map over a stopped campaign, as a shot asks.
+    fn film_bloom(&mut self, gl: &glow::Context) {
+        let Some(f) = self.film.as_ref().filter(|f| f.phase == film::Phase::Rolling && !f.shot.bloom.is_empty()) else { return };
+        let gpu = &mut *self.gpu.lock().unwrap();
+        if f.frame == 0 {
+            let (land, sea) = self.campaign.build_gpu_sources();
+            gpu.sim.reset(gl);
+            gpu.sim.set_infra(gl, &self.campaign.road_grid);
+            gpu.sim.set_sources(gl, &land, &sea);
+        }
+        let days = film::ramp(&f.shot.bloom, f.t()).unwrap_or(0.0) * f.dt();
+        if days > 0.0 {
+            let n = (days / self.campaign.max_gpu_substep_days().min(0.25)).ceil().max(1.0) as u32;
+            gpu.sim.step(gl, &self.campaign.gpu_sim_params(days / n as f32), n);
+        }
+    }
+
+    /// Set up the coming frame of an `NF_FILM` shot: clock, camera and scripted input.
+    fn film_input(&mut self, raw: &mut egui::RawInput) {
+        let Some(mut f) = self.film.take() else { return };
+        let rolling = f.advance(!self.needs_warmup && self.bloom_left == 0);
+        if rolling {
+            f.last_seq = self.campaign.log_seq();
+            f.last_save = self.campaign.sim_days;
+        }
+        // Passing notices would date the shot, and some carry timings meant for developers.
+        self.toast = None;
+        if f.phase == film::Phase::Settle {
+            self.settings.pause_on_siege = false;
+            self.settings.pause_on_invasion = false;
+            self.settings.autosave_on_exit = false;
+            let shown = |layer: &str| !f.shot.hide.iter().any(|h| h == layer);
+            self.overlays.lanes = shown("lanes");
+            self.overlays.roads = shown("roads");
+            self.settings.show_realm_names = shown("names");
+            self.hud.outliner_open = shown("forces");
+            self.hud.ticker_open = shown("events");
+            if let Some(size) = f.shot.map_text {
+                self.settings.map_font_scale = size;
+                self.settings.sanitize();
+            }
+        }
+        if let Some((lat, lon, dist)) = f.camera() {
+            self.camera.lat = lat.to_radians().clamp(-1.48, 1.48);
+            self.camera.lon = (lon.to_radians() + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            self.camera.distance = dist.clamp(1.0 + natural_frontiers::continuum_globe::MIN_CAMERA_ALT, 3.8);
+            self.hud.camera_target = None;
+            self.hud.camera_dist_target = None;
+        }
+        if let Some(s) = f.speed() {
+            self.paused = s <= 0.01 || f.phase == film::Phase::Settle;
+            if s > 0.01 {
+                self.speed = s;
+            }
+            // Ramps are the editor's, not the player's: no clock ticks.
+            self.prev_speed = self.speed;
+            self.prev_paused = self.paused;
+        } else if f.phase == film::Phase::Settle {
+            self.paused = true;
+        }
+        f.clean_input(raw);
+        let realm = |c: &Campaign, name: &str| {
+            let id = c.polities.iter().position(|p| p.name.eq_ignore_ascii_case(name));
+            id.unwrap_or_else(|| panic!("NF_FILM: no realm called {name}"))
+        };
+        while let Some(act) = f.due() {
+            match act {
+                film::Act::Point { lat, lon, over } => match self.screen(lat.to_radians(), lon.to_radians(), f.map_rect) {
+                    Some(p) => f.glide_to(p, over),
+                    None => eprintln!("NF_FILM: {lat},{lon} is off screen at {:.2}s", f.t()),
+                },
+                film::Act::PointAt { x, y, over } => f.glide_to(egui::pos2(x, y), over),
+                film::Act::PointUnit { lat, lon, fleet, over } => {
+                    let me = self.player();
+                    let want = self.screen(lat.to_radians(), lon.to_radians(), f.map_rect);
+                    let kind = if fleet { UnitKind::Fleet } else { UnitKind::Army };
+                    let badges = self.layout_units(f.map_rect);
+                    let best = want.and_then(|w| {
+                        let mine = badges.iter().filter(|b| b.owner == me && b.kind == kind);
+                        mine.min_by(|a, b| a.pos.distance(w).total_cmp(&b.pos.distance(w)))
+                    });
+                    match best {
+                        Some(b) => f.glide_to(b.pos, over),
+                        None => eprintln!("NF_FILM: no such unit in view at {:.2}s", f.t()),
+                    }
+                }
+                film::Act::Click => f.press(raw, egui::PointerButton::Primary),
+                film::Act::RightClick => f.press(raw, egui::PointerButton::Secondary),
+                film::Act::Key { key } => match egui::Key::from_name(&key) {
+                    Some(key) => {
+                        for pressed in [true, false] {
+                            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+                        }
+                    }
+                    None => eprintln!("NF_FILM: no key called {key}"),
+                },
+                film::Act::HidePointer => f.pointer = None,
+                film::Act::Lead { realm: name } => {
+                    let (speed, pid) = (self.speed, realm(&self.campaign, &name));
+                    self.take_command_of(pid);
+                    self.speed = speed;
+                    self.toast = None;
+                }
+                film::Act::War { a, b } => {
+                    let (a, b) = (realm(&self.campaign, &a), realm(&self.campaign, &b));
+                    if let Err(e) = self.campaign.declare_war(a, b) {
+                        eprintln!("NF_FILM war: {e}");
+                    }
+                }
+                film::Act::Save { path } => {
+                    if let Err(e) = telemetry::save_game(&path, &self.save_state(), Some(&self.snapshot)) {
+                        eprintln!("NF_FILM save: {e}");
+                    }
+                }
+            }
+        }
+        self.film = Some(f);
+    }
+
+    /// After the interface is laid out: log news, draw the pointer, ask for the picture.
+    fn film_frame(&mut self, ctx: &egui::Context) {
+        let Some(mut f) = self.film.take() else { return };
+        for e in self.campaign.log_since(f.last_seq) {
+            f.note("news", json!({ "day": e.day, "text": e.text }));
+        }
+        f.last_seq = self.campaign.log_seq();
+        if f.shot.save_every.is_some_and(|d| f.phase == film::Phase::Rolling && self.campaign.sim_days - f.last_save >= d) {
+            f.last_save = self.campaign.sim_days;
+            let path = f.shot.out.with_file_name(format!("{}_d{:04.0}.json", f.shot.out.file_stem().unwrap_or_default().to_string_lossy(), f.last_save));
+            f.note("save", json!({ "path": path.display().to_string() }));
+            if let Err(e) = telemetry::save_game(&path, &self.save_state(), Some(&self.snapshot)) {
+                eprintln!("NF_FILM save: {e}");
+            }
+        }
+        f.paint_pointer(ctx);
+        if f.wants_frame() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        if f.phase == film::Phase::Wrapping && f.frame as f32 * f.dt() >= f.shot.seconds + 0.1 {
+            f.finish();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.film = Some(f);
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.film_input(raw_input);
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved_campaign() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -10518,6 +10714,10 @@ impl eframe::App for App {
         if self.bench_frame(ctx) {
             real_dt = bench::FRAME_DT;
         }
+        if let Some(f) = self.film.as_ref() {
+            // Hold the clock until the map has settled.
+            real_dt = if f.phase == film::Phase::Settle { 1e-6 } else { f.dt() };
+        }
         let _frame = bench::scope("update (all)");
         self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
         self.sync_theme_if_needed(ctx);
@@ -10528,7 +10728,11 @@ impl eframe::App for App {
             self.gpu_frame(&gl, real_dt);
             self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
         }
+        if let Some(gl) = frame.gl() {
+            self.film_bloom(gl);
+        }
         self.ui_frame(ctx, real_dt);
+        self.film_frame(ctx);
         if let (Some(gl), Some(view)) = (frame.gl(), self.globe_view.take()) {
             let _s = bench::scope("gl: globe render");
             let gpu = &mut *self.gpu.lock().unwrap();
@@ -10960,7 +11164,7 @@ fn main() -> eframe::Result<()> {
         depth_buffer: 0,
         multisampling: 0,
         renderer: eframe::Renderer::Glow,
-        vsync: bench::requested().is_none(),
+        vsync: bench::requested().is_none() && !film::requested(),
         ..Default::default()
     };
     let res = eframe::run_native(

@@ -44,7 +44,7 @@ pub fn gl_boot_sentinel_clear_in(dir: &Path) {
 /// blocking modal OS dialogs must never be shown.
 pub fn is_automated_run() -> bool {
     let on = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
-    on("NF_SCREENSHOT") || on("NF_AUTO_REPORT") || on("NF_HEADLESS") || on("NF_BENCH")
+    on("NF_SCREENSHOT") || on("NF_AUTO_REPORT") || on("NF_HEADLESS") || on("NF_BENCH") || on("NF_FILM")
 }
 
 /// Append a timestamped diagnostic entry to `<user_data_dir>/logs/crash.log`

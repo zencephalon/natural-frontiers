@@ -551,7 +551,7 @@ impl App {
                 show_borders: false,
                 land_alpha: 0.78,
                 sea_overlay_alpha: 0.50,
-                time: self.start.elapsed().as_secs_f32(),
+                time: self.anim_time(),
                 suez_open: p.suez_open,
                 panama_open: p.panama_open,
                 fog_enabled: false,
@@ -595,7 +595,7 @@ impl App {
             return;
         }
         let selected = (!self.start_menu.observer).then_some(self.start_menu.nation_idx);
-        let t_anim = self.start.elapsed().as_secs_f32();
+        let t_anim = self.anim_time();
         let c = &self.campaign;
         for ci in c.cities.iter().filter(|ci| !ci.is_capital) {
             let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
