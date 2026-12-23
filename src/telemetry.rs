@@ -21,6 +21,7 @@
 use crate::campaign::Campaign;
 use crate::continuum::Era;
 use crate::gpu_sim::FieldSnapshot;
+use crate::paths;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -35,6 +36,8 @@ pub const SAVE_VERSION: u32 = 1;
 pub const RECENT_EVENTS_CAP: usize = 150;
 pub const RUNS_DIR: &str = "runs";
 pub const SAVES_DIR: &str = "saves";
+/// Number of rolling autosave slots retained (`autosave_1.json`..`autosave_3.json`).
+pub const AUTOSAVE_SLOTS: usize = 3;
 
 // ---------------------------------------------------------------------------
 // SaveState
@@ -121,14 +124,84 @@ pub fn slug(s: &str) -> String {
     }
 }
 
-/// `saves/<YYYYMMDD_HHMMSS>_<theater>_d<day>.json`
+/// `<user_data_dir>/saves/<YYYYMMDD_HHMMSS>_<theater>_d<day>.json`
 pub fn default_save_path(theater: &str, sim_day: f64) -> PathBuf {
-    Path::new(SAVES_DIR).join(format!(
+    paths::saves_dir().join(format!(
         "{}_{}_d{:04}.json",
         utc_stamp(unix_now()),
         slug(theater),
         sim_day.max(0.0).floor() as u64
     ))
+}
+
+/// Path to rolling autosave slot `1..=AUTOSAVE_SLOTS` inside `saves_dir`.
+pub fn autosave_path_in(saves_dir: &Path, slot: usize) -> PathBuf {
+    saves_dir.join(format!("autosave_{slot}.json"))
+}
+
+/// `true` for rolling autosave files (`autosave_1.json`, `autosave_2.json`, ...).
+pub fn is_autosave(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    stem.strip_prefix("autosave_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Rotate `autosave_1..N` and atomically write the latest campaign + `.field`
+/// snapshot into `autosave_1.json` inside `<user_data_dir>/saves/`.
+pub fn write_rolling_autosave(state: &SaveState, snap: Option<&FieldSnapshot>) -> Result<PathBuf, String> {
+    write_rolling_autosave_in(&paths::saves_dir(), state, snap)
+}
+
+/// [`write_rolling_autosave`] targeting an explicit saves directory (for tests).
+pub fn write_rolling_autosave_in(
+    saves_dir: &Path,
+    state: &SaveState,
+    snap: Option<&FieldSnapshot>,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(saves_dir).map_err(|e| format!("create {}: {e}", saves_dir.display()))?;
+    for slot in (1..AUTOSAVE_SLOTS).rev() {
+        let src_json = autosave_path_in(saves_dir, slot);
+        let dst_json = autosave_path_in(saves_dir, slot + 1);
+        let src_field = sidecar_path(&src_json);
+        let dst_field = sidecar_path(&dst_json);
+        if src_json.exists() {
+            fs::rename(&src_json, &dst_json)
+                .map_err(|e| format!("rotate {} -> {}: {e}", src_json.display(), dst_json.display()))?;
+            if src_field.exists() {
+                let _ = fs::rename(&src_field, &dst_field);
+            } else {
+                let _ = fs::remove_file(&dst_field);
+            }
+        }
+    }
+    let newest = autosave_path_in(saves_dir, 1);
+    save_game(&newest, state, snap)?;
+    Ok(newest)
+}
+
+/// Create a standalone bug-report folder under `<user_data_dir>/reports/`
+/// (`<YYYYMMDD_HHMMSS>_day_<XXXX>/`) without requiring a live `runs/` session
+/// or filesystem symlinks.
+pub fn create_standalone_report_dir(sim_day: f32) -> Result<PathBuf, String> {
+    create_standalone_report_dir_in(&paths::reports_dir(), sim_day)
+}
+
+/// [`create_standalone_report_dir`] targeting an explicit reports root.
+pub fn create_standalone_report_dir_in(root: &Path, sim_day: f32) -> Result<PathBuf, String> {
+    fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    let day = sim_day.max(0.0).floor() as u64;
+    let base = format!("{}_day_{day:04}", utc_stamp(unix_now()));
+    let mut name = base.clone();
+    let mut seq = 2u32;
+    while root.join(&name).exists() {
+        name = format!("{base}_{seq:02}");
+        seq += 1;
+    }
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 /// The `.field` sidecar next to a `.json` save (`state.json` -> `state.field`).
@@ -202,14 +275,43 @@ pub fn load_game(path: &Path) -> Result<(SaveState, Option<FieldSnapshot>), Stri
     Ok((state, snap))
 }
 
-/// Saves in `saves/*.json` and bug-report repros in
-/// `runs/latest/reports/*/state.json`, newest first.
+/// Saves and autosaves in `<user_data_dir>/saves/*.json`, standalone reports in
+/// `<user_data_dir>/reports/*/state.json`, and opt-in session reports in
+/// `<user_data_dir>/runs/latest/reports/*/state.json`, newest first.
 pub fn list_saves() -> Vec<PathBuf> {
-    list_saves_in(Path::new(SAVES_DIR), &Path::new(RUNS_DIR).join("latest"))
+    let saves = paths::saves_dir();
+    let reports = paths::reports_dir();
+    let latest_session = resolve_latest_run_dir(&paths::runs_dir());
+    list_saves_in_roots(&saves, &reports, latest_session.as_deref())
+}
+
+/// Resolve the newest session directory under `runs_dir` across Unix (`latest`
+/// symlink) and Windows (`LATEST` text pointer).
+fn resolve_latest_run_dir(runs_dir: &Path) -> Option<PathBuf> {
+    let link = runs_dir.join("latest");
+    if link.is_dir() {
+        return Some(link);
+    }
+    if let Ok(name) = fs::read_to_string(runs_dir.join("LATEST")) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let dir = runs_dir.join(trimmed);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    None
 }
 
 /// [`list_saves`] with explicit roots (`session_dir` holds `reports/`).
 pub fn list_saves_in(saves_dir: &Path, session_dir: &Path) -> Vec<PathBuf> {
+    list_saves_in_roots(saves_dir, &PathBuf::new(), Some(session_dir))
+}
+
+/// List saves from `saves_dir`, standalone reports from `reports_dir`, and
+/// optional session reports from `session_dir/reports`, newest first.
+pub fn list_saves_in_roots(saves_dir: &Path, reports_dir: &Path, session_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
     if let Ok(rd) = fs::read_dir(saves_dir) {
@@ -224,13 +326,22 @@ pub fn list_saves_in(saves_dir: &Path, session_dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    if let Ok(rd) = fs::read_dir(session_dir.join("reports")) {
-        for e in rd.flatten() {
-            let p = e.path().join("state.json");
-            if p.is_file() {
-                found.push((mtime(&p), p));
+    let mut collect_reports = |dir: &Path| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path().join("state.json");
+                if p.is_file() {
+                    found.push((mtime(&p), p));
+                }
             }
         }
+    };
+    collect_reports(reports_dir);
+    if let Some(sess) = session_dir {
+        collect_reports(&sess.join("reports"));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     found.into_iter().map(|(_, p)| p).collect()
@@ -246,11 +357,18 @@ pub fn is_report_state(path: &Path) -> bool {
             .is_some_and(|n| n == "reports")
 }
 
-/// Menu label: `[Save] 20261207_..._d0123` or `[Report] day_0123_01`.
+/// Menu label: `[Autosave] Slot 1`, `[Save] 20261207_..._d0123`, or `[Report] day_0123_01`.
 pub fn save_label(path: &Path) -> String {
     if is_report_state(path) {
         let dir = path.parent().and_then(|d| d.file_name()).map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         format!("[Report] {dir}")
+    } else if is_autosave(path) {
+        let slot = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("autosave_"))
+            .unwrap_or("1");
+        format!("[Autosave] Slot {slot}")
     } else {
         let stem = path.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         format!("[Save] {stem}")
@@ -416,9 +534,9 @@ impl Drop for SessionRecorder {
 }
 
 impl SessionRecorder {
-    /// Start a session under `runs/`.
+    /// Start a session under `<user_data_dir>/runs/`.
     pub fn start(theater: &str) -> Result<Self, String> {
-        Self::start_in(Path::new(RUNS_DIR), theater)
+        Self::start_in(&paths::runs_dir(), theater)
     }
 
     /// Start a session under `root`, pointing `root/latest` at it.
@@ -651,10 +769,10 @@ impl SessionRecorder {
         }
     }
 
-    /// `dir` as seen through `runs/latest` (for HUD toasts).
+    /// `dir` as seen through `runs/latest` (or the session dir itself on platforms without symlinks).
     pub fn display_path(&self, dir: &Path) -> String {
         match dir.strip_prefix(&self.dir) {
-            Ok(rel) => self.root.join("latest").join(rel).display().to_string(),
+            Ok(rel) => self.latest_dir().join(rel).display().to_string(),
             Err(_) => dir.display().to_string(),
         }
     }
@@ -1080,5 +1198,46 @@ mod tests {
         rec.flush_live_writer();
         let (loaded, _) = load_game(&rec.dir().join("state.json")).unwrap();
         assert_eq!(loaded.campaign.sim_days, 25.0);
+    }
+
+    #[test]
+    fn rolling_autosaves_rotate_slots_and_sidecars() {
+        let tmp = TempDir::new("autosave");
+        let saves = tmp.0.join("saves");
+        let mut snap = FieldSnapshot::new();
+        for day in [30.0_f64, 60.0, 90.0, 120.0] {
+            let mut st = live_state();
+            st.campaign.sim_days = day;
+            snap.sim_days = day;
+            let p = write_rolling_autosave_in(&saves, &st, Some(&snap)).unwrap();
+            assert_eq!(p, autosave_path_in(&saves, 1));
+            assert!(is_autosave(&p));
+            assert_eq!(save_label(&p), "[Autosave] Slot 1");
+        }
+        // Only AUTOSAVE_SLOTS (3) slots exist, ordered newest (120) -> oldest (60).
+        assert!(!autosave_path_in(&saves, AUTOSAVE_SLOTS + 1).exists());
+        let (s1, f1) = load_game(&autosave_path_in(&saves, 1)).unwrap();
+        let (s2, f2) = load_game(&autosave_path_in(&saves, 2)).unwrap();
+        let (s3, f3) = load_game(&autosave_path_in(&saves, 3)).unwrap();
+        assert_eq!(s1.campaign.sim_days, 120.0);
+        assert_eq!(s2.campaign.sim_days, 90.0);
+        assert_eq!(s3.campaign.sim_days, 60.0);
+        assert_eq!(f1.unwrap().sim_days, 120.0);
+        assert_eq!(f2.unwrap().sim_days, 90.0);
+        assert_eq!(f3.unwrap().sim_days, 60.0);
+    }
+
+    #[test]
+    fn standalone_reports_appear_in_save_listing_without_runs_symlink() {
+        let tmp = TempDir::new("standalone_rep");
+        let saves = tmp.0.join("saves");
+        let reports = tmp.0.join("reports");
+        let rep_dir = create_standalone_report_dir_in(&reports, 42.0).unwrap();
+        let st = live_state();
+        write_report_files(&rep_dir, &st, &FieldSnapshot::new(), &[], "summary").unwrap();
+        let listed = list_saves_in_roots(&saves, &reports, None);
+        assert_eq!(listed.len(), 1);
+        assert!(is_report_state(&listed[0]));
+        assert!(save_label(&listed[0]).starts_with("[Report] "));
     }
 }

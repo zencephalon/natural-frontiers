@@ -9,8 +9,10 @@
 //! * [`alerts`]: player-facing danger alerts (invasions, sieges, losses, wars) and the threat board.
 //! * [`campaign`]: cities, ports, shipping lanes, armies, fleets, economy and AI.
 //! * [`music`]: the adaptive orchestral score (mood director + crossfading playback).
-//! * [`settings`]: persistent user settings (font sizes, UI scale, audio, map/HUD defaults).
-//! * [`telemetry`]: session logs (`runs/`), save / load (`saves/`) and bug-report bundles.
+//! * [`paths`]: executable-relative asset lookup and OS per-user data directories.
+//! * [`platform`]: crash log rotation, panic hook, and native OS error dialogs.
+//! * [`settings`]: persistent user settings (font sizes, UI scale, display, autosave, audio, map/HUD defaults).
+//! * [`telemetry`]: opt-in session logs (`runs/`), save / load / autosaves (`saves/`) and bug-report bundles.
 
 pub mod alerts;
 pub mod campaign;
@@ -21,6 +23,8 @@ pub mod gpu_sim;
 pub mod music;
 pub mod net;
 pub mod pathfind;
+pub mod paths;
+pub mod platform;
 pub mod settings;
 pub mod summary;
 pub mod tech;

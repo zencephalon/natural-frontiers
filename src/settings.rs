@@ -1,10 +1,41 @@
-//! Persistent user settings (`saves/settings.json`): typography, display scale,
-//! audio preferences, and default map / HUD toggles.
+//! Persistent user settings (`<user_data_dir>/saves/settings.json`): typography,
+//! display mode & scale, autosaves, audio preferences, and default map / HUD toggles.
 
-use crate::telemetry;
+use crate::paths;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Window presentation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayMode {
+    #[default]
+    Windowed,
+    Fullscreen,
+}
+
+impl DisplayMode {
+    pub const ALL: [DisplayMode; 2] = [DisplayMode::Windowed, DisplayMode::Fullscreen];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayMode::Windowed => "Windowed",
+            DisplayMode::Fullscreen => "Fullscreen",
+        }
+    }
+
+    pub fn is_fullscreen(self) -> bool {
+        matches!(self, DisplayMode::Fullscreen)
+    }
+}
+
+/// Quick-pick autosave cadence options (in simulated days; `0` disables periodic autosaves).
+pub const AUTOSAVE_PRESETS: &[(&str, u32)] = &[
+    ("Off", 0),
+    ("30 days", 30),
+    ("60 days", 60),
+    ("120 days", 120),
+];
 
 /// Settings filename inside `saves/`.
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -57,10 +88,12 @@ impl TextStyleSizes {
     }
 }
 
-/// User-configurable preferences persisted to `saves/settings.json`.
+/// User-configurable preferences persisted to `<user_data_dir>/saves/settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Windowed or borderless fullscreen presentation.
+    pub display_mode: DisplayMode,
     /// Multiplier for HUD, menus, modals, and Start Screen text (`0.80..=1.60`).
     pub ui_font_scale: f32,
     /// Multiplier for globe labels (cities, ports, world places, unit badges) (`0.75..=1.75`).
@@ -71,6 +104,12 @@ pub struct Settings {
     pub music_volume: f32,
     /// Mute the orchestral score.
     pub music_muted: bool,
+    /// Periodic rolling autosave cadence in simulated days (`0` = off).
+    pub autosave_days: u32,
+    /// Write an autosave when quitting or leaving an active campaign.
+    pub autosave_on_exit: bool,
+    /// Opt-in continuous session event logs (`runs/`). Off by default in release builds.
+    pub session_telemetry: bool,
     /// Map overlays.
     pub show_sea_overlay: bool,
     pub show_shipping_lanes: bool,
@@ -95,11 +134,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            display_mode: DisplayMode::Windowed,
             ui_font_scale: 1.0,
             map_font_scale: 1.0,
             ui_scale: 1.0,
             music_volume: 0.7,
             music_muted: false,
+            autosave_days: 60,
+            autosave_on_exit: true,
+            session_telemetry: false,
             show_sea_overlay: true,
             show_shipping_lanes: true,
             show_roads: true,
@@ -124,6 +167,9 @@ impl Settings {
         self.map_font_scale = clamp_finite(self.map_font_scale, MAP_FONT_MIN, MAP_FONT_MAX, 1.0);
         self.ui_scale = clamp_finite(self.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX, 1.0);
         self.music_volume = clamp_finite(self.music_volume, 0.0, 1.0, 0.7);
+        if self.autosave_days > 0 {
+            self.autosave_days = self.autosave_days.clamp(5, 365);
+        }
     }
 
     /// Scale an explicit HUD / modal font size in logical points.
@@ -158,14 +204,14 @@ impl Settings {
         self.ui_scale = 1.0;
     }
 
-    /// Load `saves/settings.json`, migrating `saves/audio.json` if needed.
+    /// Load `<user_data_dir>/saves/settings.json`, migrating `audio.json` if needed.
     pub fn load() -> Self {
-        Self::load_from_dir(Path::new(telemetry::SAVES_DIR))
+        Self::load_from_dir(&paths::saves_dir())
     }
 
-    /// Save to `saves/settings.json`.
+    /// Save to `<user_data_dir>/saves/settings.json`.
     pub fn save(&self) -> Result<PathBuf, String> {
-        self.save_to_dir(Path::new(telemetry::SAVES_DIR))
+        self.save_to_dir(&paths::saves_dir())
     }
 
     /// Load from an explicit directory (for tests and custom roots).

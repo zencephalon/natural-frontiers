@@ -113,12 +113,15 @@ pub(super) fn nation_row(ui: &mut egui::Ui, n: &NationPreview, on: bool, taken: 
     resp.on_hover_text(format!("{}, capital {}\n{}", n.name, n.capital, forces_text(n))).clicked() && free
 }
 
-/// One saved campaign: manual saves and bug-report snapshots look different.
+/// One saved campaign: autosaves, manual saves and bug-report snapshots look different.
 pub(super) fn save_row(ui: &mut egui::Ui, path: &Path) -> bool {
     let label = telemetry::save_label(path);
-    let (glyph, tint, name) = match label.strip_prefix("[Report] ") {
-        Some(rest) => (icon::BUG, TEXT_DIM, rest),
-        None => (icon::FLOPPY_DISK, BRASS, label.trim_start_matches("[Save] ")),
+    let (glyph, tint, name) = if let Some(rest) = label.strip_prefix("[Report] ") {
+        (icon::BUG, TEXT_DIM, rest)
+    } else if let Some(rest) = label.strip_prefix("[Autosave] ") {
+        (icon::CLOCK, SEA, rest)
+    } else {
+        (icon::FLOPPY_DISK, BRASS, label.trim_start_matches("[Save] "))
     };
     let row = ListRow { glyph, tint, name, ..Default::default() };
     row.show(ui).on_hover_text(path.display().to_string()).clicked()
@@ -140,6 +143,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Natural Frontiers").font(font_display(27.0 * s)).color(TEXT_HEAD));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, icon::SIGN_OUT, "Quit to desktop").clicked() {
+                        self.request_leave(ctx, LeaveAction::Quit);
+                    }
                     let key = if cfg!(target_os = "macos") { "Cmd ," } else { "Ctrl ," };
                     if icon_button(ui, icon::GEAR, &format!("Settings ({key})")).clicked() {
                         self.hud.settings_open = !self.hud.settings_open;

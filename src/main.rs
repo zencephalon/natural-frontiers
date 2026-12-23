@@ -4,6 +4,8 @@
 //! fluid with a few PDE substeps, read the fields back at ~4 Hz for supply /
 //! lanes / economy, and paint the globe plus 2D unit markers with egui.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod ledger_ui;
 mod settings_ui;
 mod start_ui;
@@ -43,8 +45,11 @@ use natural_frontiers::net::protocol::{
 use natural_frontiers::net::transport::{
     is_iroh_target, short_join_info, HostEndpoint, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT,
 };
+use natural_frontiers::paths;
+use natural_frontiers::platform;
 use natural_frontiers::settings::{
-    Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
+    DisplayMode, Settings, AUTOSAVE_PRESETS, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN,
+    UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
 };
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
@@ -396,6 +401,7 @@ enum MenuSection {
 #[derive(Default)]
 struct MenuActs {
     open_scenarios: bool,
+    quit_app: bool,
     restart_same: bool,
     load_path: Option<PathBuf>,
     start_theater: Option<&'static str>,
@@ -405,6 +411,13 @@ struct MenuActs {
     do_resign: bool,
     do_enter_observer: bool,
     do_take_command: Option<usize>,
+}
+
+/// Destination waiting on the unsaved-progress confirmation dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaveAction {
+    StartScreen,
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -726,11 +739,23 @@ struct App {
     auto_report: Option<(f32, bool)>,
     /// Adaptive orchestral score; `None` without assets / audio device or with `NF_MUSIC=0`.
     music: Option<MusicPlayer>,
-    /// Persistent user settings (`saves/settings.json`).
+    /// Persistent user settings (`<user_data_dir>/saves/settings.json`).
     settings: Settings,
-    /// Last applied typography / UI scale so theme updates fire only when changed.
+    /// Last applied typography / UI scale / display mode so viewport updates fire only when changed.
     applied_ui_font_scale: f32,
     applied_ui_scale: f32,
+    applied_display_mode: DisplayMode,
+    /// Sim day of the last manual or rolling autosave (used for cadence & unsaved-progress prompt).
+    last_autosave_day: f64,
+    last_saved_day: f64,
+    /// In-flight background rolling autosave writer (joined before starting another or on exit).
+    autosave_worker: Option<std::thread::JoinHandle<()>>,
+    /// Pending confirmation modal when leaving an active campaign with unsaved progress.
+    pending_leave: Option<LeaveAction>,
+    /// Set true once a quit action has been confirmed so the OS close handler lets the window close.
+    allow_close: bool,
+    /// Set true when the player explicitly chose "Quit without saving".
+    skip_exit_autosave: bool,
 }
 
 /// Most alert toasts shown at once in the war room.
@@ -959,6 +984,8 @@ impl App {
         let music = start_music(settings.music_volume, settings.music_muted);
         let applied_ui_font_scale = settings.ui_font_scale;
         let applied_ui_scale = settings.ui_scale;
+        let applied_display_mode = settings.display_mode;
+        let telemetry_enabled = resolve_telemetry_enabled(&settings);
         Ok(Self {
             world,
             gpu: Arc::new(Mutex::new(Gpu { sim, globe })),
@@ -1009,7 +1036,7 @@ impl App {
                 (PathBuf::from(p), after, false)
             }),
             recorder: None,
-            telemetry_enabled: std::env::var("NF_NO_TELEMETRY").map_or(true, |v| v.is_empty() || v == "0"),
+            telemetry_enabled,
             last_state_day: 0.0,
             last_state_write: Instant::now(),
             prev_paused: true,
@@ -1025,6 +1052,13 @@ impl App {
             settings,
             applied_ui_font_scale,
             applied_ui_scale,
+            applied_display_mode,
+            last_autosave_day: 0.0,
+            last_saved_day: 0.0,
+            autosave_worker: None,
+            pending_leave: None,
+            allow_close: false,
+            skip_exit_autosave: false,
         })
         .map(|mut app: Self| {
             let force_start_screen = std::env::var("NF_START_SCREEN").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -1337,6 +1371,7 @@ impl App {
         let state = self.save_state();
         match telemetry::save_game(&path, &state, Some(&self.snapshot)) {
             Ok(()) => {
+                self.last_saved_day = self.campaign.sim_days;
                 self.log_event("save", json!({ "path": path.display().to_string() }));
                 self.set_toast(format!("Saved: {}", path.display()), true);
             }
@@ -1344,6 +1379,143 @@ impl App {
                 self.log_event("save_failed", json!({ "path": path.display().to_string(), "error": e }));
                 self.set_toast(format!("Save failed: {e}"), false);
             }
+        }
+    }
+
+    fn flush_autosave_worker(&mut self) {
+        if let Some(h) = self.autosave_worker.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Synchronous rolling autosave (`autosave_1..3.json` + `.field`) used on
+    /// exit or explicit "Save & Quit".
+    fn autosave_now(&mut self) -> Result<PathBuf, String> {
+        self.flush_autosave_worker();
+        let state = self.save_state();
+        let res = telemetry::write_rolling_autosave(&state, Some(&self.snapshot));
+        if let Ok(ref path) = res {
+            self.last_autosave_day = self.campaign.sim_days;
+            self.last_saved_day = self.campaign.sim_days;
+            self.log_event("autosave", json!({ "path": path.display().to_string() }));
+        }
+        res
+    }
+
+    /// Non-blocking periodic rolling autosave so gameplay never hitches.
+    fn autosave_async(&mut self) {
+        if let Some(h) = self.autosave_worker.as_ref() {
+            if !h.is_finished() {
+                return;
+            }
+            self.flush_autosave_worker();
+        }
+        let state = self.save_state();
+        let snap = self.snapshot.clone();
+        self.last_autosave_day = self.campaign.sim_days;
+        self.last_saved_day = self.campaign.sim_days;
+        match std::thread::Builder::new().name("nf-autosave".into()).spawn(move || {
+            if let Err(e) = telemetry::write_rolling_autosave(&state, Some(&snap)) {
+                eprintln!("autosave failed: {e}");
+            }
+        }) {
+            Ok(h) => self.autosave_worker = Some(h),
+            Err(e) => eprintln!("autosave spawn failed: {e}"),
+        }
+    }
+
+    /// True when the player is in an active playable campaign with progress
+    /// beyond the last manual or automatic save.
+    fn has_unsaved_campaign(&self) -> bool {
+        self.screen == Screen::Playing
+            && !self.is_observer()
+            && !self.campaign.awaiting_capital
+            && self.campaign.game_over.is_none()
+            && !matches!(self.net, NetSession::Client(_))
+            && self.campaign.sim_days > self.last_saved_day + 0.05
+            && !platform::is_automated_run()
+    }
+
+    /// Request returning to the start screen or quitting the app, prompting if
+    /// an active campaign has unsaved progress.
+    pub(crate) fn request_leave(&mut self, ctx: &egui::Context, action: LeaveAction) {
+        if self.has_unsaved_campaign() {
+            self.paused = true;
+            self.pending_leave = Some(action);
+            return;
+        }
+        self.execute_leave(ctx, action, false);
+    }
+
+    fn execute_leave(&mut self, ctx: &egui::Context, action: LeaveAction, save_first: bool) {
+        self.pending_leave = None;
+        if save_first {
+            if let Err(e) = self.autosave_now() {
+                self.set_toast(format!("Autosave failed: {e}"), false);
+                return;
+            }
+        }
+        match action {
+            LeaveAction::StartScreen => {
+                self.open_start_screen();
+            }
+            LeaveAction::Quit => {
+                self.skip_exit_autosave = !save_first;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn leave_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_leave else { return };
+        let s = self.settings.ui_font_scale.clamp(0.8, 1.8);
+        let w = (420.0 * s).min(ctx.screen_rect().width() - 64.0);
+        let title = match action {
+            LeaveAction::Quit => "Quit Natural Frontiers?",
+            LeaveAction::StartScreen => "Return to start screen?",
+        };
+        let save_lbl = match action {
+            LeaveAction::Quit => "Save & Quit",
+            LeaveAction::StartScreen => "Save & Return",
+        };
+        let discard_lbl = match action {
+            LeaveAction::Quit => "Quit without saving",
+            LeaveAction::StartScreen => "Leave without saving",
+        };
+        let mut choice: Option<Option<bool>> = None; // None = open, Some(None) = cancel, Some(Some(save))
+        modal("leave_confirm_window").show(ctx, |ui| {
+            ui.set_width(w);
+            if modal_header(ui, icon::SIGN_OUT, title, None) {
+                choice = Some(None);
+            }
+            let day = self.campaign.sim_days.floor() as u64;
+            ui.label(
+                RichText::new(format!(
+                    "You have unsaved progress in {} (Day {day}). Saving updates Autosave Slot 1.",
+                    self.theater
+                ))
+                .color(TEXT_BODY),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(tinted_button(save_lbl, BRASS)).clicked() {
+                    choice = Some(Some(true));
+                }
+                if ui.add(tinted_button(discard_lbl, WARN)).clicked() {
+                    choice = Some(Some(false));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(option_button("Cancel", false)).clicked() {
+                        choice = Some(None);
+                    }
+                });
+            });
+        });
+        match choice {
+            Some(None) => self.pending_leave = None,
+            Some(Some(save_first)) => self.execute_leave(ctx, action, save_first),
+            None => {}
         }
     }
 
@@ -1384,6 +1556,8 @@ impl App {
         self.sources_dirty = true;
         self.ribbons_dirty = true;
         self.last_state_day = self.campaign.sim_days;
+        self.last_autosave_day = self.campaign.sim_days;
+        self.last_saved_day = self.campaign.sim_days;
         if self.recorder.is_none() {
             self.start_session();
         }
@@ -1409,21 +1583,12 @@ impl App {
     }
 
     /// F12: write state / fluid / recent events / summary now, then grab the
-    /// screenshot on the next frame.
+    /// screenshot on the next frame. Works standalone under `<user_data_dir>/reports/`
+    /// even when passive session telemetry is disabled.
     fn request_report(&mut self, ctx: &egui::Context) {
         if self.pending_report.is_some() {
             self.set_toast("A bug report is already being captured", false);
             return;
-        }
-        if self.recorder.is_none() {
-            // An explicit report is always honoured, even with passive telemetry off.
-            match SessionRecorder::start(&self.theater) {
-                Ok(rec) => self.recorder = Some(rec),
-                Err(e) => {
-                    self.set_toast(format!("Report failed: {e}"), false);
-                    return;
-                }
-            }
         }
         self.flush_campaign_log();
         let state = self.save_state();
@@ -1435,13 +1600,20 @@ impl App {
             self.bloom_left
         );
         let summary = telemetry::summarize(&state, &extra);
-        let Some(rec) = self.recorder.as_mut() else { return };
-        let res = rec.create_report_dir(sim_day).and_then(|dir| {
-            telemetry::write_report_files(&dir, &state, &self.snapshot, &rec.recent_events(), &summary).map(|_| dir)
-        });
-        match res {
-            Ok(dir) => {
+        let res = if let Some(rec) = self.recorder.as_mut() {
+            rec.create_report_dir(sim_day).and_then(|dir| {
                 let display = rec.display_path(&dir);
+                telemetry::write_report_files(&dir, &state, &self.snapshot, &rec.recent_events(), &summary)
+                    .map(|_| (dir, display))
+            })
+        } else {
+            telemetry::create_standalone_report_dir(sim_day).and_then(|dir| {
+                let display = dir.display().to_string();
+                telemetry::write_report_files(&dir, &state, &self.snapshot, &[], &summary).map(|_| (dir, display))
+            })
+        };
+        match res {
+            Ok((dir, display)) => {
                 self.pending_report = Some(PendingReport {
                     dir,
                     display,
@@ -1541,7 +1713,7 @@ impl App {
         player.update(music::classify(&signals), dt, on_map && self.paused && !concluded);
     }
 
-    /// Re-apply egui typography and viewport scale whenever settings change.
+    /// Re-apply egui typography, viewport scale, and display mode whenever settings change.
     fn sync_theme_if_needed(&mut self, ctx: &egui::Context) {
         if (self.settings.ui_font_scale - self.applied_ui_font_scale).abs() > 1e-4
             || (self.settings.ui_scale - self.applied_ui_scale).abs() > 1e-4
@@ -1549,6 +1721,14 @@ impl App {
             theme::apply(ctx, &self.settings);
             self.applied_ui_font_scale = self.settings.ui_font_scale;
             self.applied_ui_scale = self.settings.ui_scale;
+        }
+        if self.settings.display_mode != self.applied_display_mode {
+            self.applied_display_mode = self.settings.display_mode;
+            if !platform::is_automated_run() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                    self.settings.display_mode.is_fullscreen(),
+                ));
+            }
         }
     }
 
@@ -1582,6 +1762,16 @@ impl App {
         self.hud.ticker_open = self.settings.show_event_ticker;
         if ribbons_changed {
             self.ribbons_dirty = true;
+        }
+        let want_telem = resolve_telemetry_enabled(&self.settings);
+        if want_telem != self.telemetry_enabled {
+            self.telemetry_enabled = want_telem;
+            if !want_telem {
+                self.write_live_state();
+                self.recorder = None;
+            } else if self.screen == Screen::Playing && self.recorder.is_none() {
+                self.start_session();
+            }
         }
         self.persist_settings();
     }
@@ -1648,6 +1838,18 @@ impl App {
             && self.last_state_write.elapsed().as_secs_f32() >= LIVE_STATE_MIN_REAL_SECS
         {
             self.write_live_state_async();
+        }
+        let auto_days = self.settings.autosave_days;
+        if auto_days > 0
+            && self.screen == Screen::Playing
+            && !self.is_observer()
+            && !self.campaign.awaiting_capital
+            && self.campaign.game_over.is_none()
+            && !matches!(self.net, NetSession::Client(_))
+            && !platform::is_automated_run()
+            && self.campaign.sim_days - self.last_autosave_day >= f64::from(auto_days)
+        {
+            self.autosave_async();
         }
     }
 
@@ -1941,6 +2143,8 @@ impl App {
         } else {
             self.set_toast(format!("Watching {theater} at 2×. The AI leads every realm."), true);
         }
+        self.last_autosave_day = 0.0;
+        self.last_saved_day = 0.0;
         self.start_session();
     }
 
@@ -2027,6 +2231,8 @@ impl App {
             self.set_toast(format!("Leading {nation} in {theater}. Press Space to begin."), true);
         }
         // A restart is a new session folder (the old one keeps its final events).
+        self.last_autosave_day = 0.0;
+        self.last_saved_day = 0.0;
         self.start_session();
     }
 
@@ -2713,18 +2919,28 @@ impl App {
         if ctx.wants_keyboard_input() {
             return;
         }
-        // Global settings & font-size shortcuts work on both the Start Screen and in-game.
+        // Global settings, fullscreen & font-size shortcuts work on both the Start Screen and in-game.
         let mut toggle_settings = false;
         let mut toggle_help = false;
+        let mut toggle_fullscreen = false;
+        let mut close_leave = false;
         let mut font_delta: f32 = 0.0;
         let mut font_reset = false;
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
+            if self.pending_leave.is_some() && i.key_pressed(egui::Key::Escape) {
+                close_leave = true;
+            }
             if cmd && i.key_pressed(egui::Key::Comma) {
                 toggle_settings = true;
             }
             if i.key_pressed(egui::Key::F1) || i.key_pressed(egui::Key::Questionmark) {
                 toggle_help = true;
+            }
+            if (i.modifiers.alt && i.key_pressed(egui::Key::Enter))
+                || (!cfg!(target_os = "macos") && i.key_pressed(egui::Key::F11))
+            {
+                toggle_fullscreen = true;
             }
             if cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
                 font_delta = 0.05;
@@ -2734,6 +2950,22 @@ impl App {
                 font_reset = true;
             }
         });
+        if close_leave {
+            self.pending_leave = None;
+            return;
+        }
+        if toggle_fullscreen {
+            self.settings.display_mode = if self.settings.display_mode.is_fullscreen() {
+                DisplayMode::Windowed
+            } else {
+                DisplayMode::Fullscreen
+            };
+            self.sync_theme_if_needed(ctx);
+            self.persist_settings();
+        }
+        if self.pending_leave.is_some() {
+            return;
+        }
         if toggle_settings {
             self.hud.settings_open = !self.hud.settings_open;
         }
@@ -4560,6 +4792,13 @@ impl App {
                 self.debug = !self.debug;
                 ui.close_menu();
             }
+            ui.add_space(4.0);
+            rule(ui);
+            ui.add_space(4.0);
+            if menu_row(ui, icon::SIGN_OUT, "Quit to desktop", "", WARN).clicked() {
+                acts.quit_app = true;
+                ui.close_menu();
+            }
             if let Some(m) = flip {
                 self.hud.menu_section = if section == Some(m) { None } else { Some(m) };
             }
@@ -4711,6 +4950,7 @@ impl App {
 
         let MenuActs {
             open_scenarios,
+            quit_app,
             restart_same,
             load_path,
             start_theater,
@@ -4722,8 +4962,12 @@ impl App {
             do_take_command,
         } = acts;
 
+        if quit_app {
+            self.request_leave(ctx, LeaveAction::Quit);
+            return;
+        }
         if open_scenarios {
-            self.open_start_screen();
+            self.request_leave(ctx, LeaveAction::StartScreen);
             return;
         }
         if restart_same {
@@ -9021,6 +9265,11 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved_campaign() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.paused = true;
+            self.pending_leave = Some(LeaveAction::Quit);
+        }
         let now = Instant::now();
         let frame_dt = (now - self.last_frame).as_secs_f32();
         let real_dt = frame_dt.min(0.1);
@@ -9112,6 +9361,7 @@ impl eframe::App for App {
         self.mp_chat_window(ctx);
         self.settings_window(ctx);
         self.help_window(ctx);
+        self.leave_confirm_window(ctx);
         self.debug_panel(ctx);
         if let Some((after, false)) = self.auto_report {
             if self.bloom_left == 0 && self.start.elapsed().as_secs_f32() >= after {
@@ -9133,6 +9383,12 @@ impl eframe::App for App {
         if let Some(p) = self.pending_report.take() {
             self.finish_report(p, None);
         }
+        self.flush_autosave_worker();
+        if !self.skip_exit_autosave && self.settings.autosave_on_exit && self.has_unsaved_campaign() {
+            if let Err(e) = self.autosave_now() {
+                eprintln!("exit autosave failed: {e}");
+            }
+        }
         self.log_event("exit", json!({ "day": self.campaign.sim_days }));
         self.write_live_state();
         if let Some(gl) = gl {
@@ -9144,29 +9400,46 @@ impl eframe::App for App {
     }
 }
 
+/// Passive session telemetry (`runs/`) is off by default in release builds so
+/// players' disks never fill up silently. `NF_NO_TELEMETRY=1` always disables
+/// it; `NF_TELEMETRY=1` or the Settings toggle enables it; debug builds default
+/// it on unless disabled.
+fn resolve_telemetry_enabled(settings: &Settings) -> bool {
+    let is_on = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    if is_on("NF_NO_TELEMETRY") {
+        return false;
+    }
+    if is_on("NF_TELEMETRY") {
+        return true;
+    }
+    settings.session_telemetry || cfg!(debug_assertions)
+}
+
 /// Start the score unless disabled (`NF_MUSIC=0`) or running an automated capture.
 fn start_music(volume: f32, muted: bool) -> Option<MusicPlayer> {
     let off = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
     if std::env::var("NF_MUSIC").is_ok_and(|v| v == "0") || off("NF_SCREENSHOT") || off("NF_AUTO_REPORT") {
         return None;
     }
-    MusicPlayer::start(&assets_dir().join("music"), volume, muted)
+    MusicPlayer::start(&paths::assets_dir().join("music"), volume, muted)
 }
 
-fn assets_dir() -> PathBuf {
-    let local = Path::new("assets");
-    if local.join("music").exists() {
-        return local.to_path_buf();
+/// Decode the embedded `assets/icon.png` into an `egui::IconData` for the window/taskbar.
+fn load_app_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
     }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
-}
-
-fn data_dir() -> PathBuf {
-    let local = Path::new("data");
-    if local.join("continuum.bin").exists() {
-        return local.to_path_buf();
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("data")
+    Some(egui::IconData {
+        rgba: buf,
+        width: info.width,
+        height: info.height,
+    })
 }
 
 /// `--load <path>` (or `--load=<path>`), else `NF_LOAD=<path>`.
@@ -9385,13 +9658,22 @@ fn load_arg() -> Option<PathBuf> {
 }
 
 fn main() -> eframe::Result<()> {
+    platform::install_panic_hook();
+    paths::migrate_legacy_saves_if_needed();
+
     let load = load_arg();
-    let dir = data_dir();
+    let dir = paths::data_dir();
     let world = ContinuumWorld::load_dir(&dir).unwrap_or_else(|e| {
-        eprintln!("Could not load Earth data from {}: {e}", dir.display());
-        eprintln!("Bake it first:");
-        eprintln!("    uv run scripts/bake_world.py       # downloads ETOPO + Natural Earth, writes overlays.bin");
-        eprintln!("    uv run scripts/bake_continuum.py   # writes data/continuum.bin");
+        let user_msg = format!(
+            "Could not load Earth data from {}.\n\nIf you installed Natural Frontiers through Steam, try verifying the game files.",
+            dir.display()
+        );
+        let detail = if cfg!(debug_assertions) {
+            format!("{e} (dev: bake with `uv run scripts/bake_world.py && uv run scripts/bake_continuum.py`)")
+        } else {
+            e
+        };
+        platform::report_fatal_error("Natural Frontiers — Missing Data", &user_msg, &detail);
         std::process::exit(1);
     });
     let t_visual = Instant::now();
@@ -9407,40 +9689,60 @@ fn main() -> eframe::Result<()> {
         }
         Err(e) => {
             eprintln!("Note: 4K visual relief unavailable ({e}); rendering the 0.25 deg map.");
-            eprintln!("      Bake it with `uv run scripts/bake_continuum.py --visual-only` for razor-sharp close-ups.");
             None
         }
     };
 
-    let capturing = std::env::var("NF_SCREENSHOT").is_ok();
-    // `NF_WINDOW=1024x660`: open at a given size, to check layouts at the extremes.
-    let size = std::env::var("NF_WINDOW")
-        .ok()
-        .and_then(|v| {
-            let (w, h) = v.split_once('x')?;
-            Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
-        })
-        .unwrap_or([1480.0, 920.0]);
+    let capturing = platform::is_automated_run();
+    let boot_settings = Settings::load();
+    let env_window = std::env::var("NF_WINDOW").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
+    });
+    let size = env_window.unwrap_or([1480.0, 920.0]);
+    let start_fullscreen = !capturing && env_window.is_none() && boot_settings.display_mode.is_fullscreen();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Natural Frontiers")
+        .with_inner_size(size)
+        .with_min_inner_size([1024.0, 660.0])
+        .with_fullscreen(start_fullscreen)
+        // Automated captures must not steal focus from whatever is being typed.
+        .with_active(!capturing);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Natural Frontiers")
-            .with_inner_size(size)
-            .with_min_inner_size([1024.0, 660.0])
-            // Automated captures must not steal focus from whatever is being typed.
-            .with_active(!capturing),
+        viewport,
         depth_buffer: 24,
         multisampling: 4,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let res = eframe::run_native(
         "Natural Frontiers",
         options,
         Box::new(move |cc| {
-            let app = App::new(cc, world, visual, load).map_err(|e| format!("GPU init failed: {e}"))?;
-            Ok(Box::new(app))
+            match App::new(cc, world, visual, load) {
+                Ok(app) => Ok(Box::new(app)),
+                Err(e) => {
+                    platform::report_fatal_error(
+                        "Natural Frontiers — Graphics Initialization Failed",
+                        "Natural Frontiers requires an OpenGL 3.3 Core compatible graphics driver.\nPlease update your graphics drivers and try again.",
+                        &e,
+                    );
+                    Err(format!("GPU init failed: {e}").into())
+                }
+            }
         }),
-    )
+    );
+    if let Err(ref e) = res {
+        platform::report_fatal_error(
+            "Natural Frontiers — Window Initialization Failed",
+            "Could not create the game window or OpenGL context.",
+            &e.to_string(),
+        );
+    }
+    res
 }
 
 #[cfg(test)]

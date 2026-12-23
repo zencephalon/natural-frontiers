@@ -1,6 +1,6 @@
 # Plan: Steam Release
 
-*Status: Draft — Pre-production.*
+*Status: In progress — Phase 1 complete.*
 
 ## Goal
 
@@ -26,26 +26,14 @@ Settle these before heavy Phase 3–5 work starts, because each affects store se
 
 ## Phased Engineering Roadmap
 
-### Phase 1 — Packaged Paths, User Data & Desktop Hygiene
-*Scope:* `src/paths.rs` (new), `src/main.rs`, `src/telemetry.rs`, `src/settings.rs`, `src/settings_ui.rs`, `src/start_ui.rs`, `build.rs` (new), `Cargo.toml`
+### Phase 1 — Packaged Paths, User Data & Desktop Hygiene *(Done)*
+*Scope:* `src/paths.rs`, `src/platform.rs`, `src/main.rs`, `src/telemetry.rs`, `src/settings.rs`, `src/settings_ui.rs`, `src/start_ui.rs`, `scripts/gen_icon.py`, `assets/icon.{png,ico}`, `build.rs`
 
-1. **Executable-relative asset & data lookup (`src/paths.rs`):**
-   - Replace CWD + `env!("CARGO_MANIFEST_DIR")` resolution in `data_dir()` and `assets_dir()` (`src/main.rs`) with a clean search order: beside `std::env::current_exe()`, macOS bundle `../Resources/`, CWD, and (only in debug builds) `CARGO_MANIFEST_DIR`.
-   - Verify whether `data/world.bin` (5.2 MB) is still read at runtime; drop it from the shippable bundle if unused.
-2. **OS user-data directories:**
-   - Move `saves/` and `settings.json` out of CWD into standard per-user directories (`%APPDATA%\Natural Frontiers` on Windows, `~/Library/Application Support/Natural Frontiers` on macOS, `$XDG_DATA_HOME/natural-frontiers` on Linux) so Steam installs stay clean across updates and Steam Cloud maps cleanly.
-   - Keep one-way detection/migration for existing local `saves/` in dev runs.
-3. **Release-safe telemetry & rolling autosaves:**
-   - Default continuous `runs/` session logging (`events.jsonl` + periodic `state.json`) **off** in release builds so the game never fills a player's disk over months of play. Keep `F12` bug-report bundles on demand (writing into user-data `reports/` without requiring symlinks, since `runs/latest` symlinks fail on Windows without Developer Mode).
-   - Add proper rolling player autosaves (`autosave_1..3` in `saves/`, configurable cadence such as every 30 / 60 / 120 sim-days plus optional save-on-exit), surfaced cleanly in the Saved tab alongside manual saves.
-4. **Windows & desktop-app polish:**
-   - Add `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so Windows users never see a stray console window.
-   - Embed a proper application icon (`ViewportBuilder::with_icon` for runtime window/taskbar, Windows `.ico` via `build.rs` + `winres`, macOS `.icns` in the `.app` bundle).
-   - Add **Display mode** (Windowed / Borderless Fullscreen / Fullscreen) to `Settings` (`src/settings_ui.rs`).
-   - Add a **Quit to Desktop** action on the start screen and in-game menu, with an unsaved-progress confirmation when leaving an active campaign.
-   - Replace stderr-and-exit fatal paths (`src/main.rs` missing data / GPU init failure) with native OS message dialogs (`rfd` or minimal platform dialog) plus a crash log written to user-data `logs/crash.log`.
-
-*Verification:* Launch a packaged binary from an arbitrary working directory (e.g., `/tmp` or `C:\Program Files\...`) with no repo present; verify assets load, settings/saves persist in OS user-data dirs, fullscreen toggles cleanly, and missing-asset errors show a readable native dialog.
+Implemented:
+- `src/paths.rs`: executable-relative `data/` and `assets/` resolution (exe dir → macOS `../Resources/` → CWD → debug-only `CARGO_MANIFEST_DIR`), OS per-user writable directories (`%APPDATA%\Natural Frontiers`, `~/Library/Application Support/Natural Frontiers`, `$XDG_DATA_HOME/natural-frontiers`, `NF_USER_DIR` override), and non-destructive one-time migration of legacy `./saves/`. Confirmed `data/world.bin` is unused at runtime.
+- `src/platform.rs`: rotating `<user_data_dir>/logs/crash.log`, panic hook with backtrace capture, and zero-dependency native OS error dialogs (`MessageBoxW` on Windows, `osascript` on macOS, `zenity`/`kdialog`/`xmessage` on Linux, silenced during automated captures).
+- `src/telemetry.rs` & `src/settings.rs`: passive `runs/` session telemetry defaults off in release builds (opt-in via Settings or `NF_TELEMETRY=1`), standalone `F12` bug reports write directly to `<user_data_dir>/reports/` with no symlink requirement, and 3-slot rolling autosaves (`autosave_1..3.json` + `.field`) rotate asynchronously on configurable sim-day cadence (`Off / 30 / 60 / 120 days`) plus optional autosave on exit.
+- Desktop polish: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, atlas-themed app icon (`assets/icon.png` via `ViewportBuilder::with_icon` + `assets/icon.ico` embedded on Windows in `build.rs`), Windowed / Fullscreen display mode (`Alt+Enter` / `F11` + Settings), Quit to Desktop buttons, and unsaved-progress confirmation modal (also intercepting OS window close).
 
 ---
 

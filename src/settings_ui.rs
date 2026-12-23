@@ -87,7 +87,17 @@ impl App {
             ui.spacing_mut().slider_width = (w * 0.34).clamp(140.0, 260.0);
             let body = egui::ScrollArea::vertical().id_source("settings_scroll").max_height(screen.height() - 190.0 * s.max(1.0));
             body.auto_shrink([false, true]).show(ui, |ui| {
-                group(ui, icon::TEXT_AA, "Text and scale", |ui| {
+                group(ui, icon::TEXT_AA, "Display and text", |ui| {
+                    let modes: Vec<String> = DisplayMode::ALL.iter().map(|m| m.label().to_string()).collect();
+                    let on = DisplayMode::ALL.iter().position(|m| *m == draft.display_mode);
+                    toolbar(ui, |ui| {
+                        ui.label(RichText::new("Window mode").color(TEXT_BODY));
+                    });
+                    if let Some(k) = segmented_wide(ui, "display_mode", &modes, on) {
+                        draft.display_mode = DisplayMode::ALL[k];
+                        changed = true;
+                    }
+                    ui.add_space(6.0);
                     let tip = "Panels, menus and windows";
                     changed |= size_row(ui, "ui_font", "Interface text", tip, &mut draft.ui_font_scale, UI_FONT_MIN, UI_FONT_MAX, UI_FONT_PRESETS);
                     let tip = "Cities, places and unit figures on the globe";
@@ -160,7 +170,34 @@ impl App {
                     changed |= ui.checkbox(&mut draft.pause_on_siege, "When a siege begins, a city falls or war is declared on you").changed();
                     changed |= ui.checkbox(&mut draft.pause_on_invasion, "When an enemy army marches on your cities").changed();
                 });
+                group(ui, icon::FLOPPY_DISK, "Autosave and diagnostics", |ui| {
+                    toolbar(ui, |ui| {
+                        ui.label(RichText::new("Rolling autosave (keeps last 3)").color(TEXT_BODY));
+                    });
+                    let labels: Vec<String> = AUTOSAVE_PRESETS.iter().map(|(l, _)| (*l).to_string()).collect();
+                    let on = AUTOSAVE_PRESETS.iter().position(|(_, d)| *d == draft.autosave_days);
+                    if let Some(k) = segmented_wide(ui, "autosave_days", &labels, on) {
+                        draft.autosave_days = AUTOSAVE_PRESETS[k].1;
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    changed |= ui
+                        .checkbox(&mut draft.autosave_on_exit, "Autosave when quitting or leaving an active campaign")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut draft.session_telemetry, "Record continuous session logs for debugging")
+                        .on_hover_text("Writes events.jsonl and periodic snapshots to the user runs folder. F12 reports always work even when off.")
+                        .changed();
+                    ui.label(
+                        RichText::new(format!("Saves folder: {}", paths::saves_dir().display()))
+                            .small()
+                            .color(TEXT_DIM),
+                    );
+                });
             });
+            ui.add_space(4.0);
+            rule(ui);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Reset text sizes").clicked() {
                     draft.reset_typography();
