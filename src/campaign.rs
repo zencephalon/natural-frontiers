@@ -10148,6 +10148,8 @@ impl Campaign {
             if embarked || in_combat {
                 if men_k > ARMY_DISSOLVE_K {
                     self.armies[i].muster = None;
+                } else if embarked {
+                    drop_ids.push(aid);
                 }
                 continue;
             }
@@ -10425,12 +10427,12 @@ impl Campaign {
     /// Friendly, landed armies within [`MERGE_RADIUS_KM`] that `id` can merge with.
     pub fn merge_candidates(&self, id: u32) -> Vec<u32> {
         let Some(a) = self.army(id) else { return Vec::new() };
-        if a.embarked {
+        if a.embarked || a.is_mustering() {
             return Vec::new();
         }
         self.armies
             .iter()
-            .filter(|b| b.id != id && b.owner == a.owner && !b.embarked)
+            .filter(|b| b.id != id && b.owner == a.owner && !b.embarked && !b.is_mustering())
             .filter(|b| great_circle_km(a.lat, a.lon, b.lat, b.lon) <= MERGE_RADIUS_KM)
             .map(|b| b.id)
             .collect()
@@ -11034,6 +11036,9 @@ impl Campaign {
         let a = self.army(army_id).ok_or("No such army")?;
         if a.is_routing() {
             return Err(format!("{} is routing ({:.0} d until it rallies)", a.name, a.routing_days.ceil()));
+        }
+        if a.is_mustering() {
+            return Err(format!("{} is still mustering", a.name));
         }
         if enforce_cooldown {
             self.check_order_ready(a.order_cooldown, a.order_editable_day)?;
@@ -11891,6 +11896,7 @@ impl Campaign {
                 a.posture == UnitPosture::Engage
                     && a.pursue.is_none()
                     && !a.is_routing()
+                    && !a.is_mustering()
                     && !a.embarked
                     && a.landing_penalty_days <= 0.0
                     && a.merge_into.is_none()
@@ -12469,6 +12475,14 @@ impl Campaign {
         let mut landings: Vec<(usize, String, bool)> = Vec::new();
         for a in &mut self.armies {
             let start_pos = (a.lat, a.lon);
+            if a.is_mustering() {
+                a.waypoints.clear();
+                a.pursue = None;
+                a.auto_pursue_origin = None;
+                a.merge_into = None;
+                a.vel_km_per_day = 0.0;
+                continue;
+            }
             if a.waypoints.is_empty() {
                 a.vel_km_per_day = 0.0;
                 if a.embarked || a.landing_penalty_days > 0.0 {
@@ -15886,7 +15900,14 @@ impl Campaign {
                     .armies
                     .iter()
                     .filter(|a| {
-                        if a.owner != pid || a.embarked || a.in_combat || a.landing_penalty_days > 0.0 || assigned.contains(&a.id) {
+                        if a.owner != pid
+                            || a.embarked
+                            || a.in_combat
+                            || a.is_mustering()
+                            || a.is_routing()
+                            || a.landing_penalty_days > 0.0
+                            || assigned.contains(&a.id)
+                        {
                             return false;
                         }
                         if great_circle_km(a.lat, a.lon, tl, to) < 135.0 {
@@ -16232,7 +16253,7 @@ impl Campaign {
                 let partner = self
                     .armies
                     .iter()
-                    .filter(|a| a.owner == pid && a.id != id && !a.embarked && a.men_k < MAX_CORPS_MEN_K - 6.0)
+                    .filter(|a| a.owner == pid && a.id != id && !a.embarked && !a.is_mustering() && a.men_k < MAX_CORPS_MEN_K - 6.0)
                     .map(|a| (a.id, a.lat, a.lon, great_circle_km(al, ao, a.lat, a.lon)))
                     .filter(|x| x.3 > MERGE_RADIUS_KM && x.3 < 650.0)
                     .min_by(|a, b| a.3.total_cmp(&b.3));
@@ -21118,6 +21139,68 @@ pub(crate) mod tests {
         assert!(!a2.is_mustering());
         assert!((a2.men_k - partial).abs() < 1e-4);
         assert!((a2.target_men_k - TARGET_ARMY_LEVY_K).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ai_does_not_order_or_embark_mustering_armies() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let snap = fake_snapshot(&c);
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        let fr = c.polities.iter().position(|p| p.name == "France").unwrap();
+        c.polities[brit].is_player = false;
+        c.polities[brit].treasury = 500.0;
+        c.fleets.clear();
+        c.armies.clear();
+
+        // Give Britain Brest (across the Channel) and threaten it with a French army,
+        // while Britain begins mustering a brand-new 0.0k army at London (a coastal port).
+        let london = city(&c, "London");
+        let brest = {
+            let p = c.cities.iter_mut().find(|p| p.name == "Brest").unwrap();
+            p.owner = brit;
+            p.siege = 0.5;
+            p.clone()
+        };
+        c.seed_army(w, fr, "French Besieger", (brest.lat, brest.lon));
+
+        let muster_id = c.try_raise_army(w, &snap, brit, london.lat, london.lon).unwrap();
+        assert_eq!(c.army(muster_id).unwrap().men_k, 0.0);
+        assert!(c.army(muster_id).unwrap().is_mustering());
+
+        // 1. Direct AI order must refuse a mustering army.
+        assert!(
+            c.ai_order_army(w, &snap, muster_id, brest.lat, brest.lon).is_err(),
+            "ai_order_army must not order a mustering army"
+        );
+
+        // 2. Full AI turn under active siege must NOT dispatch or embark the 0k mustering army.
+        c.sim_days = 100.0;
+        c.ai_act(w, &snap, brit);
+        c.move_units(w, &snap, 2.0);
+        let a = c.army(muster_id).unwrap();
+        assert!(a.is_mustering(), "mustering army must remain mustering");
+        assert!(a.waypoints.is_empty(), "AI must not give waypoints to a 0k mustering army");
+        assert!(!a.embarked, "AI must not embark a 0k mustering army");
+
+        // 3. Engage posture must not auto-latch a mustering army onto an adjacent enemy.
+        c.seed_army(w, fr, "Channel Raider", (london.lat, london.lon));
+        c.armies.iter_mut().find(|a| a.id == muster_id).unwrap().posture = UnitPosture::Engage;
+        c.update_posture_engagements(w, &snap);
+        assert_eq!(
+            c.army(muster_id).unwrap().pursue,
+            None,
+            "mustering army must not auto-latch pursuit in Engage posture"
+        );
+
+        // 4. Legacy save recovery: an already-embarked 0k mustering army is cleaned up by step_army_musters.
+        c.armies.iter_mut().find(|a| a.id == muster_id).unwrap().embarked = true;
+        c.step_army_musters(1.0, &snap);
+        assert!(
+            c.army(muster_id).is_none(),
+            "embarked 0k mustering ghost must be dropped by step_army_musters"
+        );
     }
 
 }
