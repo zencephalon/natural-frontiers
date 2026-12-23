@@ -81,7 +81,7 @@ fn paint_opinion(p: &egui::Painter, r: Rect, v: f32) {
     let x = mid + r.width() * 0.5 * (v / 100.0).clamp(-1.0, 1.0);
     let fill = Rect::from_x_y_ranges(mid.min(x)..=mid.max(x), r.y_range());
     p.rect_filled(fill, r.height() * 0.5, opinion_col(v));
-    p.vline(mid, (r.top() - 2.0)..=(r.bottom() + 2.0), Stroke::new(1.0, TEXT_DIM));
+    p.vline(mid, (r.top() - 2.0)..=(r.bottom() + 2.0), Stroke::new(1.0_f32, TEXT_DIM));
 }
 
 fn opinion_drivers(ui: &mut egui::Ui, c: &Campaign, me: usize, i: usize) {
@@ -268,7 +268,7 @@ fn diplomacy_tab(ui: &mut egui::Ui, c: &Campaign, me: usize, acts: &mut Acts) {
                 ProposalKind::SubsidyDemand(gold) => format!("{from} demands {gold} gold to stay allied"),
             };
             let tint = if demand.is_some() { WARN } else { GOOD };
-            let frame = well_frame(egui::Margin::symmetric(10.0, 7.0)).fill(with_alpha(tint, 16)).stroke(Stroke::new(1.0, with_alpha(tint, 90)));
+            let frame = well_frame(egui::Margin::symmetric(10.0, 7.0)).fill(with_alpha(tint, 16)).stroke(Stroke::new(1.0_f32, with_alpha(tint, 90)));
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     crest(ui, 8.0 * s, c32(c.polities[prop.from].color, 1.0));
@@ -423,9 +423,9 @@ fn powers_tab(ui: &mut egui::Ui, c: &Campaign, obs: bool, acts: &mut Acts) {
         x = next;
     }
     for (a, b) in [(track.top() - 4.0, track.top()), (track.bottom(), track.bottom() + 9.0 * s)] {
-        ui.painter().vline(goal, a..=b, Stroke::new(2.0, TEXT_HEAD));
+        ui.painter().vline(goal, a..=b, Stroke::new(2.0_f32, TEXT_HEAD));
     }
-    ui.painter().vline(goal, track.y_range(), Stroke::new(1.0, Color32::from_black_alpha(120)));
+    ui.painter().vline(goal, track.y_range(), Stroke::new(1.0_f32, Color32::from_black_alpha(120)));
     ui.painter().text(
         Pos2::new(goal + 6.0, track.bottom() + 8.0 * s),
         Align2::LEFT_CENTER,
@@ -468,7 +468,7 @@ fn powers_tab(ui: &mut egui::Ui, c: &Campaign, obs: bool, acts: &mut Acts) {
         let p = &c.polities[i];
         let row = table_row(ui, 27.0 * s, k);
         if p.is_player && !obs {
-            ui.painter().rect(row, 4.0, with_alpha(BRASS, 18), Stroke::new(1.0, BRASS_DIM));
+            ui.painter().rect(row, 4.0, with_alpha(BRASS, 18), Stroke::new(1.0_f32, BRASS_DIM));
         }
         let cols = columns(row, &w);
         realm_cell(ui, c, cols[1], i, "pow", acts);
@@ -594,7 +594,7 @@ fn cities_tab(ui: &mut egui::Ui, c: &Campaign, snapshot: &FieldSnapshot, hud: &m
             (rgba(255, 244, 220, 5), rgba(222, 208, 178, 18))
         };
         let p = ui.painter();
-        p.rect(r.shrink2(egui::vec2(0.0, 2.0)), 5.0, fill, Stroke::new(1.0, edge));
+        p.rect(r.shrink2(egui::vec2(0.0, 2.0)), 5.0, fill, Stroke::new(1.0_f32, edge));
         let tint = if !can {
             with_alpha(TEXT_DIM, 140)
         } else if b.requires_port() {
@@ -646,7 +646,7 @@ fn cities_tab(ui: &mut egui::Ui, c: &Campaign, snapshot: &FieldSnapshot, hud: &m
             acts.city = Some(CityCmd::MassBuild(b, eligible.into_iter().take(afford).collect()));
         }
     }
-    ui.painter().hline(head.x_range(), head.bottom() + 1.0, Stroke::new(1.0, EDGE_DIM));
+    ui.painter().hline(head.x_range(), head.bottom() + 1.0, Stroke::new(1.0_f32, EDGE_DIM));
     ui.add_space(3.0);
     if shown.is_empty() {
         hint(ui, "No city matches this filter.");
@@ -725,7 +725,7 @@ fn building_cell(ui: &mut egui::Ui, c: &Campaign, me: usize, x: &City, b: CityBu
     let s = scale_of(ui);
     let id = ui.id().with(("cell", x.id, b as usize));
     let paint = |ui: &egui::Ui, text: &str, f: FontId, col: Color32, fill: Color32, edge: Color32| {
-        ui.painter().rect(r, 4.0, fill, Stroke::new(1.0, edge));
+        ui.painter().rect(r, 4.0, fill, Stroke::new(1.0_f32, edge));
         ui.painter().text(r.center(), Align2::CENTER_CENTER, text, f, col);
     };
     let clear = Color32::TRANSPARENT;
@@ -1224,7 +1224,7 @@ fn relations_tab(ui: &mut egui::Ui, c: &Campaign, hud: &mut HudState, obs: bool,
         ui.spacing_mut().item_spacing.x = 12.0;
         let (canvas_rect, resp) = ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::click());
         let p = ui.painter_at(canvas_rect);
-        p.rect(canvas_rect, 6.0, WELL_BG, Stroke::new(1.0, EDGE_DIM));
+        p.rect(canvas_rect, 6.0, WELL_BG, Stroke::new(1.0_f32, EDGE_DIM));
 
         // Compute node positions & radii.
         let total_power: f32 =
@@ -1440,13 +1440,13 @@ fn relations_tab(ui: &mut egui::Ui, c: &Campaign, hud: &mut HudState, obs: bool,
                 spotlight_pid.map_or(true, |sp| sp == pid || edges.iter().any(|e| (e.a == sp && e.b == pid) || (e.b == sp && e.a == pid)));
             let fade = if connected || lit { 1.0 } else { 0.34 };
             if lit {
-                p.circle_stroke(pt, r + 5.0, Stroke::new(2.0, BRASS_BRIGHT));
+                p.circle_stroke(pt, r + 5.0, Stroke::new(2.0_f32, BRASS_BRIGHT));
             } else if is_player {
-                p.circle_stroke(pt, r + 4.0, Stroke::new(1.6, BRASS));
+                p.circle_stroke(pt, r + 4.0, Stroke::new(1.6_f32, BRASS));
             }
             let fill = c32(pol.color, 1.0);
             p.circle(pt, r, WELL_BG, Stroke::NONE);
-            p.circle(pt, r, fill.gamma_multiply(fade), Stroke::new(1.4, TEXT_HEAD.gamma_multiply(0.75 * fade)));
+            p.circle(pt, r, fill.gamma_multiply(fade), Stroke::new(1.4_f32, TEXT_HEAD.gamma_multiply(0.75 * fade)));
             let abbr: String = pol.name.chars().filter(|ch| ch.is_alphabetic()).take(2).collect();
             p.text(pt, Align2::CENTER_CENTER, abbr, font_bold((r * 0.78).clamp(9.0, 17.0)), text_on(fill).gamma_multiply(fade));
             let f = if lit || is_player { font_bold(11.0 * s) } else { font(11.0 * s) };
@@ -1669,7 +1669,7 @@ impl App {
                 }
             });
             let y = ui.cursor().top();
-            ui.painter().hline(ui.max_rect().x_range(), y - ui.spacing().item_spacing.y, Stroke::new(1.0, EDGE_DIM));
+            ui.painter().hline(ui.max_rect().x_range(), y - ui.spacing().item_spacing.y, Stroke::new(1.0_f32, EDGE_DIM));
             ui.add_space(6.0);
             let c = &self.campaign;
             // The title stays put; only the foot moves with how much there is to show.

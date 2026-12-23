@@ -76,9 +76,9 @@ fn tech_card(ui: &mut egui::Ui, rect: Rect, tech: TechId, state: TechState, frac
         TechState::Ready => (PILL_BG, BRASS_DIM, TEXT_HEAD, BRASS),
         TechState::Locked => (rgba(255, 244, 220, 5), rgba(222, 208, 178, 22), with_alpha(TEXT_DIM, 190), with_alpha(TEXT_DIM, 130)),
     };
-    ui.painter().rect(rect, 6.0, fill, Stroke::new(if state == TechState::Active { 1.6 } else { 1.0 }, edge));
+    ui.painter().rect(rect, 6.0, fill, Stroke::new(if state == TechState::Active { 1.6 } else { 1.0_f32 }, edge));
     if lit {
-        ui.painter().rect_stroke(rect.expand(2.0), 7.0, Stroke::new(1.0, with_alpha(TEXT_HEAD, 120)));
+        ui.painter().rect_stroke(rect.expand(2.0), 7.0, Stroke::new(1.0_f32, with_alpha(TEXT_HEAD, 120)));
     }
     let f = font_bold(11.0 * s);
     let lines = two_lines(ui, tech.label(), &f, rect.width() - 14.0);
@@ -240,7 +240,7 @@ impl App {
                         let state = state_of(tech);
                         if step > 0 {
                             let col = if state == TechState::Locked { rgba(222, 208, 178, 40) } else { with_alpha(BRASS, 170) };
-                            ui.painter().vline(rect.center().x, row_y(step - 1) + card_h..=rect.top(), Stroke::new(1.6, col));
+                            ui.painter().vline(rect.center().x, row_y(step - 1) + card_h..=rect.top(), Stroke::new(1.6_f32, col));
                         }
                         let can = state == TechState::Ready && !obs;
                         let resp = ui.interact(rect, ui.id().with(("tech", b, step)), if can { egui::Sense::click() } else { egui::Sense::hover() });

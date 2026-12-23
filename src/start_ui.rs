@@ -18,7 +18,7 @@ pub(super) fn side_panel_w(ctx: &egui::Context, font_scale: f32) -> f32 {
 }
 
 pub(super) fn side_panel_frame() -> egui::Frame {
-    egui::Frame::none().fill(PANEL_BG).stroke(Stroke::new(1.0, BRASS_DIM)).inner_margin(egui::Margin::symmetric(18.0, 14.0))
+    egui::Frame::none().fill(PANEL_BG).stroke(Stroke::new(1.0_f32, BRASS_DIM)).inner_margin(egui::Margin::symmetric(18.0, 14.0))
 }
 
 /// Full-width call to action with an icon.
@@ -34,7 +34,7 @@ pub(super) fn big_button(ui: &mut egui::Ui, glyph: &str, label: &str) -> egui::R
         BRASS
     };
     let p = ui.painter();
-    p.rect(rect, 7.0, fill, Stroke::new(1.0, BRASS_BRIGHT));
+    p.rect(rect, 7.0, fill, Stroke::new(1.0_f32, BRASS_BRIGHT));
     let label = fit_text(ui, label, font_bold(14.5 * s), rect.width() - 50.0 * s);
     let g = ui.painter().layout_no_wrap(label, font_bold(14.5 * s), INK);
     let w = g.size().x + 24.0 * s;
@@ -218,7 +218,7 @@ impl App {
                 } else {
                     (PILL_BG, EDGE_DIM)
                 };
-                ui.painter().rect(rect, 5.0, fill, Stroke::new(1.0, edge));
+                ui.painter().rect(rect, 5.0, fill, Stroke::new(1.0_f32, edge));
                 let note = powers_text(scen);
                 let r = ui.painter().text(
                     Pos2::new(rect.right() - 8.0, rect.center().y),
@@ -534,7 +534,7 @@ impl App {
             let col = c.polities.get(ci.owner).map_or(TEXT_BODY, |p| c32(lighten(p.color, 0.2), 1.0));
             let r = if selected == Some(ci.owner) { 4.0 } else { 3.0 };
             painter.circle(sp, r + 1.2, Color32::from_black_alpha(120), Stroke::NONE);
-            painter.circle(sp, r, col, Stroke::new(1.2, with_alpha(Color32::WHITE, 220)));
+            painter.circle(sp, r, col, Stroke::new(1.2_f32, with_alpha(Color32::WHITE, 220)));
         }
 
         // The selected realm goes last so its plate sits on top.
@@ -548,7 +548,7 @@ impl App {
             let is_hov = hovered_nation == Some(idx);
             if is_sel {
                 let pulse = 0.5 + 0.5 * (t_anim * 3.0).sin();
-                painter.circle_stroke(sp, 13.0 + 4.5 * pulse, Stroke::new(1.6, with_alpha(BRASS_BRIGHT, (190.0 - 80.0 * pulse) as u8)));
+                painter.circle_stroke(sp, 13.0 + 4.5 * pulse, Stroke::new(1.6_f32, with_alpha(BRASS_BRIGHT, (190.0 - 80.0 * pulse) as u8)));
             }
             let f = font_icon(if is_sel { 20.0 } else { 16.0 });
             for d in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.4)] {
@@ -575,7 +575,7 @@ impl App {
             } else {
                 EDGE_DIM
             };
-            painter.rect(plate, 5.0, CARD_BG, Stroke::new(if is_sel { 1.5 } else { 1.0 }, edge));
+            painter.rect(plate, 5.0, CARD_BG, Stroke::new(if is_sel { 1.5 } else { 1.0_f32 }, edge));
             paint_crest(
                 painter,
                 Pos2::new(plate.left() + 7.0 + lead * 0.4, plate.center().y),
@@ -601,7 +601,7 @@ impl App {
                 pos.y = at.y - size.y - 12.0;
             }
             let r = Rect::from_min_size(pos, size);
-            painter.rect(r, 6.0, CARD_BG, Stroke::new(1.0, BRASS_DIM));
+            painter.rect(r, 6.0, CARD_BG, Stroke::new(1.0_f32, BRASS_DIM));
             let y = pos.y + 7.0 + a.size().y;
             painter.galley(pos + egui::vec2(10.0, 6.0), a, TEXT_HEAD);
             painter.galley(Pos2::new(pos.x + 10.0, y), b, TEXT_DIM);

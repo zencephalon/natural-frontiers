@@ -171,7 +171,7 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
     v.panel_fill = PANEL_BG;
     v.window_fill = MODAL_BG;
     v.window_rounding = egui::Rounding::same(8.0);
-    v.window_stroke = Stroke::new(1.0, BRASS_DIM);
+    v.window_stroke = Stroke::new(1.0_f32, BRASS_DIM);
     v.window_shadow = shadow(28.0, 190);
     v.popup_shadow = shadow(18.0, 150);
     v.menu_rounding = egui::Rounding::same(7.0);
@@ -187,37 +187,37 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
     w.noninteractive.bg_fill = CARD_BG;
     // Disabled controls fade toward this.
     w.noninteractive.weak_bg_fill = Color32::from_rgb(16, 20, 28);
-    w.noninteractive.bg_stroke = Stroke::new(1.0, EDGE_DIM);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_BODY);
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, EDGE_DIM);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_BODY);
     w.noninteractive.rounding = r;
 
     w.inactive.bg_fill = rgba(64, 74, 92, 235);
     w.inactive.weak_bg_fill = PILL_BG;
-    w.inactive.bg_stroke = Stroke::new(1.0, EDGE_DIM);
-    w.inactive.fg_stroke = Stroke::new(1.0, TEXT_BODY);
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, EDGE_DIM);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_BODY);
     w.inactive.rounding = r;
 
     w.hovered.bg_fill = rgba(82, 94, 115, 245);
     w.hovered.weak_bg_fill = PILL_HOVER;
-    w.hovered.bg_stroke = Stroke::new(1.0, BRASS_DIM);
-    w.hovered.fg_stroke = Stroke::new(1.2, Color32::WHITE);
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, BRASS_DIM);
+    w.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
     w.hovered.rounding = r;
     w.hovered.expansion = 0.0;
 
     w.active.bg_fill = rgba(150, 122, 66, 245);
     w.active.weak_bg_fill = rgba(92, 78, 48, 245);
-    w.active.bg_stroke = Stroke::new(1.0, BRASS);
-    w.active.fg_stroke = Stroke::new(1.2, TEXT_HEAD);
+    w.active.bg_stroke = Stroke::new(1.0_f32, BRASS);
+    w.active.fg_stroke = Stroke::new(1.2_f32, TEXT_HEAD);
     w.active.rounding = r;
     w.active.expansion = 0.0;
 
     w.open.weak_bg_fill = BRASS_WASH;
-    w.open.bg_stroke = Stroke::new(1.0, BRASS_DIM);
-    w.open.fg_stroke = Stroke::new(1.0, TEXT_HEAD);
+    w.open.bg_stroke = Stroke::new(1.0_f32, BRASS_DIM);
+    w.open.fg_stroke = Stroke::new(1.0_f32, TEXT_HEAD);
     w.open.rounding = r;
 
     v.selection.bg_fill = rgba(176, 142, 74, 150);
-    v.selection.stroke = Stroke::new(1.0, BRASS_BRIGHT);
+    v.selection.stroke = Stroke::new(1.0_f32, BRASS_BRIGHT);
 
     let ts = settings.text_styles();
     style.text_styles.insert(egui::TextStyle::Small, font(ts.small));
@@ -251,18 +251,18 @@ pub fn scale_of(ui: &Ui) -> f32 {
 // ---- Frames -----------------------------------------------------------------
 
 pub fn card_frame(bg: Color32, border: Color32, margin: egui::Margin) -> egui::Frame {
-    egui::Frame::none().fill(bg).stroke(Stroke::new(1.0, border)).rounding(egui::Rounding::same(8.0)).shadow(shadow(16.0, 130)).inner_margin(margin)
+    egui::Frame::none().fill(bg).stroke(Stroke::new(1.0_f32, border)).rounding(egui::Rounding::same(8.0)).shadow(shadow(16.0, 130)).inner_margin(margin)
 }
 
 /// Flat inset group inside a card or modal (no shadow).
 pub fn well_frame(margin: egui::Margin) -> egui::Frame {
-    egui::Frame::none().fill(WELL_BG).stroke(Stroke::new(1.0, EDGE_DIM)).rounding(egui::Rounding::same(6.0)).inner_margin(margin)
+    egui::Frame::none().fill(WELL_BG).stroke(Stroke::new(1.0_f32, EDGE_DIM)).rounding(egui::Rounding::same(6.0)).inner_margin(margin)
 }
 
 pub fn modal_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(MODAL_BG)
-        .stroke(Stroke::new(1.0, BRASS_DIM))
+        .stroke(Stroke::new(1.0_f32, BRASS_DIM))
         .rounding(egui::Rounding::same(10.0))
         .shadow(shadow(40.0, 210))
         .inner_margin(egui::Margin::same(16.0))
@@ -397,7 +397,7 @@ impl Stat<'_> {
 fn paint_bar_hover(p: &egui::Painter, rect: Rect, hot: bool, on: bool) {
     let r = rect.shrink2(egui::vec2(0.0, 1.0));
     if on {
-        p.rect(r, 6.0, BRASS_WASH, Stroke::new(1.0, BRASS_DIM));
+        p.rect(r, 6.0, BRASS_WASH, Stroke::new(1.0_f32, BRASS_DIM));
     } else if hot {
         p.rect_filled(r, 6.0, rgba(255, 244, 220, 16));
     }
@@ -431,7 +431,7 @@ pub fn nav_button(ui: &mut Ui, glyph: &str, label: &str, on: bool, badge: Option
         if let Some((n, bcol)) = badge.filter(|b| b.0 > 0) {
             let t = p.layout_no_wrap(n.to_string(), font_bold(8.6 * s), INK);
             let r = Rect::from_center_size(ic_c + egui::vec2(ic * 0.62, -ic * 0.26), egui::vec2((t.size().x + 7.0).max(13.0 * s), 12.5 * s));
-            p.rect(r, r.height() * 0.5, bcol, Stroke::new(1.5, PANEL_BG));
+            p.rect(r, r.height() * 0.5, bcol, Stroke::new(1.5_f32, PANEL_BG));
             p.galley(r.center() - t.size() * 0.5, t, INK);
         }
     }
@@ -483,11 +483,11 @@ impl DockTile<'_> {
         let p = ui.painter();
         let hot = resp.hovered() && self.unlocked;
         let (fill, edge) = if self.on {
-            (with_alpha(self.accent, 52), Stroke::new(1.4, self.accent))
+            (with_alpha(self.accent, 52), Stroke::new(1.4_f32, self.accent))
         } else if hot {
-            (PILL_HOVER, Stroke::new(1.0, BRASS_DIM))
+            (PILL_HOVER, Stroke::new(1.0_f32, BRASS_DIM))
         } else {
-            (rgba(255, 244, 220, 8), Stroke::new(1.0, Color32::TRANSPARENT))
+            (rgba(255, 244, 220, 8), Stroke::new(1.0_f32, Color32::TRANSPARENT))
         };
         p.rect(rect, 6.0, fill, edge);
         let ready = self.unlocked && self.affordable;
@@ -540,7 +540,7 @@ fn segments(ui: &mut Ui, id: &str, labels: &[String], on: Option<usize>, live: b
         galleys.iter().map(|g| (g.size().x + 11.0 * s).max(25.0 * s)).collect()
     };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 4.0, h), Sense::hover());
-    ui.painter().rect(rect, 6.0, WELL_BG, Stroke::new(1.0, EDGE_DIM));
+    ui.painter().rect(rect, 6.0, WELL_BG, Stroke::new(1.0_f32, EDGE_DIM));
     let mut x = rect.left() + 2.0;
     let mut picked = None;
     for (i, (g, w)) in galleys.into_iter().zip(widths).enumerate() {
@@ -548,7 +548,7 @@ fn segments(ui: &mut Ui, id: &str, labels: &[String], on: Option<usize>, live: b
         x += w;
         let resp = ui.interact(r, ui.id().with((id, i)), Sense::click());
         if on == Some(i) {
-            ui.painter().rect(r, 4.5, if live { BRASS_WASH } else { Color32::TRANSPARENT }, Stroke::new(1.0, BRASS_DIM));
+            ui.painter().rect(r, 4.5, if live { BRASS_WASH } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, BRASS_DIM));
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 4.5, rgba(255, 244, 220, 16));
         }
@@ -564,7 +564,7 @@ fn segments(ui: &mut Ui, id: &str, labels: &[String], on: Option<usize>, live: b
 pub fn bar_divider(ui: &mut Ui) {
     let h = ui.available_height();
     let (r, _) = ui.allocate_exact_size(egui::vec2(5.0, h), Sense::hover());
-    ui.painter().line_segment([r.center() - egui::vec2(0.0, h * 0.3), r.center() + egui::vec2(0.0, h * 0.3)], Stroke::new(1.0, EDGE_DIM));
+    ui.painter().line_segment([r.center() - egui::vec2(0.0, h * 0.3), r.center() + egui::vec2(0.0, h * 0.3)], Stroke::new(1.0_f32, EDGE_DIM));
 }
 
 /// Full-width menu entry: icon, label and an optional trailing hint (hotkey, caret).
@@ -614,12 +614,12 @@ pub fn placeholder(text: &str) -> RichText {
 
 /// Solid brass call to action.
 pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).bold().color(INK)).fill(BRASS).stroke(Stroke::new(1.0, BRASS_BRIGHT))
+    egui::Button::new(RichText::new(text).bold().color(INK)).fill(BRASS).stroke(Stroke::new(1.0_f32, BRASS_BRIGHT))
 }
 
 /// Button tinted by meaning (war, peace, money) without shouting.
 pub fn tinted_button(text: impl Into<String>, tint: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).small().bold().color(tint)).fill(with_alpha(tint, 26)).stroke(Stroke::new(1.0, with_alpha(tint, 90)))
+    egui::Button::new(RichText::new(text).small().bold().color(tint)).fill(with_alpha(tint, 26)).stroke(Stroke::new(1.0_f32, with_alpha(tint, 90)))
 }
 
 /// One option in a group: brass when chosen, quiet otherwise.
@@ -627,7 +627,7 @@ pub fn option_button(text: impl Into<String>, on: bool) -> egui::Button<'static>
     let t = RichText::new(text).small().color(if on { TEXT_HEAD } else { TEXT_DIM });
     egui::Button::new(if on { t.bold() } else { t })
         .fill(if on { BRASS_WASH } else { PILL_BG })
-        .stroke(Stroke::new(1.0, if on { BRASS } else { EDGE_DIM }))
+        .stroke(Stroke::new(1.0_f32, if on { BRASS } else { EDGE_DIM }))
 }
 
 /// Borderless square icon button.
@@ -691,7 +691,7 @@ pub fn action_button(ui: &mut Ui, enabled: bool, glyph: &str, label: &str, key: 
         } else {
             rgba(255, 244, 220, 6)
         };
-        p.rect(rect, 5.0, fill, Stroke::new(1.0, if hot { with_alpha(col, 150) } else { EDGE_DIM }));
+        p.rect(rect, 5.0, fill, Stroke::new(1.0_f32, if hot { with_alpha(col, 150) } else { EDGE_DIM }));
         let cy = rect.center().y;
         p.text(Pos2::new(rect.left() + 8.0 + 7.0 * s, cy), Align2::CENTER_CENTER, glyph, font_icon(12.0 * s), col);
         p.galley(Pos2::new(rect.left() + 12.0 + 14.0 * s, cy - g.size().y * 0.5), g, col);
@@ -710,7 +710,7 @@ pub fn confirm_button(ui: &mut Ui, id: egui::Id, enabled: bool, glyph: &str, lab
     let armed = enabled && ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < ARMED_SECS);
     let resp = action_button(ui, enabled, if armed { icon::WARNING } else { glyph }, if armed { ask } else { label }, "", col);
     if armed {
-        ui.painter().rect_stroke(resp.rect, 5.0, Stroke::new(1.5, col));
+        ui.painter().rect_stroke(resp.rect, 5.0, Stroke::new(1.5_f32, col));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     let clicked = enabled && resp.clicked();
@@ -770,7 +770,7 @@ pub fn building_tile(ui: &mut Ui, width: f32, glyph: &str, name: &str, sub: &str
             (rgba(255, 244, 220, 5), rgba(222, 208, 178, 18), with_alpha(TEXT_DIM, 110), with_alpha(TEXT_DIM, 170), with_alpha(TEXT_DIM, 130))
         }
     };
-    ui.painter().rect(rect, 5.0, fill, Stroke::new(1.0, edge));
+    ui.painter().rect(rect, 5.0, fill, Stroke::new(1.0_f32, edge));
     let ic = 16.0 * s;
     ui.painter().text(Pos2::new(rect.left() + 7.0 + ic * 0.5, rect.center().y), Align2::CENTER_CENTER, glyph, font_icon(ic), icol);
     let x = rect.left() + 13.0 + ic;
@@ -794,7 +794,7 @@ pub fn slot_pips(ui: &mut Ui, used: usize, total: usize) -> Response {
         if i < used {
             ui.painter().rect_filled(r, 2.0, col);
         } else {
-            ui.painter().rect_stroke(r.shrink(0.5), 2.0, Stroke::new(1.0, BRASS_DIM));
+            ui.painter().rect_stroke(r.shrink(0.5), 2.0, Stroke::new(1.0_f32, BRASS_DIM));
         }
     }
     resp
@@ -822,7 +822,7 @@ pub fn labelled_meter(ui: &mut Ui, label: &str, value: &str, frac: f32, fill: Co
 pub fn paint_keycap(p: &egui::Painter, center: Pos2, key: &str, size: f32, on: bool) {
     let g = p.layout_no_wrap(key.to_owned(), font_bold(size), if on { INK } else { TEXT_DIM });
     let r = Rect::from_center_size(center, egui::vec2((g.size().x + 6.0).max(size + 4.0), size + 3.5));
-    p.rect(r, 3.0, if on { BRASS_BRIGHT } else { rgba(255, 244, 220, 20) }, Stroke::new(1.0, if on { BRASS } else { EDGE_DIM }));
+    p.rect(r, 3.0, if on { BRASS_BRIGHT } else { rgba(255, 244, 220, 20) }, Stroke::new(1.0_f32, if on { BRASS } else { EDGE_DIM }));
     p.galley(r.center() - g.size() * 0.5, g, TEXT_DIM);
 }
 
@@ -879,7 +879,7 @@ pub fn group_header(ui: &mut Ui, open: bool, glyph: &str, label: &str, count: &s
 
 pub fn paint_row_bg(p: &egui::Painter, rect: Rect, hot: bool, on: bool) {
     if on {
-        p.rect(rect, 4.0, BRASS_WASH, Stroke::new(1.0, BRASS_DIM));
+        p.rect(rect, 4.0, BRASS_WASH, Stroke::new(1.0_f32, BRASS_DIM));
     } else if hot {
         p.rect_filled(rect, 4.0, rgba(255, 244, 220, 14));
     }
@@ -1025,7 +1025,7 @@ pub fn table_head(ui: &mut Ui, weights: &[f32], heads: &[(&str, bool, &str)]) {
             ui.interact(r, ui.id().with(("head", *cap)), Sense::hover()).on_hover_text(*tip);
         }
     }
-    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, EDGE_DIM));
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, EDGE_DIM));
 }
 
 pub fn table_row(ui: &mut Ui, h: f32, idx: usize) -> Rect {

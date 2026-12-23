@@ -806,7 +806,7 @@ fn paint_posture_icon(painter: &egui::Painter, center: Pos2, radius: f32, postur
             center,
             radius,
             Color32::from_rgba_unmultiplied(16, 22, 32, 245),
-            Stroke::new(1.25, col),
+            Stroke::new(1.25_f32, col),
         );
     }
     let s = radius * if medallion { 0.56 } else { 0.80 };
@@ -882,11 +882,11 @@ fn posture_toggle_button(ui: &mut egui::Ui, posture: UnitPosture, active: bool, 
             Color32::from_rgba_unmultiplied(24, 32, 46, 175)
         };
         let stroke = if active {
-            Stroke::new(1.2, col)
+            Stroke::new(1.2_f32, col)
         } else if hovered {
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150))
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150))
         } else {
-            Stroke::new(1.0, EDGE_DIM)
+            Stroke::new(1.0_f32, EDGE_DIM)
         };
         let p = ui.painter();
         p.rect(rect, egui::Rounding::same(4.0), fill, stroke);
@@ -4257,7 +4257,7 @@ impl App {
         } else {
             (if hot { PILL_HOVER } else { PILL_BG }, TEXT_HEAD)
         };
-        ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, if paused || voted { tint } else { EDGE_DIM }));
+        ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0_f32, if paused || voted { tint } else { EDGE_DIM }));
         let glyph = if paused { icon::PLAY } else { icon::PAUSE };
         ui.painter().text(egui::pos2(rect.left() + 16.0 * s, rect.center().y), Align2::CENTER_CENTER, glyph, font_icon(13.5 * s), fg);
         if let Some(g) = vg {
@@ -4311,7 +4311,7 @@ impl App {
         let pill = |ui: &mut egui::Ui, glyph: &str, text: String, bg: Color32, edge: Color32, tip: &str| {
             let resp = egui::Frame::none()
                 .fill(bg)
-                .stroke(Stroke::new(1.0, edge))
+                .stroke(Stroke::new(1.0_f32, edge))
                 .rounding(14.0)
                 .inner_margin(egui::Margin::symmetric(11.0, 4.0))
                 .show(ui, |ui| ui.label(RichText::new(iconed(glyph, text)).bold().color(TEXT_HEAD)))
@@ -5571,7 +5571,7 @@ impl App {
                 let phase = (t * speed + k as f32 * 0.5).fract();
                 let r = 10.0 + 26.0 * phase;
                 let a = ((1.0 - phase) * 220.0) as u8;
-                painter.circle_stroke(p, r, Stroke::new(2.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a)));
+                painter.circle_stroke(p, r, Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a)));
             }
         }
     }
@@ -7202,7 +7202,7 @@ impl App {
                     let accent = self.tool.accent();
                     let pulse = 0.72 + 0.28 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
                     let col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (175.0 * pulse) as u8);
-                    painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(3.0, col));
+                    painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(3.0_f32, col));
                 }
             });
     }
@@ -7337,12 +7337,12 @@ impl App {
         // Badge plate with a soft drop shadow so it lifts off the terrain.
         let plate = |pts: Vec<Pos2>, fill: Color32, rim: Stroke| {
             let shade = pts.iter().map(|p| *p + egui::vec2(0.6, 1.8)).collect();
-            painter.add(egui::Shape::convex_polygon(shade, Color32::from_black_alpha(95), Stroke::new(2.6, Color32::from_black_alpha(55))));
+            painter.add(egui::Shape::convex_polygon(shade, Color32::from_black_alpha(95), Stroke::new(2.6_f32, Color32::from_black_alpha(55))));
             painter.add(egui::Shape::convex_polygon(pts, fill, rim));
         };
         let ring = |c: Pos2, r: f32, boxed: bool| {
-            painter.circle_stroke(c, r, Stroke::new(4.0, Color32::from_black_alpha(110)));
-            painter.circle_stroke(c, r, Stroke::new(2.0, if boxed { SEA } else { BRASS_BRIGHT }));
+            painter.circle_stroke(c, r, Stroke::new(4.0_f32, Color32::from_black_alpha(110)));
+            painter.circle_stroke(c, r, Stroke::new(2.0_f32, if boxed { SEA } else { BRASS_BRIGHT }));
         };
         let human = self.campaign.live_player();
         let fog = c.fog_active();
@@ -7358,7 +7358,7 @@ impl App {
             let min_rank = if alt > 0.9 { 8 } else if alt > 0.5 { 6 } else if alt > 0.25 { 4 } else { 0 };
             for city in self.world.places.iter().filter(|p| p.pop_rank >= min_rank) {
                 if let Some(sp) = self.screen_with(&proj, city.lat_rad, city.lon_rad) {
-                    painter.circle(sp, 1.7, rgba(235, 230, 210, 190), Stroke::new(1.0, Color32::from_black_alpha(110)));
+                    painter.circle(sp, 1.7, rgba(235, 230, 210, 190), Stroke::new(1.0_f32, Color32::from_black_alpha(110)));
                     let h = 12.0 * map_s;
                     halo_text(painter, sp + egui::vec2(5.0, -h), &city.name, font(9.6 * map_s), rgba(232, 228, 216, 185), 90);
                 }
@@ -7407,9 +7407,9 @@ impl App {
                 let fl = ci.fort_level();
                 if fl >= 1 {
                     let r = if ci.is_capital { 10.5 } else { 6.2 + 1.6 * ci.size };
-                    painter.circle_stroke(sp, r, Stroke::new(1.4, BRASS));
+                    painter.circle_stroke(sp, r, Stroke::new(1.4_f32, BRASS));
                     if fl >= 2 {
-                        painter.circle_stroke(sp, r + 2.8, Stroke::new(1.3, Color32::from_rgb(245, 215, 130)));
+                        painter.circle_stroke(sp, r + 2.8, Stroke::new(1.3_f32, Color32::from_rgb(245, 215, 130)));
                     }
                 }
             }
@@ -7423,7 +7423,7 @@ impl App {
                     sp + egui::vec2(-hr, 0.0),
                 ];
                 let hcol = Color32::from_rgba_unmultiplied(120, 210, 250, if hidden { 110 } else { 215 });
-                painter.add(egui::Shape::closed_line(hpts, Stroke::new(1.3, hcol)));
+                painter.add(egui::Shape::closed_line(hpts, Stroke::new(1.3_f32, hcol)));
             }
             if ci.is_capital {
                 painter.circle_filled(sp + egui::vec2(0.0, 0.8), 7.0, Color32::from_black_alpha(70));
@@ -7433,16 +7433,16 @@ impl App {
                     let tri = vec![pts[2 * k], pts[(2 * k + 1) % 10], sp, pts[(2 * k + 9) % 10]];
                     painter.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
                 }
-                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2, rim)));
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2_f32, rim)));
             } else {
                 let r = 3.2 + 1.6 * ci.size;
                 painter.circle_filled(sp + egui::vec2(0.4, 1.2), r + 1.6, Color32::from_black_alpha(80));
-                painter.circle(sp, r, col, Stroke::new(1.3, rim));
+                painter.circle(sp, r, col, Stroke::new(1.3_f32, rim));
             }
             if !hidden {
                 if building_site {
                     let r_arc = 6.2 + 1.6 * ci.size;
-                    painter.circle_stroke(sp, r_arc, Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 196, 118, 70)));
+                    painter.circle_stroke(sp, r_arc, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(230, 196, 118, 70)));
                     draw_progress_arc(sp, r_arc, ci.build_progress(), BRASS, 2.0);
                 } else if let Some(proj) = &ci.building_in_progress {
                     if human == Some(ci.owner) || c.is_observer() {
@@ -7454,12 +7454,12 @@ impl App {
                     if h.blockade > 0.3 {
                         let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
                         let a = (120.0 + 120.0 * h.blockade) as u8;
-                        painter.circle_stroke(sp, 10.5 + 2.0 * pulse, Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 70, 50, a)));
+                        painter.circle_stroke(sp, 10.5 + 2.0 * pulse, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(255, 70, 50, a)));
                     }
                 }
             }
             if self.tool == Tool::BuildRoad && self.hud.road_from == Some(SiteRef::City(ci.id)) {
-                painter.circle_stroke(sp, 13.0, Stroke::new(2.2, BRASS));
+                painter.circle_stroke(sp, 13.0, Stroke::new(2.2_f32, BRASS));
             }
             let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
             if !hidden && !matches!(atk, SiteAttackStatus::Calm) {
@@ -7485,7 +7485,7 @@ impl App {
                     sp,
                     5.0 + 2.0 * pulse,
                     Stroke::new(
-                        1.4,
+                        1.4_f32,
                         Color32::from_rgba_unmultiplied(head_col.r(), head_col.g(), head_col.b(), (130.0 + 90.0 * (1.0 - pulse)) as u8),
                     ),
                 );
@@ -7498,7 +7498,7 @@ impl App {
             let a = 0.15 + 0.50 * g.freshness(c.sim_days);
             let col = c32(lighten(c.polities[g.owner].color, 0.45), a);
             let fill = rgba(12, 16, 24, (a * 210.0) as u8);
-            let stroke = Stroke::new(1.4, col);
+            let stroke = Stroke::new(1.4_f32, col);
             let outline = match g.kind {
                 ContactKind::Army => vec![
                     sp + egui::vec2(-12.0, -9.0) * badge_s,
@@ -7571,7 +7571,7 @@ impl App {
                     let col = c32(lighten(c.polities[owner].color, 0.6), alpha);
                     for k in (0..n).step_by(2) {
                         if let (Some(a), Some(b)) = (pts[k], pts[k + 1]) {
-                            painter.line_segment([a, b], Stroke::new(1.2, col));
+                            painter.line_segment([a, b], Stroke::new(1.2_f32, col));
                         }
                     }
                 }
@@ -7584,7 +7584,7 @@ impl App {
             if b.fanned {
                 painter.line_segment(
                     [b.anchor, b.pos],
-                    Stroke::new(1.1, Color32::from_rgba_unmultiplied(230, 236, 248, 125)),
+                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(230, 236, 248, 125)),
                 );
                 painter.circle_filled(b.anchor, 2.2, Color32::from_rgba_unmultiplied(245, 248, 255, 190));
             }
@@ -7609,10 +7609,10 @@ impl App {
                         sp + egui::vec2(0.0, 11.5) * badge_s,
                         sp + egui::vec2(-11.0, 0.0) * badge_s,
                     ];
-                    plate(diamond, col, Stroke::new(1.5, Color32::from_rgb(247, 240, 224)));
+                    plate(diamond, col, Stroke::new(1.5_f32, Color32::from_rgb(247, 240, 224)));
                     painter.text(sp, Align2::CENTER_CENTER, icon::BINOCULARS, font_icon(11.0 * badge_s), text_on(col));
                     if sc.embarked {
-                        painter.line_segment([sp + egui::vec2(-8.0, 13.5), sp + egui::vec2(8.0, 13.5)], Stroke::new(2.0, Color32::from_rgb(90, 150, 220)));
+                        painter.line_segment([sp + egui::vec2(-8.0, 13.5), sp + egui::vec2(8.0, 13.5)], Stroke::new(2.0_f32, Color32::from_rgb(90, 150, 220)));
                     }
                     if sc.health < 99.5 {
                         let w = 18.0;
@@ -7622,7 +7622,7 @@ impl App {
                         painter.rect_filled(Rect::from_min_size(bar.min, egui::vec2(w * frac, 2.5)), 1.0, health_color(frac));
                     }
                     if sc.harried {
-                        painter.circle_stroke(sp, 14.0 + 2.0 * (t_anim * 9.0).sin(), Stroke::new(1.6, Color32::from_rgb(255, 90, 70)));
+                        painter.circle_stroke(sp, 14.0 + 2.0 * (t_anim * 9.0).sin(), Stroke::new(1.6_f32, Color32::from_rgb(255, 90, 70)));
                     }
                     if is_sel {
                         ring(sp, 16.0, false);
@@ -7651,7 +7651,7 @@ impl App {
                     } else {
                         supply_rim(&a.supply)
                     };
-                    plate(shield, col, Stroke::new(1.6, stroke_col));
+                    plate(shield, col, Stroke::new(1.6_f32, stroke_col));
                     painter.text(
                         sp + egui::vec2(0.0, -2.0 * badge_s),
                         Align2::CENTER_CENTER,
@@ -7662,7 +7662,7 @@ impl App {
                     if let Some(m) = a.muster {
                         let arc_col = if m.stalled { BAD } else if m.paused { TEXT_DIM } else { WARN };
                         // Still in training: the ring fills as men arrive.
-                        painter.circle_stroke(sp, 15.5 * badge_s, Stroke::new(3.4, Color32::from_black_alpha(120)));
+                        painter.circle_stroke(sp, 15.5 * badge_s, Stroke::new(3.4_f32, Color32::from_black_alpha(120)));
                         draw_progress_arc(sp, 15.5 * badge_s, a.muster_progress(), arc_col, 2.2);
                     }
                     if a.embarked {
@@ -7675,7 +7675,7 @@ impl App {
                         painter.add(egui::Shape::convex_polygon(
                             hull,
                             Color32::from_rgb(70, 120, 190),
-                            Stroke::new(1.0, Color32::WHITE),
+                            Stroke::new(1.0_f32, Color32::WHITE),
                         ));
                     }
                     if !a.embarked && a.entrenchment >= 0.15 {
@@ -7688,14 +7688,14 @@ impl App {
                             sp + egui::vec2(10.0, 11.5),
                             sp + egui::vec2(14.5, 4.5),
                         ];
-                        painter.add(egui::Shape::line(lip, Stroke::new(1.8, trench_col)));
+                        painter.add(egui::Shape::line(lip, Stroke::new(1.8_f32, trench_col)));
                         if a.entrenchment >= 0.70 {
                             let outer = vec![
                                 sp + egui::vec2(-12.0, 13.0),
                                 sp + egui::vec2(0.0, 17.0),
                                 sp + egui::vec2(12.0, 13.0),
                             ];
-                            painter.add(egui::Shape::line(outer, Stroke::new(1.3, trench_col)));
+                            painter.add(egui::Shape::line(outer, Stroke::new(1.3_f32, trench_col)));
                         }
                     }
                     if a.is_routing() {
@@ -7706,14 +7706,14 @@ impl App {
                         painter.circle_stroke(
                             sp,
                             15.0 + 2.0 * (t_anim * 8.0).sin(),
-                            Stroke::new(1.6, Color32::from_rgb(255, 150, 60)),
+                            Stroke::new(1.6_f32, Color32::from_rgb(255, 150, 60)),
                         );
                     }
                     if a.landing_penalty_days > 0.0 {
                         painter.circle_stroke(
                             sp,
                             14.0,
-                            Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 210, 120, 200)),
+                            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 210, 120, 200)),
                         );
                     }
                     if is_sel {
@@ -7740,10 +7740,10 @@ impl App {
                         plate(
                             vec![foot, foot + egui::vec2(0.0, -h) * badge_s, foot + egui::vec2(w, 0.0) * badge_s],
                             sail,
-                            Stroke::new(0.6, Color32::from_black_alpha(120)),
+                            Stroke::new(0.6_f32, Color32::from_black_alpha(120)),
                         );
                     }
-                    plate(hull, col, Stroke::new(1.5, sail));
+                    plate(hull, col, Stroke::new(1.5_f32, sail));
                     painter.text(
                         sp + egui::vec2(0.0, 0.5 * badge_s),
                         Align2::CENTER_CENTER,
@@ -7755,7 +7755,7 @@ impl App {
                         painter.circle_stroke(
                             sp,
                             16.0 + 2.0 * (t_anim * 8.0).sin(),
-                            Stroke::new(1.5, Color32::from_rgb(120, 220, 255)),
+                            Stroke::new(1.5_f32, Color32::from_rgb(120, 220, 255)),
                         );
                     }
                     if is_sel {
@@ -7783,11 +7783,11 @@ impl App {
                         let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
                         let r = 19.0 + 3.0 * pulse;
                         let col = Color32::from_rgba_unmultiplied(255, 120, 70, (170.0 + 70.0 * pulse) as u8);
-                        painter.circle_stroke(sp, r, Stroke::new(1.8, col));
+                        painter.circle_stroke(sp, r, Stroke::new(1.8_f32, col));
                         for k in 0..4 {
                             let a = k as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
                             let d = egui::vec2(a.cos(), a.sin());
-                            painter.line_segment([sp + d * (r - 5.0), sp + d * (r + 5.0)], Stroke::new(2.0, col));
+                            painter.line_segment([sp + d * (r - 5.0), sp + d * (r + 5.0)], Stroke::new(2.0_f32, col));
                         }
                     }
                 }
@@ -7798,8 +7798,8 @@ impl App {
                     let to = badges.iter().find(|b| b.unit == PursuitTarget::Army(tid)).map(|b| b.pos);
                     if let (Some(a), Some(b)) = (from, to) {
                         let col = Color32::from_rgba_unmultiplied(120, 230, 225, 175);
-                        painter.line_segment([a, b], Stroke::new(1.5, col));
-                        painter.circle_stroke(b, 20.0, Stroke::new(1.5, col));
+                        painter.line_segment([a, b], Stroke::new(1.5_f32, col));
+                        painter.circle_stroke(b, 20.0, Stroke::new(1.5_f32, col));
                     }
                 }
             }
@@ -7811,8 +7811,8 @@ impl App {
                 let pulse = 0.5 + 0.5 * (t_anim * 4.5).sin();
                 let r = 18.0 + 4.0 * pulse;
                 let col = Color32::from_rgba_unmultiplied(245, 200, 90, (185.0 + 60.0 * pulse) as u8);
-                painter.circle_stroke(sp, r, Stroke::new(2.0, col));
-                painter.circle_stroke(sp, r + 4.5, Stroke::new(1.2, Color32::from_rgba_unmultiplied(245, 95, 85, 180)));
+                painter.circle_stroke(sp, r, Stroke::new(2.0_f32, col));
+                painter.circle_stroke(sp, r + 4.5, Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(245, 95, 85, 180)));
                 let label = format!("Target: {}", wt.label);
                 let g = painter.layout_no_wrap(label.clone(), font_bold(10.5 * map_s), col).size();
                 halo_text(painter, sp + egui::vec2(-g.x * 0.5, -r - 6.0 - g.y), &label, font_bold(10.5 * map_s), col, 200);
@@ -7831,12 +7831,12 @@ impl App {
                     let frac = (progress / CAPTURE_DAYS).clamp(0.0, 1.0);
                     let att_col = c32(lighten(c.polities[attacker].color, 0.35), 1.0);
                     let pulse = 0.5 + 0.5 * (t_anim * 6.0).sin();
-                    painter.circle_stroke(sp, 13.5, Stroke::new(4.0, Color32::from_rgba_unmultiplied(10, 12, 18, 210)));
+                    painter.circle_stroke(sp, 13.5, Stroke::new(4.0_f32, Color32::from_rgba_unmultiplied(10, 12, 18, 210)));
                     siege_ring_colored(painter, sp, 13.5, frac.max(0.06), att_col);
                     painter.circle_stroke(
                         sp,
                         16.5 + 2.0 * pulse,
-                        Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 130, 70, 180)),
+                        Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(255, 130, 70, 180)),
                     );
 
                     // Compact siege pill directly above the site.
@@ -7850,7 +7850,7 @@ impl App {
                     let pill_h = galley.size().y + 7.0;
                     let pill = Rect::from_center_size(sp + egui::vec2(0.0, -24.0), egui::vec2(pill_w, pill_h));
                     painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(14, 14, 22, 230));
-                    painter.rect_stroke(pill, 4.0, Stroke::new(1.0, att_col));
+                    painter.rect_stroke(pill, 4.0, Stroke::new(1.0_f32, att_col));
                     painter.galley(
                         egui::pos2(pill.center().x - galley.size().x * 0.5, pill.top() + 2.0),
                         galley,
@@ -7877,7 +7877,7 @@ impl App {
                     painter.circle_stroke(
                         sp,
                         13.5 + 1.8 * pulse,
-                        Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 200, 75, 220)),
+                        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 200, 75, 220)),
                     );
                     let tag = format!("Contested, {attackers} v {defenders}");
                     let galley = painter.layout_no_wrap(tag, font_bold(9.5 * map_s), WARN);
@@ -7886,7 +7886,7 @@ impl App {
                         galley.size() + egui::vec2(8.0, 4.0),
                     );
                     painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(16, 14, 20, 220));
-                    painter.rect_stroke(pill, 4.0, Stroke::new(1.0, WARN));
+                    painter.rect_stroke(pill, 4.0, Stroke::new(1.0_f32, WARN));
                     painter.galley(pill.min + egui::vec2(4.0, 2.0), galley, WARN);
                     occupied.push(pill.expand(2.0));
                 }
@@ -7988,14 +7988,14 @@ impl App {
                         painter.circle_stroke(
                             sp,
                             13.0 + 2.5 * pulse,
-                            Stroke::new(1.8, Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 195)),
+                            Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 195)),
                         );
                     }
                     let g = painter.layout_no_wrap(text, pill_font.clone(), fg);
                     let sz = g.size() + egui::vec2(10.0, 4.0);
                     let r = Rect::from_center_size(sp + egui::vec2(0.0, -21.0), sz);
                     painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(10, 14, 22, 225));
-                    painter.rect_stroke(r, 4.0, Stroke::new(1.2, border));
+                    painter.rect_stroke(r, 4.0, Stroke::new(1.2_f32, border));
                     painter.galley(r.min + egui::vec2(5.0, 2.0), g, Color32::WHITE);
                 };
                 match self.tool {
@@ -8081,7 +8081,7 @@ impl App {
                                     painter.circle_stroke(
                                         sp,
                                         12.0 + 2.0 * pulse,
-                                        Stroke::new(1.6, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 185)),
+                                        Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 185)),
                                     );
                                 }
                             }
@@ -8098,7 +8098,7 @@ impl App {
         if let Some((a, b)) = self.box_select {
             let r = Rect::from_two_pos(a, b);
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(120, 210, 255, 36));
-            painter.rect_stroke(r, 2.0, Stroke::new(1.4, Color32::from_rgba_unmultiplied(150, 230, 255, 220)));
+            painter.rect_stroke(r, 2.0, Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(150, 230, 255, 220)));
         }
         let ui_s = self.settings.ui_font_scale;
         // Toast and world-building notice stack just above the command dock, on
@@ -8112,7 +8112,7 @@ impl App {
             let ic = 17.0 * ui_s;
             let size = g.size() + egui::vec2(ic + 34.0, 15.0);
             let r = Rect::from_min_size(egui::pos2(rect.center().x - size.x * 0.5, floor - size.y), size);
-            top.rect(r, 9.0, a(CARD_BG), Stroke::new(1.0, a(with_alpha(col, 170))));
+            top.rect(r, 9.0, a(CARD_BG), Stroke::new(1.0_f32, a(with_alpha(col, 170))));
             top.text(egui::pos2(r.left() + 13.0 + ic * 0.5, r.center().y), Align2::CENTER_CENTER, glyph, font_icon(ic), a(col));
             top.galley(egui::pos2(r.left() + ic + 21.0, r.center().y - g.size().y * 0.5), g, a(TEXT_HEAD));
             if let Some(f) = bar {
@@ -8164,7 +8164,7 @@ impl App {
                 if let Some(site) = self.snap_order_site(pos, rect) {
                     let has_land = own_sel.iter().any(|u| matches!(u, PursuitTarget::Army(_) | PursuitTarget::Scout(_)));
                     if has_land || site.water.is_some() {
-                        painter.circle_stroke(site.screen, 13.5, Stroke::new(1.8, BRASS));
+                        painter.circle_stroke(site.screen, 13.5, Stroke::new(1.8_f32, BRASS));
                     }
                 }
             }
@@ -8329,12 +8329,12 @@ impl App {
                         if let Some((wl, wo)) = water {
                             if let Some(wsp) = self.screen(wl, wo, rect) {
                                 let cyan = Color32::from_rgb(90, 220, 255);
-                                painter.line_segment([pos, wsp], Stroke::new(1.6, cyan));
+                                painter.line_segment([pos, wsp], Stroke::new(1.6_f32, cyan));
                                 painter.circle_filled(wsp, 4.5, cyan);
-                                painter.circle_stroke(pos, 10.0, Stroke::new(1.8, cyan));
+                                painter.circle_stroke(pos, 10.0, Stroke::new(1.8_f32, cyan));
                             }
                         } else {
-                            painter.circle_stroke(pos, 10.0, Stroke::new(1.8, Tool::FoundCity.accent()));
+                            painter.circle_stroke(pos, 10.0, Stroke::new(1.8_f32, Tool::FoundCity.accent()));
                         }
                         let kind_lbl = if water.is_some() {
                             "port city"
@@ -8526,7 +8526,7 @@ fn paint_map_tip(p: &egui::Painter, at: Pos2, rect: Rect, s: f32, tips: &[MapTip
     }
     let card = Rect::from_min_size(min, size);
     p.rect_filled(card.translate(egui::vec2(0.0, 3.0)).expand(1.5), 8.0, Color32::from_black_alpha(80));
-    p.rect(card, 7.0, CARD_BG, Stroke::new(1.0, EDGE_DIM));
+    p.rect(card, 7.0, CARD_BG, Stroke::new(1.0_f32, EDGE_DIM));
     let (x, mut y) = (card.left() + pad.x, card.top() + pad.y);
     for (t, a, b, h) in lines {
         match t {
@@ -8555,7 +8555,7 @@ fn paint_map_tip(p: &egui::Painter, at: Pos2, rect: Rect, s: f32, tips: &[MapTip
                 }
             }
             MapTip::Rule => {
-                p.line_segment([egui::pos2(x, y + 3.5), egui::pos2(card.right() - pad.x, y + 3.5)], Stroke::new(1.0, EDGE_DIM));
+                p.line_segment([egui::pos2(x, y + 3.5), egui::pos2(card.right() - pad.x, y + 3.5)], Stroke::new(1.0_f32, EDGE_DIM));
             }
         }
         y += h + gap;
@@ -8600,7 +8600,7 @@ fn siege_ring_colored(painter: &egui::Painter, c: Pos2, r: f32, frac: f32, col: 
         })
         .collect();
     if pts.len() >= 2 {
-        painter.add(egui::Shape::line(pts, Stroke::new(3.0, col)));
+        painter.add(egui::Shape::line(pts, Stroke::new(3.0_f32, col)));
     }
 }
 

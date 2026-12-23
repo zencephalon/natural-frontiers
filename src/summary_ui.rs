@@ -242,7 +242,7 @@ pub fn show_campaign_summary(
     egui::Area::new(egui::Id::new("campaign_summary_modal")).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).order(egui::Order::Foreground).show(
         ctx,
         |ui| {
-            modal_frame().stroke(Stroke::new(1.0, BRASS)).show(ui, |ui| {
+            modal_frame().stroke(Stroke::new(1.0_f32, BRASS)).show(ui, |ui| {
                 ui.set_width(modal_w);
                 ui.set_min_height(modal_h);
                 ui.set_max_height(modal_h);
@@ -420,7 +420,7 @@ fn ranking(ui: &mut egui::Ui, c: &Campaign, ranked: &[usize], heads: &[(&str, &s
         let p = &c.polities[pid];
         let r = table_row(ui, 29.0 * s, k);
         if p.is_player && !c.is_observer() {
-            ui.painter().rect(r, 4.0, with_alpha(BRASS, 18), Stroke::new(1.0, BRASS_DIM));
+            ui.painter().rect(r, 4.0, with_alpha(BRASS, 18), Stroke::new(1.0_f32, BRASS_DIM));
         }
         let cols = columns(r, &w);
         cell_text(ui, cols[0], &(k + 1).to_string(), font(11.5 * s), if k == 0 { GOLD } else { TEXT_DIM }, true);
@@ -514,7 +514,7 @@ fn render_overview(ui: &mut egui::Ui, c: &Campaign, ranked: &[usize], scores: &[
             for aw in row {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(card_w, 58.0 * s), egui::Sense::hover());
                 let p = ui.painter().clone();
-                p.rect(r, 6.0, WELL_BG, Stroke::new(1.0, EDGE_DIM));
+                p.rect(r, 6.0, WELL_BG, Stroke::new(1.0_f32, EDGE_DIM));
                 let glyph = match aw.title {
                     "Greatest Empire" => icon::CROWN,
                     "Mistress of the Seas" => icon::ANCHOR,
@@ -647,13 +647,13 @@ fn render_timeline(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState, 
                 }
                 painter.add(egui::Shape::mesh(mesh));
                 let stroke_col = c32(lighten(pcol, 0.35), if focused == Some(pid) { 0.95 } else { 0.42 });
-                painter.add(egui::Shape::line(top_pts, Stroke::new(1.0, stroke_col)));
+                painter.add(egui::Shape::line(top_pts, Stroke::new(1.0_f32, stroke_col)));
             }
 
             // Horizontal % gridlines drawn lightly over the ribbons.
             for pct in [0, 25, 50, 75, 100] {
                 let y = chart.bottom() - (pct as f32 / 100.0) * chart.height();
-                painter.line_segment([Pos2::new(chart.left(), y), Pos2::new(chart.right(), y)], Stroke::new(0.8, rgba(255, 244, 220, 30)));
+                painter.line_segment([Pos2::new(chart.left(), y), Pos2::new(chart.right(), y)], Stroke::new(0.8_f32, rgba(255, 244, 220, 30)));
                 painter.text(Pos2::new(chart.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{pct}%"), font(10.0 * font_scale), TEXT_DIM);
             }
         } else {
@@ -673,7 +673,7 @@ fn render_timeline(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState, 
             for step in 0..=4 {
                 let frac = step as f32 / 4.0;
                 let y = chart.bottom() - frac * chart.height();
-                painter.line_segment([Pos2::new(chart.left(), y), Pos2::new(chart.right(), y)], Stroke::new(0.8, EDGE_DIM));
+                painter.line_segment([Pos2::new(chart.left(), y), Pos2::new(chart.right(), y)], Stroke::new(0.8_f32, EDGE_DIM));
                 painter.text(
                     Pos2::new(chart.left() - 6.0, y),
                     Align2::RIGHT_CENTER,
@@ -704,7 +704,7 @@ fn render_timeline(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState, 
                 } else if is_spotlight {
                     2.4
                 } else {
-                    1.8
+                    1.8_f32
                 };
                 let line_col = c32(lighten(pcol, if is_focus { 0.25 } else { 0.12 }), line_alpha);
 
@@ -739,7 +739,7 @@ fn render_timeline(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState, 
             let frac = t as f32 / x_ticks as f32;
             let day = min_day + frac * (max_day - min_day);
             let x = chart.left() + frac * chart.width();
-            painter.line_segment([Pos2::new(x, chart.bottom()), Pos2::new(x, chart.bottom() + 4.0)], Stroke::new(1.0, EDGE_DIM));
+            painter.line_segment([Pos2::new(x, chart.bottom()), Pos2::new(x, chart.bottom() + 4.0)], Stroke::new(1.0_f32, EDGE_DIM));
             let align = if t == 0 {
                 Align2::LEFT_TOP
             } else if t == x_ticks {
@@ -770,7 +770,7 @@ fn render_timeline(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState, 
             taken.push(x);
             let (glyph, col, _) = milestone_look(m.kind);
             let at = Pos2::new(x, rail_y);
-            painter.vline(x, (rail_y + 7.0 * font_scale)..=chart.bottom(), Stroke::new(1.0, with_alpha(col, 46)));
+            painter.vline(x, (rail_y + 7.0 * font_scale)..=chart.bottom(), Stroke::new(1.0_f32, with_alpha(col, 46)));
             painter.text(at, Align2::CENTER_CENTER, glyph, font_icon(11.0 * font_scale), col);
             let hit = Rect::from_center_size(at, Vec2::splat(14.0 * font_scale));
             ui.interact(hit, ui.id().with(("pin", m.day.to_bits(), m.polity, m.kind as u8)), egui::Sense::hover())
@@ -790,7 +790,7 @@ fn render_timeline(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState, 
                 let sample = &samples[nearest_idx];
                 let sx = day_to_x(sample.day);
 
-                painter.line_segment([Pos2::new(sx, chart.top()), Pos2::new(sx, chart.bottom())], Stroke::new(1.1, BRASS_BRIGHT));
+                painter.line_segment([Pos2::new(sx, chart.top()), Pos2::new(sx, chart.bottom())], Stroke::new(1.1_f32, BRASS_BRIGHT));
 
                 // Compute readout rows sorted descending at `sample`.
                 let total_raw: f32 = if metric == TimelineMetric::TerritoryShare {
@@ -895,7 +895,7 @@ fn realm_key(ui: &mut egui::Ui, name: &str, col: Color32, on: bool, faded: bool)
     } else {
         PILL_BG
     };
-    p.rect(r, 5.0, fill, Stroke::new(1.0, if on { BRASS } else { EDGE_DIM }));
+    p.rect(r, 5.0, fill, Stroke::new(1.0_f32, if on { BRASS } else { EDGE_DIM }));
     paint_crest(
         p,
         Pos2::new(r.left() + 13.0 * s, r.center().y),

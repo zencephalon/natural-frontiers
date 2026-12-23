@@ -472,8 +472,8 @@ impl App {
             let private = matches!(ping.channel, ChatChannel::Private(_));
             let base = if private { WHISPER } else { BRASS_BRIGHT };
             let phase = (*age * 2.4).fract();
-            painter.circle_stroke(sp, 10.0 + phase * 26.0, Stroke::new(2.0, with_alpha(base, ((1.0 - phase) * fade * 220.0) as u8)));
-            painter.circle_stroke(sp, 6.5, Stroke::new(1.8, with_alpha(base, (fade * 235.0) as u8)));
+            painter.circle_stroke(sp, 10.0 + phase * 26.0, Stroke::new(2.0_f32, with_alpha(base, ((1.0 - phase) * fade * 220.0) as u8)));
+            painter.circle_stroke(sp, 6.5, Stroke::new(1.8_f32, with_alpha(base, (fade * 235.0) as u8)));
             painter.circle_filled(sp, 3.0, with_alpha(base, (fade * 235.0) as u8));
             let text = format!("{}: {}", ping.from_name, ping.label);
             let text = if private { iconed(icon::LOCK_SIMPLE, text) } else { text };
