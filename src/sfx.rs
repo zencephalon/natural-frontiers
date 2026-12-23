@@ -148,7 +148,7 @@ impl SfxCue {
             SfxCue::UiClick | SfxCue::UiTab | SfxCue::SpeedTick => 45,
             SfxCue::Pause | SfxCue::Resume => 100,
             SfxCue::OrderArmy | SfxCue::OrderFleet | SfxCue::OrderScout => 250,
-            SfxCue::Battle | SfxCue::BattleNaval => 2600,
+            SfxCue::Battle | SfxCue::BattleNaval => 4200,
             SfxCue::SiegeBell | SfxCue::Approach | SfxCue::Unrest | SfxCue::Supremacy => 2500,
             SfxCue::WarHorn | SfxCue::CityCapture | SfxCue::CityLost | SfxCue::SiegeLifted | SfxCue::Rout => 1500,
             _ => 300,
@@ -209,16 +209,29 @@ struct Voice {
     pos: usize,
     /// Left and right gain.
     gains: [f32; 2],
+    /// Set from the playback thread to fade this voice out early.
+    release: Arc<AtomicBool>,
+    /// 1 while sounding, falling to 0 once released.
+    env: f32,
 }
+
+/// How long a released voice takes to fall silent.
+const RELEASE: Duration = Duration::from_millis(180);
 
 impl Iterator for Voice {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
         let s = *self.clip.samples.get(self.pos)?;
+        if self.release.load(Ordering::Relaxed) {
+            self.env -= 1.0 / (RELEASE.as_secs_f32() * self.clip.sample_rate as f32 * self.clip.channels as f32);
+            if self.env <= 0.0 {
+                return None;
+            }
+        }
         let side = if self.clip.channels == 2 { self.pos % 2 } else { 0 };
         self.pos += 1;
-        Some(s as f32 / 32_768.0 * self.gains[side])
+        Some(s as f32 / 32_768.0 * self.gains[side] * self.env)
     }
 }
 
@@ -356,7 +369,7 @@ impl SfxPlayer {
                     }
                 };
                 let _ = ready_tx.send(true);
-                let mut active: VecDeque<rodio::Sink> = VecDeque::with_capacity(MAX_ACTIVE_SINKS);
+                let mut active: VecDeque<(SfxCue, Arc<AtomicBool>, rodio::Sink)> = VecDeque::new();
                 let mut warm_era = None;
                 let mut to_warm: Vec<PathBuf> = Vec::new();
                 loop {
@@ -378,25 +391,31 @@ impl SfxPlayer {
                         warm_era = Some(req.era);
                         to_warm = SfxCue::ALL.iter().flat_map(|&c| lib.files(c, req.era).to_vec()).collect();
                     }
-                    active.retain(|s| !s.empty());
+                    active.retain(|(_, _, s)| !s.empty());
                     let master = f32::from_bits(vol_t.load(Ordering::Relaxed)).clamp(0.0, 1.0);
                     let gain = master * master * req.gain;
                     if muted_t.load(Ordering::Relaxed) || gain <= 1e-4 || req.at.elapsed() > STALE {
                         continue;
                     }
                     let Some(clip) = lib.pick(req.cue, req.era) else { continue };
+                    // A repeated cue replaces itself, so quick orders never pile up.
+                    for (_, release, _) in active.iter().filter(|(c, _, _)| *c == req.cue) {
+                        release.store(true, Ordering::Relaxed);
+                    }
                     if active.len() >= MAX_ACTIVE_SINKS {
-                        if let Some(oldest) = active.pop_front() {
+                        if let Some((_, _, oldest)) = active.pop_front() {
                             oldest.stop();
                         }
                     }
                     if let Ok(sink) = rodio::Sink::try_new(&handle) {
                         sink.set_volume(gain);
-                        sink.append(Voice { clip, pos: 0, gains: pan_gains(req.pan) });
-                        active.push_back(sink);
+                        let release = Arc::new(AtomicBool::new(false));
+                        let gains = pan_gains(req.pan);
+                        sink.append(Voice { clip, pos: 0, gains, release: Arc::clone(&release), env: 1.0 });
+                        active.push_back((req.cue, release, sink));
                     }
                 }
-                for s in active {
+                for (_, _, s) in active {
                     s.stop();
                 }
             })
@@ -497,6 +516,18 @@ mod tests {
             assert_ne!(Some(k), last);
             last = Some(k);
         }
+    }
+
+    #[test]
+    fn a_released_voice_fades_out_and_ends() {
+        let clip = Clip { samples: vec![16_384; 96_000].into(), channels: 2, sample_rate: 48_000 };
+        let release = Arc::new(AtomicBool::new(false));
+        let mut v = Voice { clip, pos: 0, gains: [1.0, 1.0], release: Arc::clone(&release), env: 1.0 };
+        assert_eq!(v.next(), Some(0.5));
+        release.store(true, Ordering::Relaxed);
+        let rest: Vec<f32> = v.collect();
+        assert!((17_000..17_500).contains(&rest.len()), "{}", rest.len());
+        assert!(rest.windows(2).all(|w| w[1] <= w[0]) && *rest.last().unwrap() < 0.001);
     }
 
     #[test]
