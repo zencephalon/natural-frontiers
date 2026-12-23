@@ -777,7 +777,17 @@ def bake() -> None:
         for v, dist, climb, ekind, rrank, eflags in flat_edges:
             f.write(struct.pack("<IffBBBB", v, dist, climb, ekind, rrank, eflags, 0))
 
-    # Build vector overlays (coastlines, major rivers, toggleable political borders, cities)
+    print(
+        f"[done] world.bin: {OUT_WORLD.stat().st_size / 1e6:.2f} MB | "
+        f"land cells: {int(np.sum(is_land))} | water cells: {int(np.sum(~is_land))} | "
+        f"river cells: {int(np.sum(cell_river_rank > 0))} | river edges: {len(river_edge_rank)}"
+    )
+    bake_overlays()
+
+
+def bake_overlays() -> None:
+    """Bake vector overlays (`data/overlays.bin`): coastlines, major rivers,
+    toggleable political borders, and curated reference cities."""
     print("[overlays] Baking coastlines, rivers, borders, and reference cities...")
 
     def extract_polylines(folder: str, max_scalerank: int = 10, simplify_tol: float = 0.08):
@@ -804,7 +814,7 @@ def bake() -> None:
         return polylines
 
     coast_lines = extract_polylines("ne_50m_coastline", max_scalerank=10, simplify_tol=0.10)
-    river_lines = extract_polylines("ne_10m_rivers", max_scalerank=6, simplify_tol=0.07)
+    river_lines = extract_polylines("ne_10m_rivers", max_scalerank=6, simplify_tol=0.02)
     border_lines = extract_polylines("ne_50m_borders", max_scalerank=10, simplify_tol=0.08)
 
     with open(OUT_OVERLAYS, "wb") as f:
@@ -821,14 +831,13 @@ def bake() -> None:
             f.write(b)
 
     print(
-        f"[done] world.bin: {OUT_WORLD.stat().st_size / 1e6:.2f} MB | "
-        f"overlays.bin: {OUT_OVERLAYS.stat().st_size / 1e6:.2f} MB"
-    )
-    print(
-        f"       land cells: {int(np.sum(is_land))} | water cells: {int(np.sum(~is_land))} | "
-        f"river cells: {int(np.sum(cell_river_rank > 0))} | river edges: {len(river_edge_rank)}"
+        f"[done] overlays.bin: {OUT_OVERLAYS.stat().st_size / 1e6:.2f} MB "
+        f"({len(coast_lines)} coasts, {len(river_lines)} rivers, {len(border_lines)} borders, {len(CURATED_CITIES)} cities)"
     )
 
 
 if __name__ == "__main__":
-    bake()
+    if "--overlays-only" in sys.argv[1:]:
+        bake_overlays()
+    else:
+        bake()

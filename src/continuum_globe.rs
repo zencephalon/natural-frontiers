@@ -168,6 +168,20 @@ struct LineVertex {
     color: [f32; 4],
 }
 
+/// Static indexed river ribbon vertex (built once at startup, drawn in 2 passes:
+/// Pass 0 = dark riverbank casing, Pass 1 = luminous water channel).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RiverVertex {
+    /// Centerline point on the displaced globe surface.
+    pos: [f32; 3],
+    /// Signed offset vector scaled by local half-width multiplier (rank * taper * miter);
+    /// end-cap tip vertices also include the outward tangent for circular caps.
+    side: [f32; 3],
+    /// `[edge (-1|+1), cap (-1|0|+1), rank_norm (0..1), along_km / 1000]`
+    attr: [f32; 4],
+}
+
 /// Camera-scaled ribbon vertex (core profile forbids wide `GL_LINES`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -356,6 +370,55 @@ impl DynamicRibbons {
     }
 }
 
+struct StaticRivers {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ebo: glow::Buffer,
+    indices: i32,
+}
+
+impl StaticRivers {
+    unsafe fn new(gl: &glow::Context, verts: &[RiverVertex], indices: &[u32]) -> Result<Self, String> {
+        let vao = gl.create_vertex_array()?;
+        let vbo = gl.create_buffer()?;
+        let ebo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(verts), glow::STATIC_DRAW);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(indices), glow::STATIC_DRAW);
+        let stride = std::mem::size_of::<RiverVertex>() as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 24);
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+        Ok(Self {
+            vao,
+            vbo,
+            ebo,
+            indices: indices.len() as i32,
+        })
+    }
+
+    unsafe fn draw(&self, gl: &glow::Context) {
+        if self.indices > 0 {
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_elements(glow::TRIANGLES, self.indices, glow::UNSIGNED_INT, 0);
+        }
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_buffer(self.vbo);
+        gl.delete_buffer(self.ebo);
+        gl.delete_vertex_array(self.vao);
+    }
+}
+
 struct StaticLines {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -450,6 +513,27 @@ impl RadiusGrid {
         let r = |i: usize, j: usize| self.radii[j * row + i];
         r(i0, j0).max(r(i0 + 1, j0)).max(r(i0, j0 + 1)).max(r(i0 + 1, j0 + 1))
     }
+
+    /// Continuous barycentric radius on the exact displaced globe mesh triangle
+    /// (avoids cell-stepped vertical jumps along valley ribbons).
+    fn mesh_radius(&self, dir: Vec3) -> f32 {
+        let (lat, lon) = unit_to_latlon(dir);
+        let (u, v) = latlon_to_uv(lat, lon);
+        let gx = u * MESH_LON_SEGS as f32;
+        let gy = v * MESH_LAT_SEGS as f32;
+        let i0 = (gx.floor() as usize).min(MESH_LON_SEGS - 1);
+        let j0 = (gy.floor() as usize).min(MESH_LAT_SEGS - 1);
+        let fx = (gx - i0 as f32).clamp(0.0, 1.0);
+        let fy = (gy - j0 as f32).clamp(0.0, 1.0);
+        let row = MESH_LON_SEGS + 1;
+        let r = |i: usize, j: usize| self.radii[j * row + i];
+        // Matches globe EBO split: (a, b, c) and (c, b, d) along the b-c diagonal.
+        if fx + fy <= 1.0 {
+            r(i0, j0) * (1.0 - fx - fy) + r(i0 + 1, j0) * fx + r(i0, j0 + 1) * fy
+        } else {
+            r(i0 + 1, j0) * (1.0 - fy) + r(i0, j0 + 1) * (1.0 - fx) + r(i0 + 1, j0 + 1) * (fx + fy - 1.0)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -479,6 +563,19 @@ struct LineUniforms {
     u_alpha_mul: Option<glow::UniformLocation>,
 }
 
+struct RiverUniforms {
+    u_vp: Option<glow::UniformLocation>,
+    u_eye: Option<glow::UniformLocation>,
+    u_sun: Option<glow::UniformLocation>,
+    u_half_width: Option<glow::UniformLocation>,
+    u_pass: Option<glow::UniformLocation>,
+    u_has_4k_mask: Option<glow::UniformLocation>,
+    u_fog_enabled: Option<glow::UniformLocation>,
+    u_suez_open: Option<glow::UniformLocation>,
+    u_panama_open: Option<glow::UniformLocation>,
+    u_tributary_fade: Option<glow::UniformLocation>,
+}
+
 struct RibbonUniforms {
     u_vp: Option<glow::UniformLocation>,
     u_eye: Option<glow::UniformLocation>,
@@ -498,8 +595,11 @@ pub struct ContinuumGlobeRenderer {
     line_program: glow::Program,
     line_uniforms: LineUniforms,
     coasts: StaticLines,
-    rivers: StaticLines,
     borders: StaticLines,
+
+    river_program: glow::Program,
+    river_uniforms: RiverUniforms,
+    rivers: StaticRivers,
 
     ribbon_program: glow::Program,
     ribbon_uniforms: RibbonUniforms,
@@ -532,6 +632,8 @@ impl ContinuumGlobeRenderer {
             .map_err(|e| format!("globe program: {e}"))?;
         let line_program = compile_program(gl, LINE_VERT_SHADER, LINE_FRAG_SHADER)
             .map_err(|e| format!("line program: {e}"))?;
+        let river_program = compile_program(gl, RIVER_VERT_SHADER, RIVER_FRAG_SHADER)
+            .map_err(|e| format!("river program: {e}"))?;
         let ribbon_program = compile_program(gl, RIBBON_VERT_SHADER, RIBBON_FRAG_SHADER)
             .map_err(|e| format!("ribbon program: {e}"))?;
 
@@ -558,7 +660,7 @@ impl ContinuumGlobeRenderer {
         }
 
         let coast_data = build_static_lines(&radius_grid, &world.overlays.coastlines, [0.10, 0.14, 0.20, 0.70], 0.0025);
-        let river_data = build_static_lines(&radius_grid, &world.overlays.rivers, [0.34, 0.70, 0.95, 0.55], 0.0030);
+        let (river_verts, river_indices) = build_river_ribbons(&radius_grid, world);
         let border_data = build_static_lines(&radius_grid, &world.overlays.borders, [0.98, 0.80, 0.42, 0.65], 0.0035);
 
         unsafe {
@@ -615,6 +717,22 @@ impl ContinuumGlobeRenderer {
                 u_eye: gl.get_uniform_location(line_program, "u_eye"),
                 u_alpha_mul: gl.get_uniform_location(line_program, "u_alpha_mul"),
             };
+            gl.use_program(Some(river_program));
+            for (name, unit) in [("u_meta", 1), ("u_albedo", 2), ("u_vision", 7)] {
+                crate::gpu_sim::set_sampler(gl, river_program, name, unit);
+            }
+            let river_uniforms = RiverUniforms {
+                u_vp: gl.get_uniform_location(river_program, "u_vp"),
+                u_eye: gl.get_uniform_location(river_program, "u_eye"),
+                u_sun: gl.get_uniform_location(river_program, "u_sun"),
+                u_half_width: gl.get_uniform_location(river_program, "u_half_width"),
+                u_pass: gl.get_uniform_location(river_program, "u_pass"),
+                u_has_4k_mask: gl.get_uniform_location(river_program, "u_has_4k_mask"),
+                u_fog_enabled: gl.get_uniform_location(river_program, "u_fog_enabled"),
+                u_suez_open: gl.get_uniform_location(river_program, "u_suez_open"),
+                u_panama_open: gl.get_uniform_location(river_program, "u_panama_open"),
+                u_tributary_fade: gl.get_uniform_location(river_program, "u_tributary_fade"),
+            };
             let ribbon_uniforms = RibbonUniforms {
                 u_vp: gl.get_uniform_location(ribbon_program, "u_vp"),
                 u_eye: gl.get_uniform_location(ribbon_program, "u_eye"),
@@ -649,8 +767,10 @@ impl ContinuumGlobeRenderer {
                 line_program,
                 line_uniforms,
                 coasts: StaticLines::new(gl, &coast_data)?,
-                rivers: StaticLines::new(gl, &river_data)?,
                 borders: StaticLines::new(gl, &border_data)?,
+                river_program,
+                river_uniforms,
+                rivers: StaticRivers::new(gl, &river_verts, &river_indices)?,
                 ribbon_program,
                 ribbon_uniforms,
                 lanes: DynamicRibbons::new(gl)?,
@@ -669,6 +789,7 @@ impl ContinuumGlobeRenderer {
         unsafe {
             gl.delete_program(self.globe_program);
             gl.delete_program(self.line_program);
+            gl.delete_program(self.river_program);
             gl.delete_program(self.ribbon_program);
             gl.delete_vertex_array(self.globe_vao);
             gl.delete_buffer(self.globe_vbo);
@@ -843,30 +964,54 @@ impl ContinuumGlobeRenderer {
             gl.bind_vertex_array(Some(self.globe_vao));
             gl.draw_elements(glow::TRIANGLES, self.globe_index_count, glow::UNSIGNED_INT, 0);
 
-            // ---- 2. Static vector overlays (thin, translucent) ----
+            // ---- 2. Rivers (two-pass smooth cased cartographic ribbons) ----
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.depth_mask(false);
-            gl.use_program(Some(self.line_program));
-            let lu = &self.line_uniforms;
-            if let Some(loc) = &lu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
-            if let Some(loc) = &lu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
-            if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
-            if opts.show_rivers {
-                self.rivers.draw(gl);
+            let alt = (camera.distance - 1.0).max(0.05);
+            if opts.show_rivers && self.rivers.indices > 0 {
+                gl.use_program(Some(self.river_program));
+                let rvu = &self.river_uniforms;
+                if let Some(loc) = &rvu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
+                if let Some(loc) = &rvu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
+                if let Some(loc) = &rvu.u_sun { gl.uniform_3_f32(Some(loc), sun_dir.x, sun_dir.y, sun_dir.z); }
+                // Sublinear altitude curve: refined from orbit, crisp regionally, gently wider close-up.
+                let river_hw = 0.00180 * alt.powf(0.75);
+                if let Some(loc) = &rvu.u_half_width { gl.uniform_1_f32(Some(loc), river_hw); }
+                if let Some(loc) = &rvu.u_has_4k_mask { gl.uniform_1_f32(Some(loc), if has_4k { 1.0 } else { 0.0 }); }
+                if let Some(loc) = &rvu.u_fog_enabled { gl.uniform_1_f32(Some(loc), if opts.fog_enabled { 1.0 } else { 0.0 }); }
+                if let Some(loc) = &rvu.u_suez_open { gl.uniform_1_i32(Some(loc), opts.suez_open as i32); }
+                if let Some(loc) = &rvu.u_panama_open { gl.uniform_1_i32(Some(loc), opts.panama_open as i32); }
+                // Subtle orbital decluttering for minor rank-2 tributaries while keeping major rivers bold.
+                let trib_fade = 0.62 + 0.38 * (1.0 - smoothstep(1.05, 2.35, alt));
+                if let Some(loc) = &rvu.u_tributary_fade { gl.uniform_1_f32(Some(loc), trib_fade); }
+                // Pass 0: unified dark riverbank casing; Pass 1: luminous water channel on top
+                // so every confluence merges liquid-to-liquid with an unbroken bank outline.
+                for pass in 0..2 {
+                    if let Some(loc) = &rvu.u_pass { gl.uniform_1_i32(Some(loc), pass); }
+                    self.rivers.draw(gl);
+                }
             }
-            if opts.show_coasts {
-                // The 4K mask draws its own crisp coast: fade the simplified
-                // vector coastline as the camera closes in.
-                let alt = camera.distance - 1.0;
-                let coast_mul = if has_4k { 0.12 + 0.88 * smoothstep(0.12, 0.60, alt) } else { 1.0 };
-                if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), coast_mul); }
-                self.coasts.draw(gl);
+
+            // ---- 2b. Static vector overlays (coastlines, borders) ----
+            if opts.show_coasts || opts.show_borders {
+                gl.use_program(Some(self.line_program));
+                let lu = &self.line_uniforms;
+                if let Some(loc) = &lu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
+                if let Some(loc) = &lu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
                 if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
-            }
-            if opts.show_borders {
-                self.borders.draw(gl);
+                if opts.show_coasts {
+                    // The 4K mask draws its own crisp coast: fade the simplified
+                    // vector coastline as the camera closes in.
+                    let coast_mul = if has_4k { 0.12 + 0.88 * smoothstep(0.12, 0.60, alt) } else { 1.0 };
+                    if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), coast_mul); }
+                    self.coasts.draw(gl);
+                    if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
+                }
+                if opts.show_borders {
+                    self.borders.draw(gl);
+                }
             }
 
             // ---- 3. Animated ribbons: shipping lanes, then unit paths ----
@@ -876,7 +1021,6 @@ impl ContinuumGlobeRenderer {
             if let Some(loc) = &ru.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
             if let Some(loc) = &ru.u_time { gl.uniform_1_f32(Some(loc), opts.time); }
             // Roughly constant on-screen width: scale with altitude.
-            let alt = (camera.distance - 1.0).max(0.05);
             for (layer, mode, width) in [(&self.roads, 2, 0.0022), (&self.lanes, 0, 0.0022), (&self.paths, 1, 0.0030)] {
                 if layer.verts == 0 {
                     continue;
@@ -1046,6 +1190,400 @@ fn build_static_lines(grid: &RadiusGrid, lines: &[OverlayPolyline], base: [f32; 
         }
     }
     out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RiverEndKind {
+    Headwater,
+    Confluence,
+    Mouth,
+}
+
+/// Centripetal Catmull-Rom spline smoothing on the unit sphere. Passes through
+/// every original vertex (staying faithful to `RiverIndex` tactical lines) while
+/// turning angular bends into smooth organic meanders with adaptive step density.
+fn smooth_catmull_rom_sphere(pts: &[Vec3]) -> Vec<Vec3> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let max_step = 0.14_f32.to_radians();
+    if pts.len() == 2 {
+        return densify_slerp(pts, max_step);
+    }
+    let mut out = Vec::with_capacity(pts.len() * 4);
+    out.push(pts[0]);
+    for i in 0..pts.len() - 1 {
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p0 = if i > 0 {
+            pts[i - 1]
+        } else {
+            (2.0 * p1 - p2).normalize_or_zero()
+        };
+        let p3 = if i + 2 < pts.len() {
+            pts[i + 2]
+        } else {
+            (2.0 * p2 - p1).normalize_or_zero()
+        };
+
+        let ang = p1.dot(p2).clamp(-1.0, 1.0).acos();
+        let d01 = (p1 - p0).normalize_or_zero();
+        let d12 = (p2 - p1).normalize_or_zero();
+        let d23 = (p3 - p2).normalize_or_zero();
+        let turn = (1.0 - d01.dot(d12).clamp(-1.0, 1.0)).max(1.0 - d12.dot(d23).clamp(-1.0, 1.0));
+        let by_len = (ang / max_step).ceil() as usize;
+        let by_turn = (1.0 + turn.sqrt() * 5.0).ceil() as usize;
+        let steps = by_len.max(by_turn).clamp(2, 12);
+
+        let dt0 = p0.distance(p1).max(1e-5).sqrt();
+        let dt1 = p1.distance(p2).max(1e-5).sqrt();
+        let dt2 = p2.distance(p3).max(1e-5).sqrt();
+        let t0 = 0.0f32;
+        let t1 = t0 + dt0;
+        let t2 = t1 + dt1;
+        let t3 = t2 + dt2;
+
+        for s in 1..=steps {
+            if s == steps {
+                out.push(p2);
+                continue;
+            }
+            let t = t1 + (t2 - t1) * (s as f32 / steps as f32);
+            let a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
+            let a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
+            let a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
+            let b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
+            let b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
+            let c = b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
+            let u = c.normalize_or_zero();
+            if u != Vec3::ZERO {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Stitch degree-2 chains of the same rank whose endpoints meet within `snap_rad`,
+/// eliminating artificial seams where Natural Earth splits a river across borders or chunks.
+fn stitch_river_chains(mut chains: Vec<(u8, Vec<Vec3>)>) -> Vec<(u8, Vec<Vec3>)> {
+    let snap_sq = 0.0006_f32.powi(2); // ~3.8 km on unit sphere
+    loop {
+        let mut merged_any = false;
+        let n = chains.len();
+        let mut i = 0;
+        while i < chains.len() {
+            if chains[i].1.len() < 2 {
+                i += 1;
+                continue;
+            }
+            let rank = chains[i].0;
+            let mut joined = false;
+            for end_i in [false, true] {
+                let pi = if end_i { *chains[i].1.last().unwrap() } else { chains[i].1[0] };
+                // Count how many other endpoints (any rank) touch pi; only stitch clean degree-2 joins.
+                let mut match_j: Option<(usize, bool)> = None;
+                let mut degree = 0usize;
+                for (j, (rj, pj)) in chains.iter().enumerate() {
+                    if j == i || pj.len() < 2 {
+                        continue;
+                    }
+                    let d0 = pi.distance_squared(pj[0]);
+                    let d1 = pi.distance_squared(*pj.last().unwrap());
+                    if d0 < snap_sq {
+                        degree += 1;
+                        if *rj == rank {
+                            match_j = Some((j, false));
+                        }
+                    }
+                    if d1 < snap_sq {
+                        degree += 1;
+                        if *rj == rank {
+                            match_j = Some((j, true));
+                        }
+                    }
+                }
+                if degree == 1 {
+                    if let Some((j, end_j)) = match_j {
+                        let (_, mut other) = chains.remove(j);
+                        let target = if j < i { i - 1 } else { i };
+                        if !end_i {
+                            chains[target].1.reverse();
+                        }
+                        if end_j {
+                            other.reverse();
+                        }
+                        chains[target].1.extend(other.into_iter().skip(1));
+                        i = target;
+                        joined = true;
+                        merged_any = true;
+                        break;
+                    }
+                }
+            }
+            if !joined {
+                i += 1;
+            }
+        }
+        if !merged_any || chains.len() == n {
+            break;
+        }
+    }
+    chains
+}
+
+/// Rank-based visual width multiplier and normalized prominence (`0..1`).
+#[inline]
+fn river_rank_style(rank: u8) -> (f32, f32) {
+    match rank {
+        5.. => (1.32, 1.00),
+        4 => (1.08, 0.72),
+        3 => (0.84, 0.42),
+        2 => (0.64, 0.16),
+        _ => (0.48, 0.00),
+    }
+}
+
+/// True if `dir` sits on or directly adjacent to a sea/lake pixel in the 0.25 deg grid.
+fn near_world_water(world: &ContinuumWorld, dir: Vec3) -> bool {
+    let (lat, lon) = unit_to_latlon(dir);
+    let (px, py) = world.latlon_to_px(lat, lon);
+    let (w, h) = (world.width as i32, world.height as i32);
+    for dy in -1..=1 {
+        let y = (py as i32 + dy).clamp(0, h - 1) as usize;
+        for dx in -1..=1 {
+            let x = (px as i32 + dx).rem_euclid(w) as usize;
+            let wc = world.water_class[y * world.width + x];
+            if (1..=4).contains(&wc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build smooth, mitered, round-capped indexed river ribbons sorted from minor
+/// tributaries up to major trunks.
+fn build_river_ribbons(grid: &RadiusGrid, world: &ContinuumWorld) -> (Vec<RiverVertex>, Vec<u32>) {
+    // 1. Convert polylines to 3D chains, splitting at antimeridian jumps.
+    let mut raw_chains: Vec<(u8, Vec<Vec3>)> = Vec::with_capacity(world.overlays.rivers.len());
+    for line in &world.overlays.rivers {
+        if line.points.len() < 2 {
+            continue;
+        }
+        let mut cur: Vec<Vec3> = Vec::new();
+        for &(lat, lon) in &line.points {
+            let p = latlon_to_unit(lat, lon);
+            if let Some(&prev) = cur.last() {
+                if prev.distance_squared(p) > 0.05 {
+                    if cur.len() >= 2 {
+                        raw_chains.push((line.rank, std::mem::take(&mut cur)));
+                    } else {
+                        cur.clear();
+                    }
+                } else if prev.distance_squared(p) < 1e-11 {
+                    continue;
+                }
+            }
+            cur.push(p);
+        }
+        if cur.len() >= 2 {
+            raw_chains.push((line.rank, cur));
+        }
+    }
+
+    // 2. Stitch clean degree-2 same-rank seams and sort rank ascending (trunks draw last).
+    let mut chains = stitch_river_chains(raw_chains);
+    chains.sort_by_key(|(rank, _)| *rank);
+
+    // 3. Build a 2-degree spatial bucket of all river vertices to detect tributary confluences.
+    let mut buckets: std::collections::HashMap<(i16, i16), Vec<(usize, Vec3)>> =
+        std::collections::HashMap::with_capacity(4096);
+    let cell_of = |d: Vec3| -> (i16, i16) {
+        let (lat, lon) = unit_to_latlon(d);
+        ((lat.to_degrees() * 0.5).floor() as i16, (lon.to_degrees() * 0.5).floor() as i16)
+    };
+    for (ci, (_, pts)) in chains.iter().enumerate() {
+        for &p in pts {
+            buckets.entry(cell_of(p)).or_default().push((ci, p));
+        }
+    }
+    let touches_other_river = |ci: usize, p: Vec3| -> bool {
+        let (cx, cy) = cell_of(p);
+        let tol_sq = 0.0022_f32.powi(2); // ~14 km confluence proximity
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = buckets.get(&(cx + dx, cy + dy)) {
+                    for &(oj, op) in list {
+                        if oj != ci && p.distance_squared(op) < tol_sq {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    // 4. Smooth every chain with centripetal Catmull-Rom and emit mitered indexed ribbons + round caps.
+    let mut verts: Vec<RiverVertex> = Vec::with_capacity(180_000);
+    let mut indices: Vec<u32> = Vec::with_capacity(540_000);
+    let lift = 0.0015_f32;
+
+    for (ci, (rank, pts)) in chains.iter().enumerate() {
+        let start_kind = if near_world_water(world, pts[0]) {
+            RiverEndKind::Mouth
+        } else if touches_other_river(ci, pts[0]) {
+            RiverEndKind::Confluence
+        } else {
+            RiverEndKind::Headwater
+        };
+        let last_pt = *pts.last().unwrap();
+        let end_kind = if near_world_water(world, last_pt) {
+            RiverEndKind::Mouth
+        } else if touches_other_river(ci, last_pt) {
+            RiverEndKind::Confluence
+        } else {
+            RiverEndKind::Headwater
+        };
+
+        let dense = smooth_catmull_rom_sphere(pts);
+        if dense.len() < 2 {
+            continue;
+        }
+        let n = dense.len();
+        let mut along = Vec::with_capacity(n);
+        let mut s = 0.0f32;
+        along.push(0.0);
+        for w in dense.windows(2) {
+            s += w[0].dot(w[1]).clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+            along.push(s);
+        }
+        let total = s.max(1e-3);
+        let (base_width, rank_norm) = river_rank_style(*rank);
+
+        let end_taper = |dist_from_end: f32, kind: RiverEndKind| -> f32 {
+            match kind {
+                RiverEndKind::Headwater => {
+                    let span = (total * 0.35).min(95.0).max(1.0);
+                    0.44 + 0.56 * smoothstep(0.0, span, dist_from_end)
+                }
+                RiverEndKind::Mouth => {
+                    let span = (total * 0.25).min(55.0).max(1.0);
+                    1.0 + 0.16 * (1.0 - smoothstep(0.0, span, dist_from_end))
+                }
+                RiverEndKind::Confluence => 1.0,
+            }
+        };
+
+        let mut positions = Vec::with_capacity(n);
+        let mut miters = Vec::with_capacity(n);
+        let mut widths = Vec::with_capacity(n);
+        let mut end_tan_start = Vec3::ZERO;
+        let mut end_tan_finish = Vec3::ZERO;
+
+        for i in 0..n {
+            let d = dense[i];
+            let t_in = if i > 0 {
+                let raw = d - dense[i - 1];
+                (raw - d * raw.dot(d)).normalize_or_zero()
+            } else {
+                Vec3::ZERO
+            };
+            let t_out = if i + 1 < n {
+                let raw = dense[i + 1] - d;
+                (raw - d * raw.dot(d)).normalize_or_zero()
+            } else {
+                Vec3::ZERO
+            };
+            let n_in = if t_in != Vec3::ZERO { t_in.cross(d).normalize_or_zero() } else { Vec3::ZERO };
+            let n_out = if t_out != Vec3::ZERO { t_out.cross(d).normalize_or_zero() } else { Vec3::ZERO };
+
+            let miter = match (n_in != Vec3::ZERO, n_out != Vec3::ZERO) {
+                (true, true) => {
+                    let m = (n_in + n_out).normalize_or_zero();
+                    if m == Vec3::ZERO {
+                        n_out
+                    } else {
+                        let denom = m.dot(n_out).max(0.55);
+                        m * (1.0 / denom).min(1.45)
+                    }
+                }
+                (false, true) => n_out,
+                (true, false) => n_in,
+                (false, false) => Vec3::ZERO,
+            };
+
+            if i == 0 {
+                end_tan_start = t_out;
+            }
+            if i == n - 1 {
+                end_tan_finish = t_in;
+            }
+            let w = base_width
+                * end_taper(along[i], start_kind)
+                * end_taper(total - along[i], end_kind);
+            positions.push(d * (grid.mesh_radius(d) + lift));
+            miters.push(miter);
+            widths.push(w);
+        }
+
+        let base_idx = verts.len() as u32;
+        // Start semicircular cap row (cap = -1).
+        let (p0, m0, w0) = (positions[0], miters[0], widths[0]);
+        verts.push(RiverVertex {
+            pos: p0.to_array(),
+            side: ((-m0 - end_tan_start) * w0).to_array(),
+            attr: [-1.0, -1.0, rank_norm, 0.0],
+        });
+        verts.push(RiverVertex {
+            pos: p0.to_array(),
+            side: ((m0 - end_tan_start) * w0).to_array(),
+            attr: [1.0, -1.0, rank_norm, 0.0],
+        });
+
+        // Ribbon body rows (cap = 0).
+        for i in 0..n {
+            let p = positions[i].to_array();
+            let svec = miters[i] * widths[i];
+            let akm = along[i] / 1000.0;
+            verts.push(RiverVertex {
+                pos: p,
+                side: (-svec).to_array(),
+                attr: [-1.0, 0.0, rank_norm, akm],
+            });
+            verts.push(RiverVertex {
+                pos: p,
+                side: svec.to_array(),
+                attr: [1.0, 0.0, rank_norm, akm],
+            });
+        }
+
+        // End semicircular cap row (cap = +1).
+        let (pn, mn, wn) = (positions[n - 1], miters[n - 1], widths[n - 1]);
+        let akm_end = total / 1000.0;
+        verts.push(RiverVertex {
+            pos: pn.to_array(),
+            side: ((-mn + end_tan_finish) * wn).to_array(),
+            attr: [-1.0, 1.0, rank_norm, akm_end],
+        });
+        verts.push(RiverVertex {
+            pos: pn.to_array(),
+            side: ((mn + end_tan_finish) * wn).to_array(),
+            attr: [1.0, 1.0, rank_norm, akm_end],
+        });
+
+        // Total rows = n + 2 (start cap + n body rows + end cap) -> n + 1 quads.
+        let total_rows = n + 2;
+        for r in 0..total_rows - 1 {
+            let a0 = base_idx + (r * 2) as u32;
+            let a1 = a0 + 1;
+            let b0 = a0 + 2;
+            let b1 = a0 + 3;
+            indices.extend_from_slice(&[a0, a1, b0, b0, a1, b1]);
+        }
+    }
+    (verts, indices)
 }
 
 // ---------------------------------------------------------------------------
@@ -1453,6 +1991,135 @@ out vec4 f_color;
 void main() { f_color = v_color; }
 "#;
 
+const RIVER_VERT_SHADER: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_side;
+layout(location = 2) in vec4 a_attr;   // edge (-1..+1), cap (-1..+1), rank_norm (0..1), along_km/1000
+
+uniform mat4 u_vp;
+uniform vec3 u_eye;
+uniform float u_half_width;
+
+out vec3 v_world_pos;
+out vec3 v_unit_pos;
+out float v_edge;
+out float v_cap;
+out float v_rank;
+out float v_limb;
+
+void main() {
+    vec3 p = a_pos + a_side * u_half_width;
+    float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
+    v_world_pos = p;
+    v_unit_pos = normalize(p);
+    v_edge = a_attr.x;
+    v_cap = a_attr.y;
+    v_rank = a_attr.z;
+    v_limb = smoothstep(0.0, 0.24, facing);
+    gl_Position = u_vp * vec4(p, 1.0);
+}
+"#;
+
+const RIVER_FRAG_SHADER: &str = r#"#version 330 core
+in vec3 v_world_pos;
+in vec3 v_unit_pos;
+in float v_edge;
+in float v_cap;
+in float v_rank;
+in float v_limb;
+
+uniform sampler2D u_meta;
+uniform sampler2D u_albedo;
+uniform sampler2D u_vision;
+
+uniform vec3 u_eye;
+uniform vec3 u_sun;
+uniform int u_pass;          // 0 = dark riverbank casing, 1 = luminous water channel
+uniform float u_has_4k_mask;
+uniform float u_fog_enabled;
+uniform int u_suez_open;
+uniform int u_panama_open;
+uniform float u_tributary_fade;
+
+out vec4 f_color;
+
+const float PI = 3.14159265358979;
+const float TAU = 6.28318530717959;
+
+void main() {
+    float d = length(vec2(v_edge, v_cap));
+    float aa = max(fwidth(d), 0.055);
+    float core_r = mix(0.62, 0.72, v_rank);
+
+    float shape_mask = (u_pass == 0)
+        ? (1.0 - smoothstep(0.95 - aa, 1.0 + aa, d))
+        : (1.0 - smoothstep(core_r - aa, core_r + aa, d));
+    if (shape_mask <= 0.002) discard;
+
+    // Exact spherical UV in fragment shader (no antimeridian seam interpolation artifacts).
+    vec3 up = normalize(v_unit_pos);
+    float lat = asin(clamp(up.y, -1.0, 1.0));
+    float lon = atan(up.x, up.z);
+    vec2 uv = vec2(lon / TAU + 0.5, 0.5 - lat / PI);
+
+    // Mask cleanly at the 4K land/lake/ocean shoreline so river mouths dissolve
+    // into seas and lakes (and lake centerlines never streak across open lakes).
+    float land_mask;
+    if (u_has_4k_mask > 0.5) {
+        float cov = textureLod(u_albedo, uv, 0.0).a;
+        land_mask = smoothstep(0.08, 0.44, cov);
+    } else {
+        int wc = int(textureLod(u_meta, uv, 0.0).r * 255.0 + 0.5);
+        bool open_canal = (wc == 5 && u_suez_open != 0) || (wc == 6 && u_panama_open != 0);
+        land_mask = (wc == 0 || ((wc == 5 || wc == 6) && !open_canal)) ? 1.0 : 0.0;
+    }
+    if (land_mask <= 0.005) discard;
+
+    vec3 L = normalize(u_sun);
+    vec3 V = normalize(u_eye - v_world_pos);
+    float ndl = max(dot(up, L), 0.0);
+    float light = 0.56 + 0.46 * ndl;
+
+    // Minor tributaries soften gently at far orbital zoom; major rivers stay bold.
+    float rank_zoom = mix(u_tributary_fade, 1.0, smoothstep(0.15, 0.70, v_rank));
+
+    vec3 col;
+    float base_alpha;
+    if (u_pass == 0) {
+        // Delicate engraved Prussian-navy riverbank casing: separates rivers cleanly
+        // from bright washes (yellow, cyan, desert, snow) without looking heavy.
+        col = mix(vec3(0.08, 0.21, 0.32), vec3(0.05, 0.16, 0.27), v_rank) * light;
+        base_alpha = mix(0.58, 0.78, v_rank);
+    } else {
+        // Natural atlas water channel harmonized with the ocean/lake palette:
+        // rich cerulean-teal banks shading to a clear sky-aqua thalweg + sun glint.
+        float t_center = clamp(1.0 - d / max(core_r, 0.01), 0.0, 1.0);
+        vec3 bank_water = mix(vec3(0.16, 0.47, 0.68), vec3(0.15, 0.50, 0.74), v_rank);
+        vec3 core_water = mix(vec3(0.38, 0.74, 0.90), vec3(0.48, 0.83, 0.96), v_rank);
+        col = mix(bank_water, core_water, smoothstep(0.0, 0.85, t_center)) * light;
+        vec3 H = normalize(L + V);
+        float spec = pow(max(dot(up, H), 0.0), 56.0);
+        col += vec3(0.85, 0.94, 1.0) * spec * 0.22 * (0.45 + 0.55 * t_center);
+        base_alpha = mix(0.84, 0.95, v_rank);
+    }
+
+    // Harmonize with military fog of war: cool and veil rivers outside live sight
+    // while keeping them readable as physical geography.
+    if (u_fog_enabled > 0.5) {
+        float vis = textureLod(u_vision, uv, 0.0).r;
+        float fog = 1.0 - smoothstep(0.08, 0.92, vis);
+        if (fog > 0.001) {
+            float luma = dot(col, vec3(0.299, 0.587, 0.114));
+            vec3 veiled = mix(vec3(luma), vec3(0.32, 0.42, 0.50) * light, 0.35);
+            col = mix(col, veiled, 0.52 * fog);
+            base_alpha *= mix(1.0, 0.80, fog);
+        }
+    }
+
+    f_color = vec4(col, base_alpha * shape_mask * land_mask * v_limb * rank_zoom);
+}
+"#;
+
 const RIBBON_VERT_SHADER: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_side;
@@ -1591,5 +2258,54 @@ mod tests {
         assert_eq!(relief_radius(-4000.0), 1.0);
         assert!((relief_radius(6500.0) - (1.0 + RELIEF_LIFT)).abs() < 1e-6);
         assert!((relief_radius(9000.0) - (1.0 + RELIEF_LIFT)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn river_catmull_rom_interpolates_vertices_smoothly() {
+        let pts = vec![
+            latlon_to_unit(48.0_f32.to_radians(), 7.5_f32.to_radians()),
+            latlon_to_unit(49.0_f32.to_radians(), 8.4_f32.to_radians()),
+            latlon_to_unit(50.0_f32.to_radians(), 7.8_f32.to_radians()),
+            latlon_to_unit(51.0_f32.to_radians(), 6.9_f32.to_radians()),
+        ];
+        let dense = smooth_catmull_rom_sphere(&pts);
+        assert!(dense.len() > pts.len() * 2, "expected spline subdivision, got {}", dense.len());
+        assert!((dense[0] - pts[0]).length() < 1e-5);
+        assert!((*dense.last().unwrap() - *pts.last().unwrap()).length() < 1e-5);
+        // Every original vertex must lie on the spline (faithful to RiverIndex crossings).
+        for p in &pts {
+            let best = dense.iter().map(|q| q.distance(*p)).fold(f32::INFINITY, f32::min);
+            assert!(best < 1e-5, "original vertex missed by {best}");
+        }
+        // Consecutive smoothed segments should not have sharp angular kinks.
+        for w in dense.windows(3) {
+            let a = (w[1] - w[0]).normalize();
+            let b = (w[2] - w[1]).normalize();
+            assert!(a.dot(b) > 0.90, "expected gentle bend, dot = {}", a.dot(b));
+        }
+    }
+
+    #[test]
+    fn river_chain_stitching_joins_degree_two_same_rank_seams() {
+        let p0 = latlon_to_unit(48.0_f32.to_radians(), 8.0_f32.to_radians());
+        let p1 = latlon_to_unit(49.0_f32.to_radians(), 8.2_f32.to_radians());
+        let p2 = latlon_to_unit(50.0_f32.to_radians(), 8.0_f32.to_radians());
+        // Unrelated river sitting between the two matching pieces (regression test for j < i).
+        let q0 = latlon_to_unit(30.0_f32.to_radians(), 31.0_f32.to_radians());
+        let q1 = latlon_to_unit(29.0_f32.to_radians(), 31.2_f32.to_radians());
+        let stitched = stitch_river_chains(vec![
+            (4, vec![p0, p1]),
+            (5, vec![q0, q1]),
+            (4, vec![p2, p1]),
+        ]);
+        assert_eq!(stitched.len(), 2);
+        let merged = stitched.iter().find(|(r, _)| *r == 4).expect("rank-4 chain");
+        assert_eq!(merged.1.len(), 3);
+        // No segment may jump across unrelated rivers.
+        for (_, chain) in &stitched {
+            for w in chain.windows(2) {
+                assert!(w[0].distance(w[1]) < 0.05, "unexpected long chord {}", w[0].distance(w[1]));
+            }
+        }
     }
 }
