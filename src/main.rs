@@ -57,7 +57,7 @@ use natural_frontiers::sfx::{SfxCue, SfxPlayer};
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
 use natural_frontiers::tutorial::{
-    BeaconTarget, GuidedEvent, GuidedTutorial, Spotlight, TutorialEvent, TutorialState, GUIDED_STAGES,
+    BeaconTarget, GuidedEvent, GuidedTutorial, GuidedUnit, Spotlight, TutorialEvent, TutorialState, GUIDED_STAGES,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -1910,12 +1910,13 @@ impl App {
         }
     }
 
-    /// Resolve the current guided stage's globe beacon `(lat_rad, lon_rad, cam_dist, label)`.
+    /// Resolve the current guided objective's globe beacon `(lat_rad, lon_rad, cam_dist, label)`.
     fn guided_beacon_coords(&self) -> Option<(f32, f32, f32, String)> {
-        let st = self.guided_tutorial.current()?;
-        let target = st.beacon?;
+        let target = self.guided_tutorial.active_beacon()?;
         let me = self.player();
         let c = &self.campaign;
+        let own_army = || c.armies.iter().find(|a| a.owner == me).map(|a| (a.lat, a.lon, 1.55, a.name.clone()));
+        let own_city = |name: &str| c.cities.iter().find(|ci| ci.owner == me && ci.name == name);
         match target {
             BeaconTarget::Coords {
                 lat_deg,
@@ -1923,11 +1924,35 @@ impl App {
                 dist,
                 label,
             } => Some((lat_deg.to_radians(), lon_deg.to_radians(), dist, label.to_string())),
-            BeaconTarget::OwnArmy => c
-                .armies
-                .iter()
-                .find(|a| a.owner == me)
-                .map(|a| (a.lat, a.lon, 1.55, a.name.clone())),
+            BeaconTarget::OwnArmy => own_army(),
+            BeaconTarget::OwnCity(name) => own_city(name).map(|ci| (ci.lat, ci.lon, 1.55, ci.name.clone())),
+            BeaconTarget::RoadBetween(a, b) => {
+                let begun = own_city(a).is_some_and(|ci| self.hud.road_from == Some(SiteRef::City(ci.id)));
+                own_city(if begun { b } else { a }).map(|ci| (ci.lat, ci.lon, 1.55, ci.name.clone()))
+            }
+            BeaconTarget::Order {
+                unit,
+                lat_deg,
+                lon_deg,
+                label,
+            } => {
+                let selected = self.selection.units().into_iter().any(|u| {
+                    let kind = match u {
+                        PursuitTarget::Army(_) => GuidedUnit::Army,
+                        PursuitTarget::Fleet(_) => GuidedUnit::Fleet,
+                        PursuitTarget::Scout(_) => GuidedUnit::Scout,
+                    };
+                    kind == unit && c.target_info(u).is_some_and(|i| i.0 == me)
+                });
+                if selected {
+                    return Some((lat_deg.to_radians(), lon_deg.to_radians(), 1.55, label.to_string()));
+                }
+                match unit {
+                    GuidedUnit::Army => own_army(),
+                    GuidedUnit::Fleet => c.fleets.iter().find(|f| f.owner == me).map(|f| (f.lat, f.lon, 1.55, f.name.clone())),
+                    GuidedUnit::Scout => c.scouts.iter().find(|sc| sc.owner == me).map(|sc| (sc.lat, sc.lon, 1.55, sc.name.clone())),
+                }
+            }
             BeaconTarget::OwnPort => c
                 .cities
                 .iter()
@@ -9353,6 +9378,8 @@ impl App {
                 let pulse = 0.5 + 0.5 * (t_anim * 3.8).sin();
                 let r = 16.0 + 5.0 * pulse;
                 let col = with_alpha(BRASS_BRIGHT, (165.0 + 85.0 * pulse) as u8);
+                // A dark casing keeps the brass legible on pale farmland.
+                painter.circle_stroke(sp, r, Stroke::new(5.0_f32, Color32::from_black_alpha(150)));
                 painter.circle_stroke(sp, r, Stroke::new(2.0_f32, col));
                 painter.circle_stroke(sp, r + 5.0, Stroke::new(1.0_f32, with_alpha(BRASS, (90.0 + 60.0 * pulse) as u8)));
                 for k in 0..4 {
@@ -9362,7 +9389,7 @@ impl App {
                 }
                 let tag = format!("Guide: {label}");
                 let g = painter.layout_no_wrap(tag.clone(), font_bold(10.5 * map_s), col).size();
-                halo_text(painter, sp + egui::vec2(-g.x * 0.5, r + 6.0), &tag, font_bold(10.5 * map_s), col, 210);
+                halo_text(painter, sp + egui::vec2(-g.x * 0.5, r + 6.0), &tag, font_bold(10.5 * map_s), BRASS_BRIGHT, 210);
             }
         }
         if let Some(wt) = human.and_then(|m| c.war_target_of(m)) {

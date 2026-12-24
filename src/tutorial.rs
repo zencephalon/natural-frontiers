@@ -226,6 +226,14 @@ pub enum Spotlight {
     TechPatronage,
 }
 
+/// Which of the player's units an order beacon asks them to select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuidedUnit {
+    Army,
+    Fleet,
+    Scout,
+}
+
 /// Where to draw the golden Tutorial compass beacon on the globe and where
 /// "Show on map" should pan the camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,6 +246,17 @@ pub enum BeaconTarget {
     },
     OwnArmy,
     OwnPort,
+    /// One of the player's own cities, by name.
+    OwnCity(&'static str),
+    /// Two of the player's cities to link: the first, then the other once the road is begun.
+    RoadBetween(&'static str, &'static str),
+    /// A unit to select, then where to send it once it is selected.
+    Order {
+        unit: GuidedUnit,
+        lat_deg: f32,
+        lon_deg: f32,
+        label: &'static str,
+    },
     RivalFrontier,
     FriendlyCapital,
     RivalCapital,
@@ -249,6 +268,8 @@ pub struct ObjectiveSpec {
     pub event: GuidedEvent,
     pub label: &'static str,
     pub spotlight: Spotlight,
+    /// Beacon while this objective is next; `None` keeps the stage's own beacon.
+    pub beacon: Option<BeaconTarget>,
 }
 
 /// Static curriculum definition for one stage of the interactive Tutorial scenario.
@@ -276,16 +297,19 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::MovedCamera,
                 label: "Drag or scroll the globe to survey France, Britain, and Spain",
                 spotlight: Spotlight::None,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::Unpaused,
                 label: "Press Space (or click Play) to unpause and let time flow",
                 spotlight: Spotlight::Clock,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::ToggledMapLayer,
                 label: "Toggle a map layer at bottom-right (Sea, Lanes, Names) or Forces [O]",
                 spotlight: Spotlight::MapLayers,
+                beacon: None,
             },
         ],
         beacon: Some(BeaconTarget::Coords {
@@ -300,23 +324,31 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     StageSpec {
         title: "Armies, Supply & Rivers",
         short_title: "Armies & Supply",
-        briefing: "Left-click an army and right-click the globe to march (hold Shift + right-click to march overland only). Armies reinforce in ≥25% friendly fluid (Supplied), weaken when Strained, and starve if Cut off.",
+        briefing: "Left-click an army and right-click the globe to march (hold Shift + right-click to march overland only). A unit's rim shows its supply: white is Supplied and reinforces (≥25% friendly fluid), amber is Strained and weakens, red is Cut off and starves.",
         tip: "Crossing an unbridged river slows armies to 30% and leaves them Exposed—friendly cities and roads provide safe bridges. Halting [H] lets a supplied army entrench over 15 days for strong cover.",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::SelectedOwnArmy,
                 label: "Left-click Armée du Nord (or pick it in Forces and cities)",
                 spotlight: Spotlight::Inspector,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::OrderedArmy,
                 label: "Right-click southern France to march your army toward the frontier",
                 spotlight: Spotlight::Inspector,
+                beacon: Some(BeaconTarget::Order {
+                    unit: GuidedUnit::Army,
+                    lat_deg: 44.0,
+                    lon_deg: 1.35,
+                    label: "March here",
+                }),
             },
             ObjectiveSpec {
                 event: GuidedEvent::HaltedUnit,
                 label: "Press H (or click Halt in the inspector) to stop and hold ground",
                 spotlight: Spotlight::Inspector,
+                beacon: None,
             },
         ],
         beacon: Some(BeaconTarget::OwnArmy),
@@ -333,26 +365,31 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::RaisedArmy,
                 label: "Press 3 (Army) and click near Paris or Lyon to start a muster",
                 spotlight: Spotlight::Dock(3),
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::ReturnedToCommand,
                 label: "Switch back to Command mode to select units again (press 1, Esc, or click Done)",
                 spotlight: Spotlight::Dock(1),
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::SplitArmy,
                 label: "Select an army and press S (or click Split) to form a detachment",
                 spotlight: Spotlight::Inspector,
+                beacon: Some(BeaconTarget::OwnArmy),
             },
             ObjectiveSpec {
                 event: GuidedEvent::ChangedPosture,
                 label: "Press P (or click Posture) to switch between Engage and Hold",
                 spotlight: Spotlight::Inspector,
+                beacon: Some(BeaconTarget::OwnArmy),
             },
             ObjectiveSpec {
                 event: GuidedEvent::MergedArmies,
                 label: "Select two armies (Shift-click or box-drag) and press M to merge",
                 spotlight: Spotlight::Inspector,
+                beacon: Some(BeaconTarget::OwnArmy),
             },
         ],
         beacon: Some(BeaconTarget::Coords {
@@ -374,16 +411,19 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::FoundedCity,
                 label: "Press 2 (City) and found a settlement on fertile green land",
                 spotlight: Spotlight::Dock(2),
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::BuiltCityUpgrade,
                 label: "Return to Command [1/Esc], click Paris (or open Cities [B]), and build any upgrade",
                 spotlight: Spotlight::TopCities,
+                beacon: Some(BeaconTarget::OwnCity("Paris")),
             },
             ObjectiveSpec {
                 event: GuidedEvent::BuiltRoad,
                 label: "Press 6 (Road), click Paris, then click Lyon (press Esc when done)",
                 spotlight: Spotlight::Dock(6),
+                beacon: Some(BeaconTarget::RoadBetween("Paris", "Lyon")),
             },
         ],
         beacon: Some(BeaconTarget::Coords {
@@ -405,16 +445,24 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::InspectedPort,
                 label: "In Command mode [1/Esc], click Marseille or Brest to inspect its shipping lanes",
                 spotlight: Spotlight::Inspector,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::OrderedFleet,
                 label: "Select Marseille Squadron and right-click the Western Med to patrol",
                 spotlight: Spotlight::Inspector,
+                beacon: Some(BeaconTarget::Order {
+                    unit: GuidedUnit::Fleet,
+                    lat_deg: 41.6,
+                    lon_deg: 6.0,
+                    label: "Patrol here",
+                }),
             },
             ObjectiveSpec {
                 event: GuidedEvent::BuiltFleet,
                 label: "Press 4 (Fleet) and click Marseille or Brest to launch a new squadron",
                 spotlight: Spotlight::Dock(4),
+                beacon: None,
             },
         ],
         beacon: Some(BeaconTarget::OwnPort),
@@ -431,21 +479,25 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::OpenedResearch,
                 label: "Press T (or click Research) to open the technology tree",
                 spotlight: Spotlight::TopResearch,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::PickedTech,
                 label: "Click any brass-edged tech card to switch research (e.g. Steam & Ironclads)",
                 spotlight: Spotlight::TechPick,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::SetResearchFunding,
                 label: "Click 1.5 or higher next to 'Patronage, gold a day' (top-right of Research)",
                 spotlight: Spotlight::TechPatronage,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::OpenedLedger,
                 label: "Close Research and press L (or click Ledger) to check Powers and Trade",
                 spotlight: Spotlight::TopLedger,
+                beacon: None,
             },
         ],
         beacon: None,
@@ -462,16 +514,24 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::RaisedScout,
                 label: "Press 5 (Scout) and click near Lyon or Bordeaux to raise riders",
                 spotlight: Spotlight::Dock(5),
+                beacon: Some(BeaconTarget::OwnCity("Bordeaux")),
             },
             ObjectiveSpec {
                 event: GuidedEvent::OrderedScout,
                 label: "Switch to Command [1/Esc], select your Scout, and right-click toward Spain",
                 spotlight: Spotlight::Inspector,
+                beacon: Some(BeaconTarget::Order {
+                    unit: GuidedUnit::Scout,
+                    lat_deg: 42.1,
+                    lon_deg: -0.6,
+                    label: "Ride here",
+                }),
             },
             ObjectiveSpec {
                 event: GuidedEvent::SpottedRivalUnit,
                 label: "Ride close enough to spot a Spanish army or fleet through the fog",
                 spotlight: Spotlight::None,
+                beacon: None,
             },
         ],
         beacon: Some(BeaconTarget::RivalFrontier),
@@ -488,16 +548,19 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::OpenedDiplomacy,
                 label: "Press D (or click Diplomacy) to review Britain and Spain",
                 spotlight: Spotlight::TopDiplomacy,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::SentSubsidy,
                 label: "Send a Gold Subsidy to Britain in Diplomacy [D] to build goodwill",
                 spotlight: Spotlight::TopDiplomacy,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::ForgedAlliance,
                 label: "Propose an Alliance with Britain (they welcome your pact!)",
                 spotlight: Spotlight::TopDiplomacy,
+                beacon: None,
             },
         ],
         beacon: Some(BeaconTarget::FriendlyCapital),
@@ -514,21 +577,25 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
                 event: GuidedEvent::DeclaredWar,
                 label: "Declare War on Spain in Diplomacy [D] (allied Britain joins you!)",
                 spotlight: Spotlight::TopDiplomacy,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::SetWarTarget,
                 label: "In Command [1/Esc], click Barcelona or Zaragoza and click 'Mark for allies'",
                 spotlight: Spotlight::Inspector,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::EngagedOrBlockaded,
                 label: "Engage Spanish forces on land or sea, or blockade Barcelona with a fleet",
                 spotlight: Spotlight::None,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::CapturedCity,
                 label: "Besiege and capture a Spanish city (like Zaragoza or Barcelona)",
                 spotlight: Spotlight::None,
+                beacon: None,
             },
         ],
         beacon: Some(BeaconTarget::RivalFrontier),
@@ -544,6 +611,7 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
             event: GuidedEvent::OfferedPeaceOrWon,
             label: "Open Diplomacy [D] → Terms and offer a Peace Treaty (or conquer Spain)",
             spotlight: Spotlight::TopDiplomacy,
+                beacon: None,
         }],
         beacon: Some(BeaconTarget::RivalCapital),
         peace_guarded: false,
@@ -642,6 +710,12 @@ impl GuidedTutorial {
             .enumerate()
             .find(|(i, _)| !self.objective_done(*i))
             .map(|(_, obj)| obj)
+    }
+
+    /// The beacon for the next unfinished objective; none once the stage is complete.
+    pub fn active_beacon(&self) -> Option<BeaconTarget> {
+        let st = self.current()?;
+        self.next_objective()?.beacon.or(st.beacon)
     }
 
     /// Record a player action or live campaign milestone. Returns `true` if this
@@ -817,6 +891,22 @@ mod tests {
         assert!(g.next());
         assert!(!g.active);
         assert!(g.graduated);
+    }
+
+    #[test]
+    fn beacon_follows_the_next_objective() {
+        let mut g = GuidedTutorial::start_new();
+        g.go_to(3);
+        // Founding a city uses the stage's own beacon, then each objective points at its own target.
+        assert_eq!(g.active_beacon(), GUIDED_STAGES[3].beacon);
+        g.record(GuidedEvent::FoundedCity);
+        assert_eq!(g.active_beacon(), Some(BeaconTarget::OwnCity("Paris")));
+        g.record(GuidedEvent::BuiltCityUpgrade);
+        assert_eq!(g.active_beacon(), Some(BeaconTarget::RoadBetween("Paris", "Lyon")));
+        g.record(GuidedEvent::BuiltRoad);
+        assert_eq!(g.active_beacon(), None);
+        g.dismiss();
+        assert_eq!(g.active_beacon(), None);
     }
 
     #[test]
