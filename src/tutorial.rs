@@ -977,8 +977,8 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         short_title: "Flank & Pocket",
         tag: "Flanking",
         summary: "Pin a dug-in enemy corps on open plains, swing a second corps wide to flank, and shatter their morale.",
-        briefing: "An entrenched enemy corps blocks the road to Lodz. Attacking head-on grinds both armies down—instead, pin their front with one corps and swing your second corps wide (≥100° apart) to trigger Flanking (+25% damage, +35% morale shock).",
-        tip: "When morale drops below 25%, a supplied army routs for 8 days (1.4× losses, 0.3× fire—right-click them to pursue!). If you cut off their friendly fluid before they break, they surrender outright.",
+        briefing: "An entrenched enemy corps blocks the road to Lodz. First march I Corps straight into their 90 km crimson ring to pin them in combat—once pinned, swing II Corps outside the ring and strike inside the golden Flank zone (≥100° apart) for +25% damage and +35% morale shock.",
+        tip: "Pin before flanking! If II Corps enters Polish territory alone before I Corps engages, Vistula Corps will sally out to ambush it. Breaking a supplied army routs it for 8 days; breaking a cut-off army forces immediate surrender.",
         objectives: &[
             DrillObjectiveSpec {
                 event: TacticsEvent::FlankedEnemy,
@@ -1007,12 +1007,12 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         tag: "Rivers",
         summary: "Outmaneuver a dug-in river defense without getting caught fording under fire.",
         briefing: "An entrenched Austrian corps guards the far bank of the Rhine. Forcing an unbridged crossing under fire cuts speed to 30%, wipes trenches, and inflicts 1.5× damage taken and 0.65× fire—plus you cannot besiege a city from the opposite bank.",
-        tip: "Friendly cities (within 35 km) and roads bridge rivers with zero fording penalty. Cross via your bridged flank at Basel or an unopposed bend, establish on the east bank, then roll up their line and take Stuttgart.",
+        tip: "Friendly cities (within 35 km) and roads bridge rivers with zero fording penalty. Cross the Rhine via your permanent city bridge at Mannheim (notice the green bridge dot on your route), then sweep south onto Rhine Guard's flank and take Stuttgart.",
         objectives: &[
             DrillObjectiveSpec {
                 event: TacticsEvent::CrossedRiverSafely,
-                label: "Get a corps onto the east bank of the Rhine without fording under fire",
-                beacon: Some(DrillBeacon::OwnCity("Basel")),
+                label: "Cross the Mannheim bridge onto the east bank of the Rhine without fording under fire",
+                beacon: Some(DrillBeacon::OwnCity("Mannheim")),
             },
             DrillObjectiveSpec {
                 event: TacticsEvent::BrokeEnemy,
@@ -1025,7 +1025,7 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
                 beacon: Some(DrillBeacon::EnemyCity("Stuttgart")),
             },
         ],
-        default_beacon: Some(DrillBeacon::OwnCity("Basel")),
+        default_beacon: Some(DrillBeacon::OwnCity("Mannheim")),
     },
     // 3. Fortress Siege
     TacticsDrillSpec {
@@ -1035,12 +1035,12 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         short_title: "Fortress Siege",
         tag: "Sieges",
         summary: "Clear a field relief army, besiege a fortified stronghold from the right river bank, and quell unrest.",
-        briefing: "Fortified Milan holds the north bank of the Po with a Fortress (2× siege time and heavy garrison attrition), while an Austrian relief corps stands ready to lift any siege. Armies south of the Po cannot besiege Milan at all.",
-        tip: "Defeat or screen the relief army first so it cannot stall your siege timer. Push your fluid above the defender's to triple siege speed (3×), and keep a garrison within 115 km after capture so restless Milan does not revolt after 30 days.",
+        briefing: "Fortified Milan (2× siege time + garrison attrition) is shielded by the Army of Lombardy right outside its walls—the siege cannot progress while they contest the city. Notice Reserve Corps starts south of the Po, where it cannot besiege Milan.",
+        tip: "Bring Reserve Corps across onto the north bank to help break Army of Lombardy first. Once cleared, push friendly fluid over Milan for 3× siege speed, and keep a corps within 115 km after capture so restless Milan does not revolt.",
         objectives: &[
             DrillObjectiveSpec {
                 event: TacticsEvent::DefeatedReliefForce,
-                label: "Engage and break or destroy the Austrian relief army east of Milan",
+                label: "Defeat or drive off Army of Lombardy contesting Milan",
                 beacon: Some(DrillBeacon::EnemyArmy),
             },
             DrillObjectiveSpec {
@@ -1064,8 +1064,8 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         short_title: "Amphibious Assault",
         tag: "Landings",
         summary: "Clear the sea lane, land on an unopposed beach under fleet cover, and seize a port for reinforcements.",
-        briefing: "Britain's Channel Patrol hunts unescorted troop convoys, and their Home Army is dug in around Portsmouth. Storming directly onto a defended beach leaves troops Exposed (1.45× damage taken, 0.65× fire, heavy morale shock).",
-        tip: "Send your fleets to clear the Channel first, then right-click an unopposed stretch of British coast to land safely. Keep a fleet offshore (within 380 km) for over-the-beach sea supply, and seize Portsmouth or Plymouth to unlock reinforcements.",
+        briefing: "Britain's Channel Patrol and Plymouth Flotilla guard the strait against troop convoys, while Home Guard is dug in around Portsmouth. Storming directly onto a defended beach leaves troops Exposed (1.45× damage taken, 0.65× fire, heavy morale shock).",
+        tip: "Mass both squadrons to clear the Channel first, then right-click an unopposed stretch of British coast (like Devon) to land safely. Keep a fleet offshore (within 380 km) for over-the-beach sea supply, and seize Plymouth or Portsmouth to unlock reinforcements.",
         objectives: &[
             DrillObjectiveSpec {
                 event: TacticsEvent::WonSeaControl,
@@ -1098,8 +1098,8 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         short_title: "Defensive Line",
         tag: "Defense",
         summary: "Use scouts, high ground, Hold posture, and trenches to break an outnumbered enemy offensive.",
-        briefing: "A stronger French invasion is marching south toward Zaragoza through Military Fog. Do not rush out to meet them on open ground—use your Scout to spot their approach, hold rugged high ground in Hold posture [P] so trenches dig in, and spring your reserve on their flank.",
-        tip: "Stationary supplied corps dig trenches over 15 days; marching wipes them to zero. High ground boosts both defense (+25% above 1,000 m plus ruggedness) and scout sightlines—let the attacker bleed against your line, then counter-flank.",
+        briefing: "Two French invasion columns are marching south through the western Pyrenees pass toward Zaragoza. With Rifled Arms unlocked, Pyrenees Line's 110 km ring seals the pass and digs deep trenches (+0.85 def)—stronger than unfortified Zaragoza! Send your Scout north, hold the pass in Hold posture [P], and counter-flank with Ebro Reserve.",
+        tip: "Do not march Pyrenees Line off the pass—moving wipes trenches to zero! Let the invaders slam into your entrenched mountain line, then swing Ebro Reserve into their golden Flank zone.",
         objectives: &[
             DrillObjectiveSpec {
                 event: TacticsEvent::SpottedEnemyAdvance,
@@ -1108,7 +1108,7 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
             },
             DrillObjectiveSpec {
                 event: TacticsEvent::DugInDefensiveLine,
-                label: "Hold ground in Hold posture [P] until a corps digs in (≥50% trenches)",
+                label: "Hold ground in Hold posture [P] until a corps digs in (≥75% trenches)",
                 beacon: Some(DrillBeacon::OwnArmy),
             },
             DrillObjectiveSpec {

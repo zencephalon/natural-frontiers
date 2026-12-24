@@ -2522,7 +2522,7 @@ impl App {
                     }
                     if c.armies
                         .iter()
-                        .any(|a| a.owner == me && !a.embarked && a.posture == UnitPosture::Hold && a.entrenchment >= 0.50)
+                        .any(|a| a.owner == me && !a.embarked && a.posture == UnitPosture::Hold && a.entrenchment >= 0.75)
                         || enemy_broke
                     {
                         events.push(TacticsEvent::DugInDefensiveLine);
@@ -8048,6 +8048,28 @@ impl App {
                             "Attacked from widely separated angles (≥100°): +25% damage taken and +35% morale shock.",
                         );
                     }
+                    if a.outranged {
+                        chip(ui, "Outranged", BAD).on_hover_text(
+                            "Taking long-range fire without being able to reply — close the distance or pull outside the enemy's engagement ring.",
+                        );
+                    }
+                    if a.in_combat && a.combat_elev_diff_m >= 200.0 {
+                        let pct = (22.0 * (a.combat_elev_diff_m / 1200.0).min(1.0)).round();
+                        chip(ui, &format!("High ground +{pct:.0}%"), GOOD).on_hover_text(
+                            format!(
+                                "Firing downhill (+{:.0} m above enemy): +{pct:.0}% firepower and extra defense against uphill assaults.",
+                                a.combat_elev_diff_m
+                            ),
+                        );
+                    } else if a.in_combat && a.combat_elev_diff_m <= -200.0 {
+                        let pct = (22.0 * (-a.combat_elev_diff_m / 1200.0).min(1.0)).round();
+                        chip(ui, &format!("Uphill -{pct:.0}%"), WARN).on_hover_text(
+                            format!(
+                                "Fighting uphill ({:.0} m below enemy): -{pct:.0}% firepower against high-ground cover.",
+                                -a.combat_elev_diff_m
+                            ),
+                        );
+                    }
                     if a.in_combat && a.combat_river_rank > 0 && !a.is_fording() && !a.is_routing() {
                         let bonus = natural_frontiers::continuum::river_defense_bonus(a.combat_river_rank)
                             * if a.vel_km_per_day <= 1.0 { 1.0 } else { 0.5 };
@@ -8161,6 +8183,10 @@ impl App {
                     let reason = if a.sea_supplied { "capture a port to reinforce" } else { "no men left nearby" };
                     tip_row(ui, "Replacements", reason, WARN);
                 }
+                if !a.embarked {
+                    let eng_km = c.army_engage_km(a.owner);
+                    tip_row(ui, "Combat range", &format!("{eng_km:.0} km"), BRASS_BRIGHT);
+                }
                 let vis_km = c.unit_vision_km(PursuitTarget::Army(id), a.lat, a.lon);
                 tip_row(ui, "Sight", &format!("{vis_km:.0} km"), TEXT_BODY);
                 if owned(a.owner) {
@@ -8224,6 +8250,11 @@ impl App {
                 let (status, scol) = fleet_status(f);
                 ui.horizontal_wrapped(|ui| {
                     chip(ui, status, scol);
+                    if f.outranged {
+                        chip(ui, "Outranged", BAD).on_hover_text(
+                            "Taking long-range naval fire without being able to reply — close in or disengage outside the enemy's firing ring.",
+                        );
+                    }
                     order_chip(ui, c, PursuitTarget::Fleet(id));
                 });
                 strength_bar(ui, f.strength);
@@ -8237,6 +8268,8 @@ impl App {
                 pursuit_line(ui, c, f.pursue);
                 tip_row(ui, "Crew", &format!("{} of {FLEET_CREW_K}k sailors", fmt_men(f.crew_k())), TEXT_BODY);
                 tip_row(ui, "Upkeep", &format!("{:.2} gold a day", f.upkeep()), TEXT_BODY);
+                let eng_km = c.fleet_engage_km(f.owner);
+                tip_row(ui, "Combat range", &format!("{eng_km:.0} km"), BRASS_BRIGHT);
                 let vis_km = c.unit_vision_km(PursuitTarget::Fleet(id), f.lat, f.lon);
                 tip_row(ui, "Sight", &format!("{vis_km:.0} km"), TEXT_BODY);
                 if owned(f.owner) {
@@ -9675,6 +9708,162 @@ impl App {
             }
         }
 
+        // Pass 2c-ii: Tech-scaled engagement range rings (own + nearby visible enemies)
+        // and the golden >=100° Flank zone arc around pinned enemy armies.
+        {
+            let paint_geo_ring = |lat: f32, lon: f32, radius_km: f32, stroke: Stroke, dashed: bool| {
+                let n = 72usize;
+                let pts: Vec<Option<Pos2>> = (0..=n)
+                    .map(|k| {
+                        let b = (k % n) as f32 / n as f32 * std::f32::consts::TAU;
+                        let (la, lo) = destination(lat, lon, b, radius_km);
+                        self.screen_with(&proj, la, lo)
+                    })
+                    .collect();
+                let step = if dashed { 2 } else { 1 };
+                for k in (0..n).step_by(step) {
+                    if let (Some(a), Some(b)) = (pts[k], pts[k + 1]) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            };
+
+            let sel_units = self.selection.units();
+            let mut own_land_sel: Vec<(u32, usize, f32, f32)> = Vec::new();
+            let mut own_sea_sel: Vec<(usize, f32, f32)> = Vec::new();
+            let mut drawn_enemies: Vec<PursuitTarget> = Vec::new();
+
+            for &unit in sel_units.iter().take(4) {
+                let Some((owner, lat, lon, _, embarked)) = c.target_info(unit) else { continue };
+                let is_mine = human == Some(owner);
+                if !is_mine && !c.target_visible(unit) {
+                    continue;
+                }
+                if let Some(eng_km) = c.unit_engage_km(unit) {
+                    if is_mine {
+                        let a = if sel_units.len() > 1 { 95 } else { 150 };
+                        paint_geo_ring(lat, lon, eng_km, Stroke::new(1.35_f32, rgba(242, 184, 92, a)), false);
+                    } else {
+                        paint_geo_ring(lat, lon, eng_km, Stroke::new(1.5_f32, rgba(235, 92, 74, 175)), true);
+                        drawn_enemies.push(unit);
+                    }
+                }
+                if is_mine {
+                    match unit {
+                        PursuitTarget::Army(id) if !embarked => own_land_sel.push((id, owner, lat, lon)),
+                        PursuitTarget::Army(_) | PursuitTarget::Fleet(_) => own_sea_sel.push((owner, lat, lon)),
+                        PursuitTarget::Scout(_) => {}
+                    }
+                }
+            }
+
+            // Nearby visible enemy land armies (and live golden Flank zone when pinned by another friendly corps).
+            if let Some(&(_, me, _, _)) = own_land_sel.first() {
+                let my_eng_km = c.army_engage_km(me);
+                let flank_half_rad = (-0.17_f32).acos(); // ~99.8° (matches stakes::FLANK_ANGLE_COS)
+                for ea in c.armies.iter().filter(|a| !a.embarked && c.are_at_war(me, a.owner)) {
+                    let target = PursuitTarget::Army(ea.id);
+                    if !c.target_visible(target) {
+                        continue;
+                    }
+                    let near = own_land_sel
+                        .iter()
+                        .any(|&(_, _, sl, so)| great_circle_km(sl, so, ea.lat, ea.lon) <= 650.0);
+                    if !near {
+                        continue;
+                    }
+                    if !drawn_enemies.contains(&target) {
+                        let e_km = c.army_engage_km(ea.owner);
+                        paint_geo_ring(ea.lat, ea.lon, e_km, Stroke::new(1.3_f32, rgba(235, 92, 74, 145)), true);
+                        drawn_enemies.push(target);
+                    }
+                    // Highlight the >=100° rear/flank arc whenever another friendly corps is already pinning `ea`.
+                    let mut pinner_dirs: Vec<(f32, f32)> = Vec::new();
+                    for fa in c.armies.iter().filter(|a| {
+                        !a.embarked
+                            && !a.is_routing()
+                            && c.is_friendly(me, a.owner)
+                            && !own_land_sel.iter().any(|&(sid, ..)| sid == a.id)
+                    }) {
+                        if great_circle_km(fa.lat, fa.lon, ea.lat, ea.lon) <= c.army_engage_km(fa.owner) {
+                            let mut dlon = fa.lon - ea.lon;
+                            if dlon > std::f32::consts::PI {
+                                dlon -= std::f32::consts::TAU;
+                            } else if dlon < -std::f32::consts::PI {
+                                dlon += std::f32::consts::TAU;
+                            }
+                            let (x, y) = (dlon * ea.lat.cos(), fa.lat - ea.lat);
+                            let len = x.hypot(y);
+                            if len > 1e-3 {
+                                pinner_dirs.push((x / len, y / len));
+                            }
+                        }
+                    }
+                    if !pinner_dirs.is_empty() && !ea.flanked {
+                        let n = 72usize;
+                        let mut arc_mid: Option<Pos2> = None;
+                        let mut best_rear_dot = 1.0f32;
+                        let pts: Vec<(Option<Pos2>, bool)> = (0..=n)
+                            .map(|k| {
+                                let b = (k % n) as f32 / n as f32 * std::f32::consts::TAU;
+                                let (bx, by) = (b.sin(), b.cos());
+                                let is_flank = pinner_dirs
+                                    .iter()
+                                    .any(|&(px, py)| px * bx + py * by <= -0.17);
+                                let (la, lo) = destination(ea.lat, ea.lon, b, my_eng_km);
+                                let sp = self.screen_with(&proj, la, lo);
+                                if is_flank {
+                                    let min_dot = pinner_dirs
+                                        .iter()
+                                        .map(|&(px, py)| px * bx + py * by)
+                                        .fold(1.0_f32, f32::min);
+                                    if min_dot < best_rear_dot {
+                                        best_rear_dot = min_dot;
+                                        arc_mid = sp;
+                                    }
+                                }
+                                (sp, is_flank)
+                            })
+                            .collect();
+                        let _ = flank_half_rad;
+                        let glow = rgba(255, 212, 92, 220);
+                        let halo = Color32::from_black_alpha(150);
+                        for k in 0..n {
+                            if pts[k].1 && pts[k + 1].1 {
+                                if let (Some(a), Some(b)) = (pts[k].0, pts[k + 1].0) {
+                                    painter.line_segment([a, b], Stroke::new(4.2_f32, halo));
+                                    painter.line_segment([a, b], Stroke::new(2.2_f32, glow));
+                                }
+                            }
+                        }
+                        if let Some(mp) = arc_mid {
+                            let tag = "Flank zone";
+                            let w = painter.layout_no_wrap(tag.into(), font_bold(9.5 * badge_s), glow).size().x;
+                            halo_text(painter, mp + egui::vec2(-w * 0.5, -14.0), tag, font_bold(9.5 * badge_s), glow, 200);
+                        }
+                    }
+                }
+            }
+
+            // Nearby visible enemy fleets when commanding a fleet or embarked troop convoy.
+            if let Some(&(me, _, _)) = own_sea_sel.first() {
+                for ef in c.fleets.iter().filter(|f| c.are_at_war(me, f.owner)) {
+                    let target = PursuitTarget::Fleet(ef.id);
+                    if !c.target_visible(target) || drawn_enemies.contains(&target) {
+                        continue;
+                    }
+                    let near = own_sea_sel
+                        .iter()
+                        .any(|&(_, sl, so)| great_circle_km(sl, so, ef.lat, ef.lon) <= 900.0);
+                    if near {
+                        let e_km = c.fleet_engage_km(ef.owner);
+                        paint_geo_ring(ef.lat, ef.lon, e_km, Stroke::new(1.3_f32, rgba(235, 92, 74, 145)), true);
+                        drawn_enemies.push(target);
+                    }
+                }
+            }
+        }
+
         // Pass 2d: River crossing markers along selected army route(s) (amber diamond = unbridged ford, brass dot = bridge).
         for unit in self.selection.units().into_iter().take(4) {
             let PursuitTarget::Army(aid) = unit else { continue };
@@ -9836,6 +10025,13 @@ impl App {
                             15.0 + 2.0 * (t_anim * 8.0).sin(),
                             Stroke::new(1.6_f32, Color32::from_rgb(255, 150, 60)),
                         );
+                        if a.flanked && !a.is_routing() {
+                            let w = painter.layout_no_wrap("Flanked".into(), font_bold(9.5 * badge_s), BAD).size().x;
+                            halo_text(painter, sp + egui::vec2(-w * 0.5, -28.0), "Flanked", font_bold(9.5 * badge_s), BAD, 200);
+                        } else if a.outranged && !a.is_routing() {
+                            let w = painter.layout_no_wrap("Outranged".into(), font_bold(9.2 * badge_s), WARN).size().x;
+                            halo_text(painter, sp + egui::vec2(-w * 0.5, -28.0), "Outranged", font_bold(9.2 * badge_s), WARN, 200);
+                        }
                     }
                     if a.landing_penalty_days > 0.0 {
                         painter.circle_stroke(

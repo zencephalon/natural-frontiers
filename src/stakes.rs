@@ -162,10 +162,12 @@ impl Army {
             sea_supplied: false,
             in_combat: false,
             flanked: false,
+            outranged: false,
             landing_penalty_days: 0.0,
             fording_days: 0.0,
             fording_rank: 0,
             combat_river_rank: 0,
+            combat_elev_diff_m: 0.0,
             reinforce_k_per_day: 0.0,
             pursue: None,
             pursue_overland: false,
@@ -671,13 +673,14 @@ impl Campaign {
 
     // ---- Morale ------------------------------------------------------------
 
-    /// Armies attacked from widely separated directions, given engaged `pairs`.
-    pub(super) fn flanked_armies(&self, pairs: &[(usize, usize)]) -> Vec<bool> {
+    /// Armies attacked from widely separated directions, given directed firing
+    /// edges `(attacker_idx, target_idx)`.
+    pub(super) fn flanked_armies_directed(&self, shots: &[(usize, usize)]) -> Vec<bool> {
         let mut dirs: HashMap<usize, Vec<(f32, f32)>> = HashMap::new();
-        let mut note = |at: usize, from: usize| {
+        for &(from, at) in shots {
             let (a, b) = (&self.armies[at], &self.armies[from]);
             if b.is_routing() {
-                return;
+                continue;
             }
             let mut dlon = b.lon - a.lon;
             if dlon > std::f32::consts::PI {
@@ -691,10 +694,6 @@ impl Campaign {
             if len > 1e-3 {
                 dirs.entry(at).or_default().push((x / len, y / len));
             }
-        };
-        for &(i, j) in pairs {
-            note(i, j);
-            note(j, i);
         }
         let mut out = vec![false; self.armies.len()];
         for (i, d) in dirs {
@@ -704,6 +703,17 @@ impl Campaign {
                 .any(|(k, a)| d[k + 1..].iter().any(|b| a.0 * b.0 + a.1 * b.1 <= FLANK_ANGLE_COS));
         }
         out
+    }
+
+    /// Undirected convenience wrapper (used in tests where both sides engage symmetrically).
+    #[cfg(test)]
+    pub(super) fn flanked_armies(&self, pairs: &[(usize, usize)]) -> Vec<bool> {
+        let mut shots = Vec::with_capacity(pairs.len() * 2);
+        for &(i, j) in pairs {
+            shots.push((i, j));
+            shots.push((j, i));
+        }
+        self.flanked_armies_directed(&shots)
     }
 
     /// Damage multiplier on an army from being flanked, running, fording, or storming a beach.
