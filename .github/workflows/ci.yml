@@ -37,6 +37,7 @@ jobs:
         run: cargo check --all-targets --locked
 
       - name: Run data-independent unit tests
+        shell: bash
         run: |
           cargo test --lib --locked -- \
             paths:: platform:: settings:: tech:: alerts:: continuum_globe:: net::protocol::
