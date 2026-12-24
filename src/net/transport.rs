@@ -18,7 +18,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,7 +52,13 @@ fn iroh_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 
 async fn build_iroh_endpoint(local_only: bool, alpns: Vec<Vec<u8>>) -> Result<Endpoint, String> {
     if local_only {
-        let mut b = Endpoint::builder(presets::Minimal);
+        // Bind loopback explicitly: with unspecified 0.0.0.0/[::], iroh omits
+        // 127.0.0.1/::1 whenever any LAN/WAN interface exists, causing host
+        // firewalls (e.g. macOS Application Firewall) to drop loopback test traffic.
+        let mut b = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("iroh local bind_addr: {e}"))?;
         if !alpns.is_empty() {
             b = b.alpns(alpns);
         }
@@ -956,6 +962,12 @@ mod tests {
         let parsed = parse_iroh_target(&ticket).expect("parse ticket");
         let parsed_prefixed = parse_iroh_target(&format!("iroh://{ticket}")).expect("parse iroh:// ticket");
         assert_eq!(parsed.id, parsed_prefixed.id);
+        let local_ips: Vec<_> = parsed.ip_addrs().collect();
+        assert!(!local_ips.is_empty(), "local iroh ticket should include a bound address");
+        assert!(
+            local_ips.iter().all(|addr| addr.ip().is_loopback()),
+            "local iroh ticket should bind loopback only, got: {local_ips:?}"
+        );
 
         let short = short_join_info(&ticket);
         assert!(short.starts_with("iroh:endpoint"));
