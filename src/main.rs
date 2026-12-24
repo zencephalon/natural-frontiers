@@ -791,6 +791,8 @@ struct App {
     bench: Option<bench::Bench>,
     /// `NF_FILM=<shot.json>` scripted recording, when requested.
     film: Option<film::Film>,
+    /// A Mac Control-click is being passed on as a right click (see [`mac_control_click`]).
+    mac_control_held: bool,
     /// The globe as laid out by this frame's UI, waiting to be drawn.
     globe_view: Option<GlobeView>,
     /// False in a `--safe-graphics` session, whatever the settings say.
@@ -1117,6 +1119,7 @@ impl App {
             skip_exit_autosave: false,
             bench: bench::Bench::from_env(),
             film: film::Film::from_env(),
+            mac_control_held: false,
             globe_view: None,
             msaa_allowed: !safe_graphics_requested(),
         })
@@ -7134,7 +7137,7 @@ impl App {
                 icon::FLAG,
                 "Orders",
                 &[
-                    ("Right click", "March, sail or pursue"),
+                    (if cfg!(target_os = "macos") { "Right or Control click" } else { "Right click" }, "March, sail or pursue"),
                     ("Shift right click", "March overland only"),
                     ("S", "Split army"),
                     ("M", "Merge armies"),
@@ -10696,8 +10699,26 @@ impl App {
     }
 }
 
+/// On a Mac, Control-click is a right click. The release follows its press, even when
+/// Control is let go first; `held` carries that between frames.
+fn mac_control_click(raw: &mut egui::RawInput, held: &mut bool) {
+    for e in &mut raw.events {
+        if let egui::Event::PointerButton { button: button @ egui::PointerButton::Primary, pressed, modifiers, .. } = e {
+            if *pressed {
+                *held = modifiers.ctrl && !modifiers.mac_cmd;
+            }
+            if *held {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if cfg!(target_os = "macos") {
+            mac_control_click(raw_input, &mut self.mac_control_held);
+        }
         self.film_input(raw_input);
     }
 
@@ -11197,6 +11218,30 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_control_click_is_a_right_click_until_released() {
+        use egui::PointerButton::{Primary, Secondary};
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let cmd = egui::Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        let mut held = false;
+        let mut send = |pressed, modifiers| {
+            let event = egui::Event::PointerButton { pos: Pos2::ZERO, button: Primary, pressed, modifiers };
+            let mut raw = egui::RawInput { events: vec![event], ..Default::default() };
+            mac_control_click(&mut raw, &mut held);
+            match raw.events[0] {
+                egui::Event::PointerButton { button, .. } => button,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(send(true, ctrl), Secondary);
+        assert_eq!(send(false, Default::default()), Secondary, "Control let go before the button");
+        assert_eq!(send(true, Default::default()), Primary);
+        assert_eq!(send(false, ctrl), Primary, "Control pressed mid-click");
+        assert_eq!(send(true, cmd), Primary);
+        assert_eq!(send(false, cmd), Primary);
+        assert_eq!(send(true, cmd | ctrl), Primary);
+    }
 
     fn fleet_badge(id: u32, owner: usize, x: f32, y: f32, moving: bool, speed: f32, bearing: f32) -> UnitBadge {
         let p = egui::pos2(x, y);
