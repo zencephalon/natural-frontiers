@@ -474,6 +474,7 @@ struct MpUiState {
     arena_pulse_days: Option<f64>,
     arena_next_pulse_day: f64,
     arena_needs_initial_sync: bool,
+    arena_autosave_dir: Option<PathBuf>,
 }
 
 impl Default for MpUiState {
@@ -511,6 +512,7 @@ impl Default for MpUiState {
             arena_pulse_days: None,
             arena_next_pulse_day: 0.0,
             arena_needs_initial_sync: false,
+            arena_autosave_dir: None,
         }
     }
 }
@@ -1257,7 +1259,30 @@ impl App {
                         .ok()
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .filter(|&d| d > 0.0);
-                    app.start_arena_spectator_host(bind, expected, pulse_days, env_speed.unwrap_or(2.0));
+                    let autosave_dir = match std::env::var("NF_ARENA_AUTOSAVE_DIR") {
+                        Ok(v) => {
+                            let t = v.trim();
+                            if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "0" {
+                                None
+                            } else {
+                                Some(PathBuf::from(t))
+                            }
+                        }
+                        Err(_) => Some(PathBuf::from("runs/arena/autosave")),
+                    };
+                    let arena_load = std::env::var("NF_ARENA_LOAD")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from);
+                    app.start_arena_spectator_host(
+                        bind,
+                        expected,
+                        pulse_days,
+                        env_speed.unwrap_or(2.0),
+                        autosave_dir,
+                        arena_load.as_deref(),
+                    );
                 }
             }
             if let Some(path) = load {
@@ -3470,12 +3495,35 @@ impl App {
         self.host_multiplayer_table_inner(None);
     }
 
+    fn arena_autosave_pulse(&self) {
+        let Some(dir) = self.mp.arena_autosave_dir.as_ref() else {
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("arena autosave mkdir failed ({}): {e}", dir.display());
+            return;
+        }
+        let state = self.save_state();
+        let snap = Some(&self.snapshot);
+        let day = self.campaign.sim_days.round() as u64;
+        let latest = dir.join("latest.json");
+        let stamped = dir.join(format!("day_{day:04}.json"));
+        if let Err(e) = telemetry::save_game(&latest, &state, snap) {
+            eprintln!("arena autosave latest failed: {e}");
+        }
+        if let Err(e) = telemetry::save_game(&stamped, &state, snap) {
+            eprintln!("arena autosave day_{day:04} failed: {e}");
+        }
+    }
+
     fn start_arena_spectator_host(
         &mut self,
         bind_addr: &str,
         expected_players: Option<usize>,
         pulse_days: Option<f64>,
         initial_speed: f32,
+        autosave_dir: Option<PathBuf>,
+        load_path: Option<&Path>,
     ) {
         let endpoint = match HostEndpoint::bind_direct(bind_addr) {
             Ok(ep) => ep,
@@ -3485,6 +3533,28 @@ impl App {
                 return;
             }
         };
+        let mut loaded_save: Option<(SaveState, Option<FieldSnapshot>)> = None;
+        if let Some(lp) = load_path {
+            match telemetry::load_game(lp) {
+                Ok((mut st, snap)) => {
+                    st.campaign.restore_after_load(&self.world);
+                    self.theater = st.theater.clone();
+                    self.era = st.era;
+                    eprintln!(
+                        "Arena spectator host loaded save {} (Day {:.1}, theater={}, era={:?})",
+                        lp.display(),
+                        st.campaign.sim_days,
+                        st.theater,
+                        st.era
+                    );
+                    loaded_save = Some((st, snap));
+                }
+                Err(e) => {
+                    eprintln!("NF_ARENA_LOAD failed ({}): {e}", lp.display());
+                    self.set_toast(format!("Arena load failed: {e}"), false);
+                }
+            }
+        }
         let theater = self.theater.clone();
         let era = self.era;
         let rules = LobbyRules {
@@ -3521,11 +3591,16 @@ impl App {
         self.mp.roster_open = true;
         self.mp.chat_unread = 0;
         self.mp.chat_channel = ChatChannel::Table;
+        self.mp.pending_host_save = loaded_save;
         self.mp.arena_expected_players = expected_players;
         self.mp.arena_pulse_days = pulse_days;
         self.mp.arena_next_pulse_day = pulse_days.unwrap_or(0.0);
         self.mp.arena_needs_initial_sync = false;
-        eprintln!("Arena spectator host listening on {addr_str} (theater={theater}, era={era:?}, expected={expected_players:?}, pulse_days={pulse_days:?})");
+        self.mp.arena_autosave_dir = autosave_dir;
+        eprintln!(
+            "Arena spectator host listening on {addr_str} (theater={theater}, era={era:?}, expected={expected_players:?}, pulse_days={pulse_days:?}, autosave={:?})",
+            self.mp.arena_autosave_dir
+        );
         self.set_toast(format!("Arena Spectator Host: {addr_str}"), true);
     }
 
@@ -3991,18 +4066,34 @@ impl App {
                 if h.lobby.phase == SessionPhase::Lobby {
                     if let Some(expected) = self.mp.arena_expected_players {
                         if expected > 0 && h.ready_remote_count() >= expected {
-                            let theater = h.lobby.rules.theater.clone();
-                            let era = h.lobby.rules.era;
-                            self.era = era;
-                            self.theater = theater.clone();
-                            self.campaign = Campaign::new(&self.world, era, &theater);
-                            self.snapshot = FieldSnapshot::new();
-                            self.pending_seed = None;
+                            let resumed = if let Some((save_state, snap)) = self.mp.pending_host_save.take() {
+                                self.era = save_state.era;
+                                self.theater = save_state.theater;
+                                self.campaign = save_state.campaign;
+                                self.campaign.set_observer_view();
+                                self.snapshot = snap.clone().unwrap_or_default();
+                                self.pending_seed = snap;
+                                true
+                            } else {
+                                let theater = h.lobby.rules.theater.clone();
+                                let era = h.lobby.rules.era;
+                                self.era = era;
+                                self.theater = theater.clone();
+                                self.campaign = Campaign::new(&self.world, era, &theater);
+                                self.snapshot = FieldSnapshot::new();
+                                self.pending_seed = None;
+                                false
+                            };
                             self.sim_clock.reset();
                             self.alert_tracker.reset();
                             match h.start_match(&mut self.campaign, &self.world, &self.snapshot) {
                                 Ok(SessionPhase::Playing) => {
-                                    h.force_pause_for_pulse("Day 0 — awaiting opening orders".into());
+                                    let pause_msg = if resumed {
+                                        format!("Day {:.0} — resumed, awaiting orders", self.campaign.sim_days)
+                                    } else {
+                                        "Day 0 — awaiting opening orders".into()
+                                    };
+                                    h.force_pause_for_pulse(pause_msg);
                                     self.screen = Screen::Playing;
                                     self.paused = true;
                                     self.speed = h.lobby.active_speed;
@@ -4155,6 +4246,7 @@ impl App {
                 if let NetSession::Host(h) = &mut self.net {
                     h.broadcast_full_sync_all(&self.campaign, &self.snapshot);
                 }
+                self.arena_autosave_pulse();
             }
         } else if self.bloom_left > 0 {
             let n = self.bloom_left.min(BLOOM_SUBSTEPS_PER_FRAME);
@@ -4174,6 +4266,7 @@ impl App {
                     if let NetSession::Host(h) = &mut self.net {
                         h.broadcast_full_sync_all(&self.campaign, &self.snapshot);
                     }
+                    self.arena_autosave_pulse();
                 }
             } else {
                 if gpu.sim.poll_readback(gl, &mut self.snapshot) {
@@ -4334,6 +4427,9 @@ impl App {
                         h.broadcast_tick(&self.campaign, &self.snapshot, got_fresh_snapshot);
                     }
                 }
+            }
+            if hit_pulse_pause {
+                self.arena_autosave_pulse();
             }
         } else {
             self.sim_clock.reset_remainder();

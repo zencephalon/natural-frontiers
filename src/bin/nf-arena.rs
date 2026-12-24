@@ -94,6 +94,47 @@ fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("data")
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GeneralDirective {
+    unit_kind: String, // "army" | "fleet"
+    unit_id: u32,
+    name: String,
+    intent: String,
+    autonomy: String, // "active" | "reactive" | "off"
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GeneralDispatch {
+    sim_days: f64,
+    nation: String,
+    unit_kind: String,
+    unit_id: u32,
+    general_name: String,
+    chosen: String,
+    description: String,
+    confidence: f64,
+    ok: bool,
+    note: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct GeneralAssignReq {
+    #[serde(default)]
+    unit_kind: Option<String>,
+    #[serde(default)]
+    unit_id: Option<u32>,
+    #[serde(default)]
+    army_id: Option<u32>,
+    #[serde(default)]
+    fleet_id: Option<u32>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    intent: Option<String>,
+    #[serde(default)]
+    autonomy: Option<String>,
+}
+
 struct AgentSeat {
     polity_idx: usize,
     name: String,
@@ -105,6 +146,10 @@ struct AgentSeat {
     last_seen_log_seq: u64,
     cmd_results: HashMap<u32, Result<CommandAck, String>>,
     last_action_feedback: Vec<String>,
+    generals: HashMap<(String, u32), GeneralDirective>,
+    default_doctrine: Option<String>,
+    general_dispatches: Vec<GeneralDispatch>,
+    last_seen_dispatch_idx: usize,
 }
 
 struct ArenaState {
@@ -116,6 +161,8 @@ struct ArenaState {
     spectator_chat_seen: HashSet<u64>,
     spectator_chat_log: Vec<ChatMessage>,
     last_spectator_chat_id: u64,
+    spectator_dispatches: Vec<GeneralDispatch>,
+    last_spectator_dispatch_idx: usize,
 }
 
 fn slugify(name: &str) -> String {
@@ -197,6 +244,10 @@ fn main() {
             last_seen_log_seq: 0,
             cmd_results: HashMap::new(),
             last_action_feedback: Vec::new(),
+            generals: HashMap::new(),
+            default_doctrine: None,
+            general_dispatches: Vec::new(),
+            last_seen_dispatch_idx: 0,
         });
     }
 
@@ -208,6 +259,8 @@ fn main() {
         spectator_chat_seen: HashSet::new(),
         spectator_chat_log: Vec::new(),
         last_spectator_chat_id: 0,
+        spectator_dispatches: Vec::new(),
+        last_spectator_dispatch_idx: 0,
     }));
 
     // Background polling thread: keeps every ClientSession drained and claims polities on Welcome.
@@ -282,7 +335,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<ArenaState>>) {
     }
     let method = parts[0];
     let path_full = parts[1];
-    let (path, _query) = path_full.split_once('?').unwrap_or((path_full, ""));
+    let (path, query) = path_full.split_once('?').unwrap_or((path_full, ""));
 
     let mut content_len: usize = 0;
     loop {
@@ -307,7 +360,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<ArenaState>>) {
     }
     let body_str = String::from_utf8_lossy(&body).to_string();
 
-    let (code, resp_json) = route_request(method, path, &body_str, &state);
+    let (code, resp_json) = route_request(method, path, query, &body_str, &state);
     let payload = serde_json::to_string_pretty(&resp_json).unwrap_or_else(|_| "{}".into());
     let status_text = match code {
         200 => "OK",
@@ -324,7 +377,13 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<ArenaState>>) {
     let _ = stream.flush();
 }
 
-fn route_request(method: &str, path: &str, body: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+fn route_request(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &str,
+    state: &Arc<Mutex<ArenaState>>,
+) -> (u16, Value) {
     match (method, path) {
         ("GET", "/status") => {
             let st = state.lock().unwrap();
@@ -434,6 +493,18 @@ fn route_request(method: &str, path: &str, body: &str, state: &Arc<Mutex<ArenaSt
             let summary = build_spectator_summary(&st);
             (200, json!({ "summary": summary }))
         }
+        ("GET", p) if p.starts_with("/tactical/") => {
+            let nation = &p["/tactical/".len()..];
+            handle_tactical(nation, query, state)
+        }
+        ("POST", p) if p.starts_with("/generals/") => {
+            let nation = &p["/generals/".len()..];
+            handle_generals(nation, body, state)
+        }
+        ("POST", p) if p.starts_with("/dispatch/") => {
+            let nation = &p["/dispatch/".len()..];
+            handle_dispatch(nation, body, state)
+        }
         ("POST", p) if p.starts_with("/act/") => {
             let nation = &p["/act/".len()..];
             handle_act(nation, body, state)
@@ -499,6 +570,8 @@ fn build_status_json(st: &ArenaState) -> Value {
                 "armies": armies,
                 "fleets": fleets,
                 "scouts": scouts,
+                "generals_assigned": s.generals.len(),
+                "has_doctrine": s.default_doctrine.is_some(),
                 "treasury": (treasury * 10.0).round() / 10.0,
                 "net_income": (net_income * 100.0).round() / 100.0,
                 "unread_chat": unread_chat,
@@ -530,7 +603,110 @@ struct ActPayload {
     #[serde(default)]
     commands: Vec<Value>,
     #[serde(default)]
+    generals: Vec<GeneralAssignReq>,
+    #[serde(default)]
+    doctrine: Option<String>,
+    #[serde(default)]
     ready: bool,
+}
+
+fn apply_general_assignment(seat: &mut AgentSeat, req: &GeneralAssignReq) -> Result<String, String> {
+    let (kind, id) = if let Some(aid) = req.army_id {
+        ("army".to_string(), aid)
+    } else if let Some(fid) = req.fleet_id {
+        ("fleet".to_string(), fid)
+    } else {
+        let uk = req
+            .unit_kind
+            .as_deref()
+            .unwrap_or("army")
+            .trim()
+            .to_ascii_lowercase();
+        let norm = match uk.as_str() {
+            "army" | "a" => "army".to_string(),
+            "fleet" | "f" => "fleet".to_string(),
+            other => return Err(format!("assign_general: unsupported unit_kind {other:?} (army|fleet)")),
+        };
+        let uid = req
+            .unit_id
+            .ok_or_else(|| "assign_general: missing unit_id / army_id / fleet_id".to_string())?;
+        (norm, uid)
+    };
+
+    let exists = match kind.as_str() {
+        "army" => seat
+            .campaign
+            .armies
+            .iter()
+            .any(|a| a.owner == seat.polity_idx && a.id == id),
+        "fleet" => seat
+            .campaign
+            .fleets
+            .iter()
+            .any(|f| f.owner == seat.polity_idx && f.id == id),
+        _ => false,
+    };
+    if !exists {
+        return Err(format!("assign_general: you do not own {kind} #{id}"));
+    }
+
+    let key = (kind.clone(), id);
+    let prev = seat.generals.get(&key).cloned();
+    let autonomy_raw = req
+        .autonomy
+        .as_deref()
+        .or_else(|| prev.as_ref().map(|p| p.autonomy.as_str()))
+        .unwrap_or("active")
+        .trim()
+        .to_ascii_lowercase();
+    let autonomy = match autonomy_raw.as_str() {
+        "active" | "full" | "aggressive" => "active".to_string(),
+        "reactive" | "defensive" | "cautious" => "reactive".to_string(),
+        "off" | "none" | "disabled" => "off".to_string(),
+        other => return Err(format!("assign_general: unknown autonomy {other:?} (active|reactive|off)")),
+    };
+    let default_name = if kind == "fleet" {
+        format!("Admiral #{id}")
+    } else {
+        format!("General #{id}")
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prev.as_ref().map(|p| p.name.clone()))
+        .unwrap_or(default_name);
+    let intent = req
+        .intent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prev.as_ref().map(|p| p.intent.clone()))
+        .or_else(|| seat.default_doctrine.clone())
+        .unwrap_or_else(|| "Follow standing orders, protect supply lines, and exploit local tactical advantage.".to_string());
+
+    let msg = format!(
+        "Assigned {} ({}) to {} #{}: {}",
+        name,
+        autonomy,
+        kind,
+        id,
+        intent.chars().take(80).collect::<String>()
+    );
+    seat.generals.insert(
+        key,
+        GeneralDirective {
+            unit_kind: kind,
+            unit_id: id,
+            name,
+            intent,
+            autonomy,
+        },
+    );
+    Ok(msg)
 }
 
 #[derive(Deserialize)]
@@ -597,14 +773,87 @@ fn handle_act(nation_key: &str, body: &str, state: &Arc<Mutex<ArenaState>>) -> (
             }
         }
 
-        // 2. Translate & send commands.
+        // 2. Apply national doctrine & general directives if supplied.
         let seat = &mut st.seats[idx];
+        if let Some(doc) = payload.doctrine.as_deref().map(str::trim) {
+            if doc.is_empty() {
+                seat.default_doctrine = None;
+                immediate_outcomes.push(CmdOutcome {
+                    cmd: "doctrine".into(),
+                    ok: true,
+                    message: "Cleared national tactical doctrine".into(),
+                });
+            } else {
+                seat.default_doctrine = Some(doc.to_string());
+                immediate_outcomes.push(CmdOutcome {
+                    cmd: "doctrine".into(),
+                    ok: true,
+                    message: format!("Updated national doctrine ({} chars)", doc.len()),
+                });
+            }
+        }
+        for g in &payload.generals {
+            match apply_general_assignment(seat, g) {
+                Ok(msg) => immediate_outcomes.push(CmdOutcome {
+                    cmd: "assign_general".into(),
+                    ok: true,
+                    message: msg,
+                }),
+                Err(e) => immediate_outcomes.push(CmdOutcome {
+                    cmd: "assign_general".into(),
+                    ok: false,
+                    message: e,
+                }),
+            }
+        }
+
+        // 3. Translate & send commands.
         for raw_cmd in &payload.commands {
             let label = raw_cmd
                 .get("cmd")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            if label.eq_ignore_ascii_case("assign_general") {
+                match serde_json::from_value::<GeneralAssignReq>(raw_cmd.clone()) {
+                    Ok(g) => match apply_general_assignment(seat, &g) {
+                        Ok(msg) => immediate_outcomes.push(CmdOutcome {
+                            cmd: label,
+                            ok: true,
+                            message: msg,
+                        }),
+                        Err(e) => immediate_outcomes.push(CmdOutcome {
+                            cmd: label,
+                            ok: false,
+                            message: e,
+                        }),
+                    },
+                    Err(e) => immediate_outcomes.push(CmdOutcome {
+                        cmd: label,
+                        ok: false,
+                        message: format!("assign_general: bad args: {e}"),
+                    }),
+                }
+                continue;
+            }
+            if label.eq_ignore_ascii_case("set_doctrine") {
+                if let Some(doc) = raw_cmd.get("doctrine").or_else(|| raw_cmd.get("text")).and_then(|v| v.as_str()) {
+                    let t = doc.trim();
+                    seat.default_doctrine = if t.is_empty() { None } else { Some(t.to_string()) };
+                    immediate_outcomes.push(CmdOutcome {
+                        cmd: label,
+                        ok: true,
+                        message: "Updated national tactical doctrine".into(),
+                    });
+                } else {
+                    immediate_outcomes.push(CmdOutcome {
+                        cmd: label,
+                        ok: false,
+                        message: "set_doctrine: missing 'doctrine' string".into(),
+                    });
+                }
+                continue;
+            }
             match parse_command_action(raw_cmd, &seat.campaign, seat.polity_idx) {
                 Ok(action) => match seat.client.send_command(action) {
                     Ok(seq) => sent_seqs.push((seq, label)),
@@ -689,6 +938,895 @@ fn handle_act(nation_key: &str, body: &str, state: &Arc<Mutex<ArenaState>>) -> (
             "chat_errors": chat_errors,
             "results": final_outcomes,
             "ready_voted": ready_voted,
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Live Field Generals: directives, fog-honest tactical menu, dispatches
+// ---------------------------------------------------------------------------
+
+fn handle_generals(nation_key: &str, body: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+    #[derive(Deserialize, Default)]
+    struct GeneralsPayload {
+        #[serde(default)]
+        doctrine: Option<String>,
+        #[serde(default)]
+        generals: Vec<GeneralAssignReq>,
+    }
+    let payload: GeneralsPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(e) => return (400, json!({ "error": format!("invalid generals JSON: {e}") })),
+    };
+    let mut st = state.lock().unwrap();
+    let Some(idx) = st
+        .seats
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(nation_key) || s.slug.eq_ignore_ascii_case(nation_key))
+    else {
+        return (404, json!({ "error": format!("unknown nation {nation_key:?}") }));
+    };
+    let seat = &mut st.seats[idx];
+    let mut outcomes = Vec::new();
+    if let Some(doc) = payload.doctrine.as_deref().map(str::trim) {
+        seat.default_doctrine = if doc.is_empty() { None } else { Some(doc.to_string()) };
+        outcomes.push(CmdOutcome {
+            cmd: "doctrine".into(),
+            ok: true,
+            message: if seat.default_doctrine.is_some() {
+                "Updated national tactical doctrine".into()
+            } else {
+                "Cleared national tactical doctrine".into()
+            },
+        });
+    }
+    for g in &payload.generals {
+        match apply_general_assignment(seat, g) {
+            Ok(msg) => outcomes.push(CmdOutcome {
+                cmd: "assign_general".into(),
+                ok: true,
+                message: msg,
+            }),
+            Err(e) => outcomes.push(CmdOutcome {
+                cmd: "assign_general".into(),
+                ok: false,
+                message: e,
+            }),
+        }
+    }
+    let active: Vec<&GeneralDirective> = seat.generals.values().collect();
+    (
+        200,
+        json!({
+            "ok": true,
+            "doctrine": seat.default_doctrine,
+            "generals": active,
+            "results": outcomes,
+        }),
+    )
+}
+
+fn handle_dispatch(nation_key: &str, body: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct DispatchReq {
+        unit_kind: String,
+        unit_id: u32,
+        general_name: String,
+        chosen: String,
+        description: String,
+        #[serde(default)]
+        confidence: f64,
+        #[serde(default = "default_true")]
+        ok: bool,
+        #[serde(default)]
+        note: String,
+    }
+    let req: DispatchReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return (400, json!({ "error": format!("invalid dispatch JSON: {e}") })),
+    };
+    let mut st = state.lock().unwrap();
+    let Some(idx) = st
+        .seats
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(nation_key) || s.slug.eq_ignore_ascii_case(nation_key))
+    else {
+        return (404, json!({ "error": format!("unknown nation {nation_key:?}") }));
+    };
+    let sim_days = st.seats[idx].campaign.sim_days;
+    let nation = st.seats[idx].name.clone();
+    let entry = GeneralDispatch {
+        sim_days,
+        nation,
+        unit_kind: req.unit_kind,
+        unit_id: req.unit_id,
+        general_name: req.general_name,
+        chosen: req.chosen,
+        description: req.description,
+        confidence: req.confidence,
+        ok: req.ok,
+        note: req.note,
+    };
+    st.seats[idx].general_dispatches.push(entry.clone());
+    st.spectator_dispatches.push(entry);
+    (200, json!({ "ok": true }))
+}
+
+fn bearing_deg(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
+    let dlon = lon2 - lon1;
+    let y = dlon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+    let deg = y.atan2(x).to_degrees();
+    (deg + 360.0) % 360.0
+}
+
+fn compass_dir(deg: f32) -> &'static str {
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let idx = (((deg + 22.5) % 360.0) / 45.0) as usize;
+    DIRS[idx.min(7)]
+}
+
+fn offset_latlon(lat: f32, lon: f32, bearing_rad: f32, dist_km: f32) -> (f32, f32) {
+    let ang = dist_km / 6371.0;
+    let sin_lat2 = (lat.sin() * ang.cos() + lat.cos() * ang.sin() * bearing_rad.cos()).clamp(-1.0, 1.0);
+    let lat2 = sin_lat2.asin();
+    let lon2 = lon
+        + (bearing_rad.sin() * ang.sin() * lat.cos())
+            .atan2(ang.cos() - lat.sin() * sin_lat2);
+    (lat2, lon2)
+}
+
+fn find_flank_land_point(
+    world: &ContinuumWorld,
+    era: Era,
+    from_lat: f32,
+    from_lon: f32,
+    tgt_lat: f32,
+    tgt_lon: f32,
+    sign: f32,
+) -> Option<(f32, f32)> {
+    let brg_to_tgt = bearing_deg(from_lat, from_lon, tgt_lat, tgt_lon).to_radians();
+    // Place waypoint ~95-120km off to the left (-1) or right (+1) flank of the target
+    // relative to our approach axis so our corps swings in from a >=100 deg angle.
+    for &(angle_deg, dist_km) in &[(62.0f32, 105.0f32), (80.0, 115.0), (45.0, 90.0), (95.0, 95.0)] {
+        let flank_brg = brg_to_tgt + sign * angle_deg.to_radians() + std::f32::consts::PI;
+        let (la, lo) = offset_latlon(tgt_lat, tgt_lon, flank_brg, dist_km);
+        if world.is_land(la, lo, era) {
+            return Some((la, lo));
+        }
+    }
+    None
+}
+
+fn query_has_flag(query: &str, key: &str) -> bool {
+    query.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
+        k == key && (v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+    let render_map = query_has_flag(query, "render_map");
+    let include_all = query_has_flag(query, "include_all");
+
+    let st = state.lock().unwrap();
+    let Some(seat) = st
+        .seats
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(nation_key) || s.slug.eq_ignore_ascii_case(nation_key))
+    else {
+        return (404, json!({ "error": format!("unknown nation {nation_key:?}") }));
+    };
+
+    let c = &seat.campaign;
+    let me = seat.polity_idx;
+    let p = &c.polities[me];
+    let alive = p.alive;
+
+    let map_path = if render_map && alive {
+        let live_dir = st.out_dir.join("live");
+        let _ = fs::create_dir_all(&live_dir);
+        let mp = live_dir.join(format!("{}_tactical.png", seat.slug));
+        if render_tactical_map_png(
+            &mp,
+            &st.world,
+            &st.theater,
+            c,
+            &seat.client.host_snapshot,
+            me,
+        )
+        .is_ok()
+        {
+            fs::canonicalize(&mp)
+                .unwrap_or(mp)
+                .to_string_lossy()
+                .to_string()
+                .into()
+        } else {
+            None
+        }
+    } else {
+        None::<String>
+    };
+
+    if !alive {
+        return (
+            200,
+            json!({
+                "nation": seat.name,
+                "slug": seat.slug,
+                "alive": false,
+                "sim_days": (c.sim_days * 10.0).round() / 10.0,
+                "paused": seat.client.pause.paused,
+                "game_over": c.game_over,
+                "units": [],
+            }),
+        );
+    }
+
+    let at_war_polities: HashSet<usize> = c
+        .polities
+        .iter()
+        .enumerate()
+        .filter(|&(i, other)| i != me && other.alive && c.relations[me][i].state == DipState::War)
+        .map(|(i, _)| i)
+        .collect();
+    let at_war_names: Vec<String> = at_war_polities.iter().map(|&i| c.polity_name(i).to_string()).collect();
+    let ally_names: Vec<String> = c
+        .polities
+        .iter()
+        .enumerate()
+        .filter(|&(i, other)| i != me && other.alive && c.relations[me][i].state == DipState::Alliance)
+        .map(|(_, other)| other.name.clone())
+        .collect();
+
+    let mut units_json: Vec<Value> = Vec::new();
+    let mut skipped_cooldown = 0usize;
+
+    // --- Ready Armies ---
+    for a in c.armies.iter().filter(|a| a.owner == me) {
+        if a.is_routing() || a.is_mustering() {
+            continue;
+        }
+        let directive = seat.generals.get(&("army".to_string(), a.id));
+        let (gen_name, autonomy, intent) = if let Some(d) = directive {
+            if d.autonomy == "off" {
+                continue;
+            }
+            (d.name.clone(), d.autonomy.clone(), d.intent.clone())
+        } else if let Some(doc) = &seat.default_doctrine {
+            (format!("Field Cmdr A#{}", a.id), "reactive".to_string(), doc.clone())
+        } else if include_all {
+            (
+                format!("Field Cmdr A#{}", a.id),
+                "reactive".to_string(),
+                "Defend friendly territory, preserve army cohesion, and engage isolated hostile forces at favorable odds.".to_string(),
+            )
+        } else {
+            continue;
+        };
+
+        if a.order_cooldown > 0.05 {
+            skipped_cooldown += 1;
+            continue;
+        }
+
+        let is_active = autonomy == "active";
+        let max_pursue_km = if is_active { 650.0 } else { 260.0 };
+
+        // Current order summary
+        let current_order = if let Some(pt) = a.pursue {
+            format!("Pursuing {:?} ({:?})", pt, a.posture)
+        } else if let Some((km, days)) = c.estimate_route_days(&st.world, PursuitTarget::Army(a.id)) {
+            let dest_desc = a.waypoints.last().map_or_else(String::new, |w| {
+                let near_city = c
+                    .cities
+                    .iter()
+                    .min_by(|x, y| {
+                        great_circle_km(w.0, w.1, x.lat, x.lon)
+                            .total_cmp(&great_circle_km(w.0, w.1, y.lat, y.lon))
+                    })
+                    .filter(|ci| great_circle_km(w.0, w.1, ci.lat, ci.lon) < 55.0)
+                    .map(|ci| ci.name.clone())
+                    .unwrap_or_else(|| format!("({:.1}N,{:.1}E)", w.0.to_degrees(), w.1.to_degrees()));
+                format!(" toward {near_city}")
+            });
+            format!("Marching{dest_desc} ({km:.0}km / ~{days:.1}d left, {:?})", a.posture)
+        } else {
+            let near_city = c
+                .cities
+                .iter()
+                .min_by(|x, y| {
+                    great_circle_km(a.lat, a.lon, x.lat, x.lon)
+                        .total_cmp(&great_circle_km(a.lat, a.lon, y.lat, y.lon))
+                })
+                .filter(|ci| great_circle_km(a.lat, a.lon, ci.lat, ci.lon) < 60.0)
+                .map(|ci| format!(" near {} ({})", ci.name, c.polity_name(ci.owner)))
+                .unwrap_or_default();
+            format!("Stationary{near_city} (ent={:.0}%, {:?})", a.entrenchment * 100.0, a.posture)
+        };
+
+        // Gather fog-honest nearby situation
+        let mut hostile_armies: Vec<(&natural_frontiers::campaign::Army, f32, &'static str)> = c
+            .armies
+            .iter()
+            .filter(|e| e.owner != me && at_war_polities.contains(&e.owner))
+            .map(|e| {
+                let d = great_circle_km(a.lat, a.lon, e.lat, e.lon);
+                let dir = compass_dir(bearing_deg(a.lat, a.lon, e.lat, e.lon));
+                (e, d, dir)
+            })
+            .filter(|(_, d, _)| *d <= 800.0)
+            .collect();
+        hostile_armies.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut friendly_armies: Vec<(&natural_frontiers::campaign::Army, f32, &'static str)> = c
+            .armies
+            .iter()
+            .filter(|f| f.owner == me && f.id != a.id)
+            .map(|f| {
+                let d = great_circle_km(a.lat, a.lon, f.lat, f.lon);
+                let dir = compass_dir(bearing_deg(a.lat, a.lon, f.lat, f.lon));
+                (f, d, dir)
+            })
+            .filter(|(_, d, _)| *d <= 600.0)
+            .collect();
+        friendly_armies.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut own_cities: Vec<(&natural_frontiers::campaign::City, f32, &'static str, bool)> = c
+            .cities
+            .iter()
+            .filter(|ci| ci.owner == me)
+            .map(|ci| {
+                let d = great_circle_km(a.lat, a.lon, ci.lat, ci.lon);
+                let dir = compass_dir(bearing_deg(a.lat, a.lon, ci.lat, ci.lon));
+                let threatened = ci.siege > 0.05
+                    || hostile_armies
+                        .iter()
+                        .any(|(e, _, _)| great_circle_km(ci.lat, ci.lon, e.lat, e.lon) < 230.0);
+                (ci, d, dir, threatened)
+            })
+            .collect();
+        own_cities.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut enemy_cities: Vec<(&natural_frontiers::campaign::City, f32, &'static str)> = c
+            .cities
+            .iter()
+            .filter(|ci| at_war_polities.contains(&ci.owner))
+            .map(|ci| {
+                let d = great_circle_km(a.lat, a.lon, ci.lat, ci.lon);
+                let dir = compass_dir(bearing_deg(a.lat, a.lon, ci.lat, ci.lon));
+                (ci, d, dir)
+            })
+            .filter(|(_, d, _)| *d <= 650.0)
+            .collect();
+        enemy_cities.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        // Build concise local situation text
+        let mut sit_lines: Vec<String> = Vec::new();
+        for (e, d, dir) in hostile_armies.iter().take(4) {
+            let flags = format!(
+                "{}{}{}",
+                if e.in_combat { " IN_COMBAT" } else { "" },
+                if e.embarked { " EMBARKED" } else { "" },
+                if e.is_routing() { " ROUTING" } else { "" }
+            );
+            sit_lines.push(format!(
+                "Hostile A#{} [{} {}] {d:.0}km {dir}: ~{}, mor={:.0}%{flags}",
+                e.id,
+                c.polity_name(e.owner),
+                e.name,
+                fmt_men(e.men_k),
+                e.morale * 100.0
+            ));
+        }
+        for (f, d, dir) in friendly_armies.iter().take(3) {
+            let comb = if f.in_combat { " IN_COMBAT" } else { "" };
+            sit_lines.push(format!(
+                "Friendly A#{} [{}] {d:.0}km {dir}: {}, mor={:.0}%{comb}",
+                f.id,
+                f.name,
+                fmt_men(f.men_k),
+                f.morale * 100.0
+            ));
+        }
+        for (ci, d, dir, threatened) in own_cities.iter().take(3) {
+            let tag = if ci.siege > 0.05 {
+                format!(" UNDER_SIEGE({:.0}%)", ci.siege * 100.0)
+            } else if *threatened {
+                " THREATENED".to_string()
+            } else {
+                String::new()
+            };
+            sit_lines.push(format!("Own city {} {d:.0}km {dir}{tag}", ci.name));
+        }
+        for (ci, d, dir) in enemy_cities.iter().take(3) {
+            let siege = if ci.siege > 0.05 {
+                format!(" SIEGE({:.0}%)", ci.siege * 100.0)
+            } else {
+                String::new()
+            };
+            sit_lines.push(format!(
+                "Enemy city {} [{}] {d:.0}km {dir}{siege}",
+                ci.name,
+                c.polity_name(ci.owner)
+            ));
+        }
+        if sit_lines.is_empty() {
+            sit_lines.push("No hostile armies or enemy cities spotted within 650km.".into());
+        }
+
+        // Build guaranteed-legal candidate menu (capped at 7 distinct options)
+        let mut candidates: Vec<Value> = Vec::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+        let mut push_cand = |key: String, desc: String, cmds: Vec<Value>| {
+            if candidates.len() < 7 && used_keys.insert(key.clone()) {
+                candidates.push(json!({
+                    "key": key,
+                    "description": desc,
+                    "commands": cmds,
+                }));
+            }
+        };
+
+        // 1. Always: keep_order
+        push_cand(
+            "keep_order".into(),
+            format!("Keep current order: {current_order}"),
+            vec![],
+        );
+
+        // 2. Hold / dig in right here (if currently moving or in Engage posture)
+        let is_moving = !a.waypoints.is_empty() || a.pursue.is_some();
+        if is_moving {
+            push_cand(
+                "halt_and_hold".into(),
+                "Halt immediately, set posture to Hold, and entrench at current position".into(),
+                vec![
+                    json!({"cmd": "halt", "unit_kind": "army", "unit_id": a.id}),
+                    json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "hold"}),
+                ],
+            );
+        } else if a.posture == UnitPosture::Engage {
+            push_cand(
+                "switch_hold".into(),
+                "Switch posture to Hold to dig in and preserve defensive entrenchment".into(),
+                vec![json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "hold"})],
+            );
+        } else if !hostile_armies.is_empty() && hostile_armies[0].1 <= 260.0 {
+            push_cand(
+                "switch_engage".into(),
+                "Switch posture to Engage to auto-intercept hostile armies entering sector".into(),
+                vec![json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"})],
+            );
+        }
+
+        // 3. Defend threatened / besieged own city
+        for (ci, d, dir, threatened) in &own_cities {
+            if *threatened && *d > 35.0 && *d <= 520.0 {
+                let cslug = slugify(&ci.name);
+                push_cand(
+                    format!("defend_{cslug}"),
+                    format!(
+                        "March overland {d:.0}km {dir} to defend/relieve own city {} (Engage)",
+                        ci.name
+                    ),
+                    vec![
+                        json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
+                        json!({"cmd": "order_army", "army_id": a.id, "target": ci.name, "overland": true}),
+                    ],
+                );
+                break;
+            }
+        }
+
+        // 4. Reinforce friendly army in combat or threatened
+        for (f, d, dir) in &friendly_armies {
+            let needs_help = f.in_combat
+                || hostile_armies
+                    .iter()
+                    .any(|(e, _, _)| great_circle_km(f.lat, f.lon, e.lat, e.lon) < 180.0);
+            if needs_help && *d > 45.0 && *d <= 450.0 {
+                push_cand(
+                    format!("reinforce_a{}", f.id),
+                    format!(
+                        "March overland {d:.0}km {dir} to reinforce friendly A#{} ({}, {})",
+                        f.id,
+                        f.name,
+                        fmt_men(f.men_k)
+                    ),
+                    vec![
+                        json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
+                        json!({
+                            "cmd": "order_army",
+                            "army_id": a.id,
+                            "lat": (f.lat.to_degrees() * 100.0).round() / 100.0,
+                            "lon": (f.lon.to_degrees() * 100.0).round() / 100.0,
+                            "overland": true
+                        }),
+                    ],
+                );
+                break;
+            }
+        }
+
+        // 5. Pursue / intercept up to 2 closest visible hostile armies (truce-safe: strictly at_war_polities)
+        let mut pursued_count = 0usize;
+        for (e, d, dir) in &hostile_armies {
+            if *d > max_pursue_km || e.embarked {
+                continue;
+            }
+            if a.pursue == Some(PursuitTarget::Army(e.id)) {
+                continue;
+            }
+            push_cand(
+                format!("pursue_a{}", e.id),
+                format!(
+                    "Pursue & engage hostile A#{} [{} {}, ~{}, mor={:.0}%] {d:.0}km {dir}",
+                    e.id,
+                    c.polity_name(e.owner),
+                    e.name,
+                    fmt_men(e.men_k),
+                    e.morale * 100.0
+                ),
+                vec![
+                    json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
+                    json!({
+                        "cmd": "pursue",
+                        "unit_kind": "army",
+                        "unit_id": a.id,
+                        "target_kind": "army",
+                        "target_id": e.id,
+                        "overland": true
+                    }),
+                ],
+            );
+            pursued_count += 1;
+            if pursued_count >= 2 {
+                break;
+            }
+        }
+
+        // 6. Flank maneuver around closest hostile army within 320km (active autonomy only)
+        if is_active {
+            if let Some((e, _d, _)) = hostile_armies.iter().find(|(e, d, _)| !e.embarked && *d >= 55.0 && *d <= 320.0) {
+                if let Some((fla, flo)) = find_flank_land_point(&st.world, c.era, a.lat, a.lon, e.lat, e.lon, -1.0) {
+                    push_cand(
+                        format!("flank_left_a{}", e.id),
+                        format!(
+                            "Maneuver overland to left flank of hostile A#{} [{}] at ({:.1}N,{:.1}E) to envelop",
+                            e.id,
+                            c.polity_name(e.owner),
+                            fla.to_degrees(),
+                            flo.to_degrees()
+                        ),
+                        vec![
+                            json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
+                            json!({
+                                "cmd": "order_army",
+                                "army_id": a.id,
+                                "lat": (fla.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (flo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true
+                            }),
+                        ],
+                    );
+                } else if let Some((fla, flo)) = find_flank_land_point(&st.world, c.era, a.lat, a.lon, e.lat, e.lon, 1.0) {
+                    push_cand(
+                        format!("flank_right_a{}", e.id),
+                        format!(
+                            "Maneuver overland to right flank of hostile A#{} [{}] at ({:.1}N,{:.1}E) to envelop",
+                            e.id,
+                            c.polity_name(e.owner),
+                            fla.to_degrees(),
+                            flo.to_degrees()
+                        ),
+                        vec![
+                            json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
+                            json!({
+                                "cmd": "order_army",
+                                "army_id": a.id,
+                                "lat": (fla.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (flo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true
+                            }),
+                        ],
+                    );
+                }
+            }
+        }
+
+        // 7. Seize closest enemy city (active autonomy & strictly at_war_polities)
+        if is_active {
+            for (ci, d, dir) in enemy_cities.iter().take(2) {
+                if *d < 30.0 || *d > 550.0 {
+                    continue;
+                }
+                let cslug = slugify(&ci.name);
+                push_cand(
+                    format!("seize_{cslug}"),
+                    format!(
+                        "Advance overland {d:.0}km {dir} to seize enemy city {} [{}]",
+                        ci.name,
+                        c.polity_name(ci.owner)
+                    ),
+                    vec![
+                        json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
+                        json!({"cmd": "order_army", "army_id": a.id, "target": ci.name, "overland": true}),
+                    ],
+                );
+            }
+        }
+
+        // 8. Tactical withdrawal to nearest safe own city (always offered when away from friendly city)
+        if let Some((ci, d, dir, _)) = own_cities.iter().find(|(_, d, _, thr)| *d > 65.0 && !*thr).or_else(|| own_cities.iter().find(|(_, d, _, _)| *d > 65.0)) {
+            let cslug = slugify(&ci.name);
+            push_cand(
+                format!("retreat_{cslug}"),
+                format!(
+                    "Withdraw overland {d:.0}km {dir} toward friendly {} to recover supply & morale (Hold)",
+                    ci.name
+                ),
+                vec![
+                    json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "hold"}),
+                    json!({"cmd": "order_army", "army_id": a.id, "target": ci.name, "overland": true}),
+                ],
+            );
+        }
+
+        let sup_str = match a.supply {
+            SupplyStatus::Supplied(_) => "Supplied",
+            SupplyStatus::Strained(_) => "STRAINED",
+            SupplyStatus::CutOff => "CUT OFF",
+        };
+        units_json.push(json!({
+            "question_id": format!("army_{}", a.id),
+            "unit_kind": "army",
+            "unit_id": a.id,
+            "unit_name": a.name,
+            "general_name": gen_name,
+            "autonomy": autonomy,
+            "intent": intent,
+            "lat": (a.lat.to_degrees() * 100.0).round() / 100.0,
+            "lon": (a.lon.to_degrees() * 100.0).round() / 100.0,
+            "men_k": (a.men_k * 10.0).round() / 10.0,
+            "target_men_k": (a.target_men_k * 10.0).round() / 10.0,
+            "morale": (a.morale * 100.0).round(),
+            "entrenchment": (a.entrenchment * 100.0).round(),
+            "posture": format!("{:?}", a.posture),
+            "supply": sup_str,
+            "in_combat": a.in_combat,
+            "flanked": a.flanked,
+            "embarked": a.embarked,
+            "current_order": current_order,
+            "local_situation": sit_lines,
+            "candidates": candidates,
+        }));
+    }
+
+    // --- Ready Fleets ---
+    for f in c.fleets.iter().filter(|f| f.owner == me) {
+        let directive = seat.generals.get(&("fleet".to_string(), f.id));
+        let (gen_name, autonomy, intent) = if let Some(d) = directive {
+            if d.autonomy == "off" {
+                continue;
+            }
+            (d.name.clone(), d.autonomy.clone(), d.intent.clone())
+        } else if let Some(doc) = &seat.default_doctrine {
+            (format!("Admiral F#{}", f.id), "reactive".to_string(), doc.clone())
+        } else if include_all {
+            (
+                format!("Admiral F#{}", f.id),
+                "reactive".to_string(),
+                "Protect home ports and sea lanes; engage weaker hostile squadrons and retire to port if heavily damaged.".to_string(),
+            )
+        } else {
+            continue;
+        };
+
+        if f.order_cooldown > 0.05 {
+            skipped_cooldown += 1;
+            continue;
+        }
+
+        let is_active = autonomy == "active";
+        let current_order = if let Some(pt) = f.pursue {
+            format!("Pursuing {:?} ({:?})", pt, f.posture)
+        } else if let Some((km, days)) = c.estimate_route_days(&st.world, PursuitTarget::Fleet(f.id)) {
+            format!("Sailing ({km:.0}km / ~{days:.1}d left, {:?})", f.posture)
+        } else {
+            format!("On station at ({:.1}N,{:.1}E) ({:?})", f.lat.to_degrees(), f.lon.to_degrees(), f.posture)
+        };
+
+        let mut hostile_fleets: Vec<(&natural_frontiers::campaign::Fleet, f32, &'static str)> = c
+            .fleets
+            .iter()
+            .filter(|e| e.owner != me && at_war_polities.contains(&e.owner))
+            .map(|e| {
+                let d = great_circle_km(f.lat, f.lon, e.lat, e.lon);
+                let dir = compass_dir(bearing_deg(f.lat, f.lon, e.lat, e.lon));
+                (e, d, dir)
+            })
+            .filter(|(_, d, _)| *d <= 1200.0)
+            .collect();
+        hostile_fleets.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut own_ports: Vec<(&natural_frontiers::campaign::City, f32, &'static str)> = c
+            .cities
+            .iter()
+            .filter(|ci| ci.owner == me && ci.harbour.is_some())
+            .map(|ci| {
+                let d = great_circle_km(f.lat, f.lon, ci.lat, ci.lon);
+                let dir = compass_dir(bearing_deg(f.lat, f.lon, ci.lat, ci.lon));
+                (ci, d, dir)
+            })
+            .collect();
+        own_ports.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut enemy_ports: Vec<(&natural_frontiers::campaign::City, f32, &'static str)> = c
+            .cities
+            .iter()
+            .filter(|ci| at_war_polities.contains(&ci.owner) && ci.harbour.is_some())
+            .map(|ci| {
+                let d = great_circle_km(f.lat, f.lon, ci.lat, ci.lon);
+                let dir = compass_dir(bearing_deg(f.lat, f.lon, ci.lat, ci.lon));
+                (ci, d, dir)
+            })
+            .filter(|(_, d, _)| *d <= 1300.0)
+            .collect();
+        enemy_ports.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut sit_lines: Vec<String> = Vec::new();
+        for (e, d, dir) in hostile_fleets.iter().take(3) {
+            sit_lines.push(format!(
+                "Hostile Fleet F#{} [{} {}] {d:.0}km {dir}: hull={:.0}%{}",
+                e.id,
+                c.polity_name(e.owner),
+                e.name,
+                e.strength,
+                if e.in_combat { " IN_COMBAT" } else { "" }
+            ));
+        }
+        for (ci, d, dir) in own_ports.iter().take(2) {
+            let blk = ci.harbour.as_ref().map_or(0.0, |h| h.blockade);
+            sit_lines.push(format!(
+                "Own port {} {d:.0}km {dir}{}",
+                ci.name,
+                if blk > 0.05 { format!(" BLOCKADED({:.0}%)", blk * 100.0) } else { String::new() }
+            ));
+        }
+        for (ci, d, dir) in enemy_ports.iter().take(2) {
+            sit_lines.push(format!(
+                "Enemy port {} [{}] {d:.0}km {dir}",
+                ci.name,
+                c.polity_name(ci.owner)
+            ));
+        }
+        if sit_lines.is_empty() {
+            sit_lines.push("No hostile fleets or enemy ports within 1200km.".into());
+        }
+
+        let mut candidates: Vec<Value> = Vec::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+        let mut push_cand = |key: String, desc: String, cmds: Vec<Value>| {
+            if candidates.len() < 6 && used_keys.insert(key.clone()) {
+                candidates.push(json!({
+                    "key": key,
+                    "description": desc,
+                    "commands": cmds,
+                }));
+            }
+        };
+
+        push_cand(
+            "keep_order".into(),
+            format!("Keep current naval order: {current_order}"),
+            vec![],
+        );
+        if !f.waypoints.is_empty() || f.pursue.is_some() {
+            push_cand(
+                "hold_station".into(),
+                "Halt and hold current maritime station".into(),
+                vec![json!({"cmd": "halt", "unit_kind": "fleet", "unit_id": f.id})],
+            );
+        }
+        for (e, d, dir) in hostile_fleets.iter().take(2) {
+            if f.pursue == Some(PursuitTarget::Fleet(e.id)) {
+                continue;
+            }
+            if !is_active && *d > 500.0 {
+                continue;
+            }
+            push_cand(
+                format!("pursue_f{}", e.id),
+                format!(
+                    "Intercept hostile Fleet F#{} [{} {}, hull={:.0}%] {d:.0}km {dir}",
+                    e.id,
+                    c.polity_name(e.owner),
+                    e.name,
+                    e.strength
+                ),
+                vec![
+                    json!({"cmd": "posture", "unit_kind": "fleet", "unit_id": f.id, "posture": "engage"}),
+                    json!({
+                        "cmd": "pursue",
+                        "unit_kind": "fleet",
+                        "unit_id": f.id,
+                        "target_kind": "fleet",
+                        "target_id": e.id
+                    }),
+                ],
+            );
+        }
+        if is_active {
+            for (ci, d, dir) in enemy_ports.iter().take(2) {
+                if *d < 45.0 {
+                    continue;
+                }
+                let cslug = slugify(&ci.name);
+                push_cand(
+                    format!("blockade_{cslug}"),
+                    format!(
+                        "Sail {d:.0}km {dir} to blockade enemy port {} [{}]",
+                        ci.name,
+                        c.polity_name(ci.owner)
+                    ),
+                    vec![json!({"cmd": "order_fleet", "fleet_id": f.id, "target": ci.name})],
+                );
+            }
+        }
+        if let Some((ci, d, dir)) = own_ports.first() {
+            if *d > 55.0 {
+                let cslug = slugify(&ci.name);
+                push_cand(
+                    format!("return_{cslug}"),
+                    format!(
+                        "Return {d:.0}km {dir} to friendly port {} to repair/protect home waters",
+                        ci.name
+                    ),
+                    vec![json!({"cmd": "order_fleet", "fleet_id": f.id, "target": ci.name})],
+                );
+            }
+        }
+
+        units_json.push(json!({
+            "question_id": format!("fleet_{}", f.id),
+            "unit_kind": "fleet",
+            "unit_id": f.id,
+            "unit_name": f.name,
+            "general_name": gen_name,
+            "autonomy": autonomy,
+            "intent": intent,
+            "lat": (f.lat.to_degrees() * 100.0).round() / 100.0,
+            "lon": (f.lon.to_degrees() * 100.0).round() / 100.0,
+            "hull": f.strength.round(),
+            "posture": format!("{:?}", f.posture),
+            "in_combat": f.in_combat,
+            "current_order": current_order,
+            "local_situation": sit_lines,
+            "candidates": candidates,
+        }));
+    }
+
+    (
+        200,
+        json!({
+            "nation": seat.name,
+            "slug": seat.slug,
+            "alive": true,
+            "sim_days": (c.sim_days * 10.0).round() / 10.0,
+            "paused": seat.client.pause.paused,
+            "game_over": c.game_over,
+            "order_cooldown_days": p.tech.effects().order_cooldown_days,
+            "at_war_with": at_war_names,
+            "allies": ally_names,
+            "treasury": (p.treasury * 10.0).round() / 10.0,
+            "manpower_avail_k": (p.manpower_avail_k * 10.0).round() / 10.0,
+            "manpower_health": (p.manpower_health() * 100.0).round(),
+            "default_doctrine": seat.default_doctrine,
+            "map_path": map_path,
+            "skipped_cooldown": skipped_cooldown,
+            "units": units_json,
         }),
     )
 }
@@ -1136,6 +2274,7 @@ fn dump_pulse(st: &mut ArenaState, pulse: u32, mark_read: bool, render_maps: boo
                 seat.last_seen_chat_id = seat.last_seen_chat_id.max(last_m.id);
             }
             seat.last_seen_log_seq = seat.last_seen_log_seq.max(seat.campaign.log_seq());
+            seat.last_seen_dispatch_idx = seat.general_dispatches.len();
         }
 
         files.insert(
@@ -1153,6 +2292,7 @@ fn dump_pulse(st: &mut ArenaState, pulse: u32, mark_read: bool, render_maps: boo
         if let Some(last_m) = st.spectator_chat_log.last() {
             st.last_spectator_chat_id = st.last_spectator_chat_id.max(last_m.id);
         }
+        st.last_spectator_dispatch_idx = st.spectator_dispatches.len();
     }
     let spec_path = abs_dir.join("spectator_summary.md");
     let _ = fs::write(&spec_path, &spec_summary);
@@ -1235,6 +2375,29 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         for line in &seat.last_action_feedback {
             let _ = writeln!(out, "- {line}");
         }
+    }
+
+    // Live Field General Dispatches since last diplomatic pulse.
+    if seat.general_dispatches.len() > seat.last_seen_dispatch_idx {
+        let _ = writeln!(out, "\n## Field General Dispatches (Since Last Pulse)");
+        for d in &seat.general_dispatches[seat.last_seen_dispatch_idx..] {
+            let status = if d.ok { "EXEC" } else { "FAILED" };
+            let tag = if d.unit_kind == "fleet" { "F" } else { "A" };
+            let note = if d.note.is_empty() { String::new() } else { format!(" — {}", d.note) };
+            let _ = writeln!(
+                out,
+                "- D{:.1} **{}** ({tag}#{}) [{status} {:.0}%]: `{}` — {}{note}",
+                d.sim_days,
+                d.general_name,
+                d.unit_id,
+                d.confidence * 100.0,
+                d.chosen,
+                d.description
+            );
+        }
+    }
+    if let Some(doc) = &seat.default_doctrine {
+        let _ = writeln!(out, "\n## National Tactical Doctrine\n- {doc}");
     }
 
     // 1. Economy, Manpower & Tech
@@ -1470,6 +2633,13 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
             a.entrenchment * 100.0,
             a.posture,
         );
+        if let Some(g) = seat.generals.get(&("army".to_string(), a.id)) {
+            let _ = writeln!(
+                out,
+                "  - Commander: **{}** (`{}`) — \"{}\"",
+                g.name, g.autonomy, g.intent
+            );
+        }
     }
     if own_armies == 0 {
         let _ = writeln!(out, "- (No armies currently fielded.)");
@@ -1498,6 +2668,13 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
             f.strength,
             f.posture
         );
+        if let Some(g) = seat.generals.get(&("fleet".to_string(), f.id)) {
+            let _ = writeln!(
+                out,
+                "  - Commander: **{}** (`{}`) — \"{}\"",
+                g.name, g.autonomy, g.intent
+            );
+        }
     }
     for s in c.scouts.iter().filter(|s| s.owner == me) {
         naval_cnt += 1;
@@ -1725,6 +2902,24 @@ fn build_spectator_summary(st: &ArenaState) -> String {
                 }
             };
             let _ = writeln!(out, "- D{:.0} {tag} **{}**: {}", m.sim_day, m.from_name, m.text);
+        }
+    }
+    if st.spectator_dispatches.len() > st.last_spectator_dispatch_idx {
+        let _ = writeln!(out, "\n## Live Field General Actions");
+        for d in &st.spectator_dispatches[st.last_spectator_dispatch_idx..] {
+            let tag = if d.unit_kind == "fleet" { "F" } else { "A" };
+            let status = if d.ok { "OK" } else { "ERR" };
+            let _ = writeln!(
+                out,
+                "- D{:.1} [{}] **{}** ({tag}#{}) [{status} {:.0}%]: `{}` — {}",
+                d.sim_days,
+                d.nation,
+                d.general_name,
+                d.unit_id,
+                d.confidence * 100.0,
+                d.chosen,
+                d.description
+            );
         }
     }
     out
