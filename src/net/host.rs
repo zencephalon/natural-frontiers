@@ -1462,6 +1462,9 @@ mod tests {
             &snap,
             |_, cls| cls.iter().all(|(c, _)| c.view.is_some()),
         );
+        // Fog of war still strictly applies to polity 0 (France) even when host is observer:
+        // distant Russian/Egyptian forces must not leak into France's PolityView.
+        assert!(fc.armies.iter().all(|a| a.owner != 5 && a.owner != 6));
 
         // Private DM between France and Britain is visible to Spectator host, NOT to Austria.
         let fr_id = france.my_player_id.unwrap();

@@ -7268,8 +7268,11 @@ impl Campaign {
 
     // ---- Military fog of war ------------------------------------------------
 
-    /// The living player realm, if any.
+    /// The living local player realm, if any (`None` in observer/spectator mode).
     pub fn live_player(&self) -> Option<usize> {
+        if self.observer {
+            return None;
+        }
         self.polities.iter().position(|p| p.is_player && p.alive)
     }
 
