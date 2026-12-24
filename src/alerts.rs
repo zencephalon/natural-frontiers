@@ -5,7 +5,8 @@
 //! The campaign raises alerts only for the human player's realm; the UI
 //! tails [`Campaign::alerts`] by `seq`, shows toasts, and may auto-pause.
 
-use crate::campaign::{Campaign, CAPTURE_KM};
+use crate::campaign::stakes::{REVOLT_DAYS, SUPREMACY_DAYS};
+use crate::campaign::{fmt_men, Campaign, SupplyStatus, SupremacyClaim, ARMY_ENGAGE_KM, CAPTURE_KM};
 use crate::continuum::{great_circle_km, ContinuumWorld, MAX_POLITIES};
 use crate::gpu_sim::FieldSnapshot;
 use std::collections::HashMap;
@@ -483,6 +484,29 @@ impl Campaign {
     }
 }
 
+#[derive(Clone, Debug)]
+struct KnownCity {
+    owner: usize,
+    is_capital: bool,
+    under_construction: bool,
+    name: String,
+    lat: f32,
+    lon: f32,
+    size: f32,
+    revolt_days: f32,
+    native_owner: Option<usize>,
+    siege_by: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct KnownArmy {
+    name: String,
+    lat: f32,
+    lon: f32,
+    routing: bool,
+    cut_off: bool,
+}
+
 /// Standalone client-side alert tracker that derives alerts and threats for any
 /// chosen `viewer_pid` strictly from observable campaign state (works identically
 /// for local single-player and remote multiplayer clients).
@@ -491,8 +515,10 @@ pub struct AlertTracker {
     pub alerts: Vec<Alert>,
     watch: AlertWatch,
     viewer_pid: Option<usize>,
-    known_cities: HashMap<u32, (usize, bool, String, f32, f32)>,
-    known_armies: HashMap<u32, (String, f32, f32)>,
+    known_alive: Vec<bool>,
+    known_supremacy: Option<SupremacyClaim>,
+    known_cities: HashMap<u32, KnownCity>,
+    known_armies: HashMap<u32, KnownArmy>,
     known_fleets: HashMap<u32, (String, f32, f32)>,
 }
 
@@ -511,6 +537,8 @@ impl AlertTracker {
         self.alerts.clear();
         self.watch = AlertWatch::default();
         self.viewer_pid = None;
+        self.known_alive.clear();
+        self.known_supremacy = None;
         self.known_cities.clear();
         self.known_armies.clear();
         self.known_fleets.clear();
@@ -668,26 +696,78 @@ impl AlertTracker {
             }
         }
 
-        // --- City captures / losses (state diff).
+        // --- City captures, revolts, unrest warnings, riots, and razes (state diff).
         if !first {
             let mut pending: Vec<(AlertKind, String, Option<usize>, Option<(f32, f32)>, Option<AlertSite>)> = Vec::new();
             for c in &campaign.cities {
-                if let Some(&(old_owner, was_cap, _, _, _)) = self.known_cities.get(&c.id) {
-                    if old_owner != c.owner {
-                        if old_owner == viewer_pid {
+                if let Some(old) = self.known_cities.get(&c.id) {
+                    if old.owner != c.owner {
+                        // Peace treaty cessions flip ownership without an active war; skip battle alerts.
+                        if !campaign.are_at_war(old.owner, c.owner) {
+                            continue;
+                        }
+                        let militia_name = format!("{} Militia", c.name);
+                        let has_militia = campaign.armies.iter().any(|a| {
+                            a.owner == c.owner
+                                && a.name == militia_name
+                                && great_circle_km(a.lat, a.lon, c.lat, c.lon) <= CAPTURE_KM
+                        });
+                        let revolted = old.native_owner == Some(c.owner)
+                            && old.siege_by != Some(c.owner)
+                            && (old.revolt_days > 0.0 || has_militia);
+                        if old.owner == viewer_pid {
                             let an = campaign.polity_name(c.owner).to_string();
-                            let (kind, txt) = if was_cap {
+                            let reborn = self.known_alive.get(c.owner) == Some(&false);
+                            let (kind, txt) = if revolted {
+                                if old.is_capital {
+                                    (AlertKind::CapitalLost, format!("Your capital {} has revolted and joined {an}!", c.name))
+                                } else if reborn {
+                                    (AlertKind::SiteLost, format!("{} has revolted — {an} rises again!", c.name))
+                                } else {
+                                    (AlertKind::SiteLost, format!("{} has revolted and joined {an}!", c.name))
+                                }
+                            } else if old.is_capital {
                                 (AlertKind::CapitalLost, format!("{an} has taken your capital {}!", c.name))
                             } else {
                                 (AlertKind::SiteLost, format!("{an} has captured {}!", c.name))
                             };
                             pending.push((kind, txt, Some(c.owner), Some((c.lat, c.lon)), Some(AlertSite::City(c.id))));
                         } else if c.owner == viewer_pid {
-                            let on = campaign.polity_name(old_owner).to_string();
+                            let on = campaign.polity_name(old.owner).to_string();
+                            let txt = if revolted {
+                                format!("{} throws out {on} and rejoins you!", c.name)
+                            } else {
+                                format!("Your armies take {} from {on}.", c.name)
+                            };
                             pending.push((
                                 AlertKind::SiteCaptured,
-                                format!("Your armies take {} from {on}.", c.name),
-                                Some(old_owner),
+                                txt,
+                                Some(old.owner),
+                                Some((c.lat, c.lon)),
+                                Some(AlertSite::City(c.id)),
+                            ));
+                        }
+                    } else if c.owner == viewer_pid {
+                        let warn_mark = REVOLT_DAYS / 3.0;
+                        let rioted = old.revolt_days >= REVOLT_DAYS * 0.5
+                            && c.revolt_days < old.revolt_days - 10.0
+                            && c.is_restless()
+                            && (c.size < old.size - 1e-3 || campaign.garrison_men_k(c) < c.garrison_needed_k() * 0.5);
+                        if rioted {
+                            pending.push((
+                                AlertKind::UnrestRising,
+                                format!("Riots in {}! The city shrinks.", c.name),
+                                None,
+                                Some((c.lat, c.lon)),
+                                Some(AlertSite::City(c.id)),
+                            ));
+                        } else if old.revolt_days < warn_mark && c.revolt_days >= warn_mark {
+                            let need = c.garrison_needed_k() * 0.5;
+                            let rem = (REVOLT_DAYS - c.revolt_days).max(0.0);
+                            pending.push((
+                                AlertKind::UnrestRising,
+                                format!("{} will revolt in {:.0} days! Station {} or more nearby.", c.name, rem, fmt_men(need)),
+                                c.native_owner,
                                 Some((c.lat, c.lon)),
                                 Some(AlertSite::City(c.id)),
                             ));
@@ -696,10 +776,16 @@ impl AlertTracker {
                 }
             }
             // Razed / missing cities previously owned by viewer.
-            for (&cid, &(old_owner, was_cap, ref name, la, lo)) in &self.known_cities {
-                if old_owner == viewer_pid && !campaign.cities.iter().any(|c| c.id == cid) {
-                    let kind = if was_cap { AlertKind::CapitalLost } else { AlertKind::SiteLost };
-                    pending.push((kind, format!("{name} has been lost!"), None, Some((la, lo)), None));
+            for (&cid, old) in &self.known_cities {
+                if old.owner == viewer_pid && !campaign.cities.iter().any(|c| c.id == cid) {
+                    let (kind, txt) = if old.is_capital {
+                        (AlertKind::CapitalLost, format!("{} has been lost!", old.name))
+                    } else if old.under_construction {
+                        (AlertKind::SiteLost, format!("Your unfinished settlement {} has been razed!", old.name))
+                    } else {
+                        (AlertKind::SiteLost, format!("{} has been lost!", old.name))
+                    };
+                    pending.push((kind, txt, None, Some((old.lat, old.lon)), None));
                 }
             }
             for (kind, txt, other, at, site) in pending {
@@ -708,43 +794,169 @@ impl AlertTracker {
         }
         self.known_cities.clear();
         for c in &campaign.cities {
-            self.known_cities.insert(c.id, (c.owner, c.is_capital, c.name.clone(), c.lat, c.lon));
+            self.known_cities.insert(
+                c.id,
+                KnownCity {
+                    owner: c.owner,
+                    is_capital: c.is_capital,
+                    under_construction: c.is_under_construction(),
+                    name: c.name.clone(),
+                    lat: c.lat,
+                    lon: c.lon,
+                    size: c.size,
+                    revolt_days: c.revolt_days,
+                    native_owner: c.native_owner,
+                    siege_by: (c.siege > 0.0).then_some(c.siege_by).flatten(),
+                },
+            );
         }
+        self.known_alive.clear();
+        self.known_alive.extend(campaign.polities.iter().map(|p| p.alive));
 
-        // --- Destroyed viewer armies / fleets (excluding intentional disbands: simple presence diff).
+        // --- Supremacy claims, countdown warnings, and collapses.
         if !first {
+            let cap_of = |pid: usize| -> Option<(f32, f32)> {
+                campaign
+                    .cities
+                    .iter()
+                    .find(|c| c.owner == pid && c.is_capital)
+                    .map(|c| (c.lat, c.lon))
+            };
+            let mut sup_alerts: Vec<(AlertKind, String, Option<usize>, Option<(f32, f32)>)> = Vec::new();
+            let push_open = |who: usize, out: &mut Vec<(AlertKind, String, Option<usize>, Option<(f32, f32)>)>| {
+                let name = campaign.polity_name(who);
+                let (kind, text) = if who == viewer_pid {
+                    (
+                        AlertKind::SupremacyNews,
+                        format!("You claim supremacy! Hold your power for {SUPREMACY_DAYS:.0} days to win. Every truce with you is void."),
+                    )
+                } else {
+                    (
+                        AlertKind::SupremacyThreat,
+                        format!("{name} claims supremacy and wins in {SUPREMACY_DAYS:.0} days unless stopped!"),
+                    )
+                };
+                out.push((kind, text, Some(who), cap_of(who)));
+            };
+            match (self.known_supremacy, campaign.supremacy) {
+                (Some(prev), None) => {
+                    if campaign.winner != Some(prev.polity) {
+                        let name = campaign.polity_name(prev.polity);
+                        sup_alerts.push((
+                            AlertKind::SupremacyNews,
+                            format!("{name}'s bid for supremacy has collapsed."),
+                            Some(prev.polity),
+                            cap_of(prev.polity),
+                        ));
+                    }
+                }
+                (None, Some(curr)) => {
+                    push_open(curr.polity, &mut sup_alerts);
+                }
+                (Some(prev), Some(curr)) if prev.polity != curr.polity => {
+                    if campaign.winner != Some(prev.polity) {
+                        let name = campaign.polity_name(prev.polity);
+                        sup_alerts.push((
+                            AlertKind::SupremacyNews,
+                            format!("{name}'s bid for supremacy has collapsed."),
+                            Some(prev.polity),
+                            cap_of(prev.polity),
+                        ));
+                    }
+                    push_open(curr.polity, &mut sup_alerts);
+                }
+                (Some(prev), Some(curr)) => {
+                    let before = prev.days_left();
+                    let after = curr.days_left();
+                    let who = curr.polity;
+                    let kind = if who == viewer_pid { AlertKind::SupremacyNews } else { AlertKind::SupremacyThreat };
+                    let name = campaign.polity_name(who);
+                    for mark in [90.0_f32, 30.0_f32] {
+                        if before > mark && after <= mark {
+                            sup_alerts.push((
+                                kind,
+                                format!("{name} is {mark:.0} days from supremacy!"),
+                                Some(who),
+                                cap_of(who),
+                            ));
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+            for (kind, text, other, at) in sup_alerts {
+                self.push(day_f32, kind, text, other, at, None);
+            }
+        }
+        self.known_supremacy = campaign.supremacy;
+
+        // --- Routed and destroyed viewer armies / fleets.
+        if !first {
+            let mut routed: Vec<(u32, String, Option<usize>, (f32, f32))> = Vec::new();
+            for a in campaign.armies.iter().filter(|a| a.owner == viewer_pid) {
+                if a.is_routing() && !self.known_armies.get(&a.id).is_some_and(|k| k.routing) {
+                    let victor = campaign
+                        .armies
+                        .iter()
+                        .filter(|e| !e.embarked && campaign.are_at_war(viewer_pid, e.owner))
+                        .filter(|e| campaign.polity_sees_point(snap, viewer_pid, e.lat, e.lon))
+                        .map(|e| (e.owner, great_circle_km(a.lat, a.lon, e.lat, e.lon)))
+                        .filter(|&(_, d)| d <= ARMY_ENGAGE_KM * 1.5)
+                        .min_by(|x, y| x.1.total_cmp(&y.1))
+                        .map(|(owner, _)| owner);
+                    routed.push((a.id, a.name.clone(), victor, (a.lat, a.lon)));
+                }
+            }
+            for (aid, name, victor, at) in routed {
+                self.push(
+                    day_f32,
+                    AlertKind::ArmyRouted,
+                    format!("{name} has broken and is running!"),
+                    victor,
+                    Some(at),
+                    Some(AlertSite::Army(aid)),
+                );
+            }
+
             let mut lost: Vec<(String, f32, f32)> = Vec::new();
-            for (&aid, (name, la, lo)) in &self.known_armies {
+            for (&aid, old) in &self.known_armies {
                 if !campaign.armies.iter().any(|a| a.id == aid) && campaign.polities[viewer_pid].alive {
                     // Skip raising a destruction alert if a friendly army sits right on top (merge/combine).
                     let merged_near = campaign
                         .armies
                         .iter()
-                        .any(|a| a.owner == viewer_pid && great_circle_km(a.lat, a.lon, *la, *lo) <= 130.0);
+                        .any(|a| a.owner == viewer_pid && great_circle_km(a.lat, a.lon, old.lat, old.lon) <= 130.0);
                     if !merged_near {
-                        lost.push((name.clone(), *la, *lo));
+                        let txt = if old.cut_off {
+                            format!("{} was surrounded and has surrendered!", old.name)
+                        } else {
+                            format!("{} has been lost!", old.name)
+                        };
+                        lost.push((txt, old.lat, old.lon));
                     }
                 }
             }
             for (&fid, (name, la, lo)) in &self.known_fleets {
                 if !campaign.fleets.iter().any(|f| f.id == fid) && campaign.polities[viewer_pid].alive {
-                    lost.push((name.clone(), *la, *lo));
+                    lost.push((format!("{name} has been sunk!"), *la, *lo));
                 }
             }
-            for (name, la, lo) in lost {
-                self.push(
-                    day_f32,
-                    AlertKind::UnitDestroyed,
-                    format!("{name} has been lost!"),
-                    None,
-                    Some((la, lo)),
-                    None,
-                );
+            for (txt, la, lo) in lost {
+                self.push(day_f32, AlertKind::UnitDestroyed, txt, None, Some((la, lo)), None);
             }
         }
         self.known_armies.clear();
         for a in campaign.armies.iter().filter(|a| a.owner == viewer_pid) {
-            self.known_armies.insert(a.id, (a.name.clone(), a.lat, a.lon));
+            self.known_armies.insert(
+                a.id,
+                KnownArmy {
+                    name: a.name.clone(),
+                    lat: a.lat,
+                    lon: a.lon,
+                    routing: a.is_routing(),
+                    cut_off: matches!(a.supply, SupplyStatus::CutOff),
+                },
+            );
         }
         self.known_fleets.clear();
         for f in campaign.fleets.iter().filter(|f| f.owner == viewer_pid) {
@@ -894,5 +1106,274 @@ mod tests {
         }
         assert!(AlertKind::EnemyApproaching.is_invasion());
         assert!(!AlertKind::SiteCaptured.is_emergency());
+    }
+
+    fn test_campaign() -> (Campaign, crate::campaign::Army) {
+        use crate::continuum::Era;
+        let mut c = Campaign::new(crate::campaign::tests::world(), Era::Napoleonic, "Europe & Med");
+        let template = c.armies[0].clone();
+        c.armies.clear();
+        c.fleets.clear();
+        (c, template)
+    }
+
+    fn make_army(
+        template: &crate::campaign::Army,
+        id: u32,
+        owner: usize,
+        name: String,
+        lat: f32,
+        lon: f32,
+        men_k: f32,
+    ) -> crate::campaign::Army {
+        let mut a = template.clone();
+        a.id = id;
+        a.owner = owner;
+        a.name = name;
+        a.lat = lat;
+        a.lon = lon;
+        a.men_k = men_k;
+        a.target_men_k = men_k;
+        a.routing_days = 0.0;
+        a.waypoints.clear();
+        a
+    }
+
+    #[test]
+    fn tracker_warns_before_revolt_and_reports_revolt_not_capture() {
+        use crate::campaign::DipState;
+        let w = crate::campaign::tests::world();
+        let snap = FieldSnapshot::new();
+        let (mut c, _) = test_campaign();
+        c.set_relation_state(0, 2, DipState::War, 0.0);
+        let id = c.cities.iter().find(|x| x.owner == 2 && !x.is_capital).unwrap().id;
+        let city_name = c.city(id).unwrap().name.clone();
+        // Occupy the city so it starts restless and loyal to polity 2.
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 0;
+            city.is_capital = false;
+            city.unrest = 1.0;
+            city.native_owner = Some(2);
+            city.revolt_days = 0.0;
+        }
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+        assert!(tracker.alerts.is_empty(), "baseline frame should emit no alerts");
+
+        for _ in 0..80 {
+            c.tick(0.5, w, &snap);
+            tracker.update(&c, &snap, 0);
+            if c.city(id).unwrap().owner == 2 {
+                break;
+            }
+        }
+        assert_eq!(c.city(id).unwrap().owner, 2, "city should revolt back to polity 2");
+
+        let warning = tracker
+            .alerts
+            .iter()
+            .find(|a| a.kind == AlertKind::UnrestRising && a.site == Some(AlertSite::City(id)))
+            .expect("expected pre-revolt UnrestRising warning");
+        assert!(warning.text.contains("will revolt"), "unexpected warning text: {}", warning.text);
+
+        let lost = tracker
+            .alerts
+            .iter()
+            .find(|a| a.kind == AlertKind::SiteLost && a.site == Some(AlertSite::City(id)))
+            .expect("expected SiteLost revolt alert");
+        assert!(
+            lost.text.contains("has revolted and joined"),
+            "expected revolt wording for {city_name}, got: {}",
+            lost.text
+        );
+        assert!(!lost.text.contains("has captured"), "revolt should not say captured: {}", lost.text);
+    }
+
+    #[test]
+    fn tracker_reports_reborn_revolt_and_friendly_revolt_and_riots() {
+        use crate::campaign::DipState;
+        let snap = FieldSnapshot::new();
+
+        // 1. Eliminated realm rises again in a viewer-held city.
+        let (mut c, _) = test_campaign();
+        let id = c.cities.iter().find(|x| x.owner == 2 && !x.is_capital).unwrap().id;
+        c.polities[2].alive = false;
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 0;
+            city.unrest = 1.0;
+            city.native_owner = Some(2);
+            city.revolt_days = REVOLT_DAYS - 0.5;
+        }
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+
+        c.polities[2].alive = true;
+        c.set_relation_state(2, 0, DipState::War, 0.0);
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 2;
+            city.is_capital = true;
+            city.unrest = 0.0;
+            city.native_owner = None;
+            city.revolt_days = 0.0;
+        }
+        tracker.update(&c, &snap, 0);
+        let lost = tracker.alerts.iter().find(|a| a.kind == AlertKind::SiteLost).expect("expected SiteLost");
+        assert!(lost.text.contains("rises again"), "expected reborn revolt wording, got: {}", lost.text);
+
+        // 2. Enemy-held city revolts and rejoins viewer.
+        let (mut c, template) = test_campaign();
+        c.set_relation_state(0, 2, DipState::War, 0.0);
+        let id = c.cities.iter().find(|x| x.owner == 0 && !x.is_capital).unwrap().id;
+        let (name, la, lo) = {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 2;
+            city.unrest = 1.0;
+            city.native_owner = Some(0);
+            city.revolt_days = REVOLT_DAYS - 0.5;
+            (city.name.clone(), city.lat, city.lon)
+        };
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 0;
+            city.unrest = 0.0;
+            city.native_owner = None;
+            city.revolt_days = 0.0;
+        }
+        c.armies.push(make_army(&template, 9_999, 0, format!("{name} Militia"), la, lo, 8.0));
+        tracker.update(&c, &snap, 0);
+        let cap = tracker.alerts.iter().find(|a| a.kind == AlertKind::SiteCaptured).expect("expected SiteCaptured");
+        assert!(cap.text.contains("throws out") && cap.text.contains("rejoins you"), "unexpected text: {}", cap.text);
+
+        // 3. Peace limits occupied city unrest to riots.
+        let (mut c, _) = test_campaign();
+        c.set_relation_state(0, 2, DipState::Peace, 0.0);
+        let id = c.cities.iter().find(|x| x.owner == 2 && !x.is_capital).unwrap().id;
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 0;
+            city.size = 2.0;
+            city.unrest = 0.9;
+            city.native_owner = Some(2);
+            city.revolt_days = REVOLT_DAYS - 0.5;
+        }
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.size *= 0.9;
+            city.revolt_days = 0.0;
+        }
+        tracker.update(&c, &snap, 0);
+        let riot = tracker.alerts.iter().find(|a| a.kind == AlertKind::UnrestRising).expect("expected riot alert");
+        assert!(riot.text.contains("Riots in"), "unexpected riot text: {}", riot.text);
+    }
+
+    #[test]
+    fn tracker_distinguishes_siege_capture_and_peace_cession_from_revolt() {
+        use crate::campaign::DipState;
+        let snap = FieldSnapshot::new();
+
+        // 1. Siege capture by native owner still reports capture, not revolt.
+        let (mut c, _) = test_campaign();
+        c.set_relation_state(0, 2, DipState::War, 0.0);
+        let id = c.cities.iter().find(|x| x.owner == 2 && !x.is_capital).unwrap().id;
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 0;
+            city.unrest = 0.9;
+            city.native_owner = Some(2);
+            city.revolt_days = 12.0;
+            city.siege = 8.0;
+            city.siege_by = Some(2);
+        }
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+        {
+            let city = c.cities.iter_mut().find(|x| x.id == id).unwrap();
+            city.owner = 2;
+            city.unrest = 0.0;
+            city.native_owner = None;
+            city.revolt_days = 0.0;
+            city.siege = 0.0;
+            city.siege_by = None;
+        }
+        tracker.update(&c, &snap, 0);
+        let lost = tracker.alerts.iter().find(|a| a.kind == AlertKind::SiteLost).expect("expected SiteLost");
+        assert!(lost.text.contains("has captured"), "siege capture should say captured: {}", lost.text);
+
+        // 2. Peace treaty cession does not emit a false capture / SiteLost alert.
+        let (mut c, _) = test_campaign();
+        c.set_relation_state(0, 2, DipState::War, 0.0);
+        let id = c.cities.iter().find(|x| x.owner == 0 && !x.is_capital).unwrap().id;
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+
+        c.set_relation_state(0, 2, DipState::Peace, 90.0);
+        c.cities.iter_mut().find(|x| x.id == id).unwrap().owner = 2;
+        tracker.update(&c, &snap, 0);
+        assert!(
+            !tracker.alerts.iter().any(|a| matches!(a.kind, AlertKind::SiteLost | AlertKind::SiteCaptured)),
+            "peace cession should not raise capture alerts: {:?}",
+            tracker.alerts
+        );
+    }
+
+    #[test]
+    fn tracker_reports_army_routed_and_supremacy_lifecycle() {
+        let snap = FieldSnapshot::new();
+        let (mut c, template) = test_campaign();
+        let (la, lo) = c.cities.iter().find(|x| x.owner == 0).map(|x| (x.lat, x.lon)).unwrap();
+        c.armies.push(make_army(&template, 777, 0, "1st Army".into(), la, lo, 20.0));
+
+        let mut tracker = AlertTracker::new();
+        tracker.update(&c, &snap, 0);
+
+        // Army breaks and runs.
+        c.armies.iter_mut().find(|a| a.id == 777).unwrap().routing_days = 8.0;
+        tracker.update(&c, &snap, 0);
+        assert!(
+            tracker
+                .alerts
+                .iter()
+                .any(|a| a.kind == AlertKind::ArmyRouted && a.text.contains("1st Army") && a.site == Some(AlertSite::Army(777))),
+            "expected ArmyRouted alert: {:?}",
+            tracker.alerts
+        );
+
+        // Rival opens supremacy claim, crosses 90d & 30d marks, then collapses.
+        c.supremacy = Some(SupremacyClaim { polity: 2, started_day: 400.0, progress_days: 0.0 });
+        tracker.update(&c, &snap, 0);
+        assert!(
+            tracker.alerts.iter().any(|a| a.kind == AlertKind::SupremacyThreat && a.text.contains("claims supremacy")),
+            "expected supremacy open threat"
+        );
+
+        c.supremacy.as_mut().unwrap().progress_days = SUPREMACY_DAYS - 89.0;
+        tracker.update(&c, &snap, 0);
+        assert!(
+            tracker.alerts.iter().any(|a| a.kind == AlertKind::SupremacyThreat && a.text.contains("90 days")),
+            "expected 90-day supremacy threat"
+        );
+
+        c.supremacy.as_mut().unwrap().progress_days = SUPREMACY_DAYS - 29.0;
+        tracker.update(&c, &snap, 0);
+        assert!(
+            tracker.alerts.iter().any(|a| a.kind == AlertKind::SupremacyThreat && a.text.contains("30 days")),
+            "expected 30-day supremacy threat"
+        );
+
+        c.supremacy = None;
+        tracker.update(&c, &snap, 0);
+        assert!(
+            tracker.alerts.iter().any(|a| a.kind == AlertKind::SupremacyNews && a.text.contains("collapsed")),
+            "expected supremacy collapse news"
+        );
     }
 }
