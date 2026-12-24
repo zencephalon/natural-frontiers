@@ -158,6 +158,7 @@ impl Army {
             legacy_strength: None,
             embarked: false,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             sea_supplied: false,
             in_combat: false,
@@ -1343,7 +1344,7 @@ mod tests {
         let (la, lo) = at(&c, ids(&c, 0, true)[0]);
         let snap = snap_for(0, 1.0);
         c.armies.push(Army::new(1, 0, "Victor".into(), la, lo, 45.0));
-        c.armies.push(Army::new(2, 2, "Loser".into(), la + 0.006, lo, 20.0));
+        c.armies.push(Army::new(2, 2, "Loser".into(), la + 0.003, lo, 20.0));
         let mut days = 0.0;
         while !c.army(2).is_some_and(|a| a.is_routing()) && days < 40.0 {
             c.resolve_combat(w, &snap, DT, false);
@@ -1372,7 +1373,7 @@ mod tests {
         war(&mut c, 0, 2, 0.0);
         let (la, lo) = at(&c, ids(&c, 0, true)[0]);
         c.armies.push(Army::new(1, 0, "Victor".into(), la, lo, 45.0));
-        c.armies.push(Army::new(2, 2, "Trapped".into(), la + 0.006, lo, 20.0));
+        c.armies.push(Army::new(2, 2, "Trapped".into(), la + 0.003, lo, 20.0));
         c.armies[1].morale = 0.26;
         c.armies[1].supply = SupplyStatus::CutOff;
         c.resolve_combat(w, &snap_for(0, 1.0), 1.0, false);

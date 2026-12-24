@@ -44,9 +44,29 @@ pub enum CommandAction {
     FoundCustomCapital { lat: f32, lon: f32 },
 
     // --- Unit movement & pursuit ---
-    OrderArmy { army_id: u32, lat: f32, lon: f32, overland: bool },
-    OrderFleet { fleet_id: u32, lat: f32, lon: f32 },
-    OrderScout { scout_id: u32, lat: f32, lon: f32, overland: bool },
+    OrderArmy {
+        army_id: u32,
+        lat: f32,
+        lon: f32,
+        overland: bool,
+        #[serde(default)]
+        append: bool,
+    },
+    OrderFleet {
+        fleet_id: u32,
+        lat: f32,
+        lon: f32,
+        #[serde(default)]
+        append: bool,
+    },
+    OrderScout {
+        scout_id: u32,
+        lat: f32,
+        lon: f32,
+        overland: bool,
+        #[serde(default)]
+        append: bool,
+    },
     OrderPursue { unit: PursuitTarget, target: PursuitTarget, overland: bool },
 
     // --- Unit management ---
@@ -371,33 +391,46 @@ impl Campaign {
         match action {
             CommandAction::FoundCustomCapital { .. } | CommandAction::Resign => unreachable!(),
 
-            CommandAction::OrderArmy { army_id, lat, lon, overland } => {
+            CommandAction::OrderArmy { army_id, lat, lon, overland, append } => {
                 validate_lat_lon(lat, lon)?;
                 self.require_unit_owner(actor, PursuitTarget::Army(army_id))?;
-                if overland {
+                if append {
+                    self.order_army_append(world, army_id, lat, lon, overland)?;
+                    ack("Waypoint queued".into(), AckPayload::None)
+                } else if overland {
                     self.order_army_overland(world, army_id, lat, lon)?;
+                    ack("Army ordered".into(), AckPayload::None)
                 } else {
                     self.order_army(world, army_id, lat, lon)?;
+                    ack("Army ordered".into(), AckPayload::None)
                 }
-                ack("Army ordered".into(), AckPayload::None)
             }
 
-            CommandAction::OrderFleet { fleet_id, lat, lon } => {
+            CommandAction::OrderFleet { fleet_id, lat, lon, append } => {
                 validate_lat_lon(lat, lon)?;
                 self.require_unit_owner(actor, PursuitTarget::Fleet(fleet_id))?;
-                self.order_fleet(world, fleet_id, lat, lon)?;
-                ack("Fleet ordered".into(), AckPayload::None)
+                if append {
+                    self.order_fleet_append(world, fleet_id, lat, lon)?;
+                    ack("Waypoint queued".into(), AckPayload::None)
+                } else {
+                    self.order_fleet(world, fleet_id, lat, lon)?;
+                    ack("Fleet ordered".into(), AckPayload::None)
+                }
             }
 
-            CommandAction::OrderScout { scout_id, lat, lon, overland } => {
+            CommandAction::OrderScout { scout_id, lat, lon, overland, append } => {
                 validate_lat_lon(lat, lon)?;
                 self.require_unit_owner(actor, PursuitTarget::Scout(scout_id))?;
-                if overland {
+                if append {
+                    self.order_scout_append(world, scout_id, lat, lon, overland)?;
+                    ack("Waypoint queued".into(), AckPayload::None)
+                } else if overland {
                     self.order_scout_overland(world, scout_id, lat, lon)?;
+                    ack("Scouts ordered".into(), AckPayload::None)
                 } else {
                     self.order_scout(world, scout_id, lat, lon)?;
+                    ack("Scouts ordered".into(), AckPayload::None)
                 }
-                ack("Scouts ordered".into(), AckPayload::None)
             }
 
             CommandAction::OrderPursue { unit, target, overland } => {
@@ -753,9 +786,9 @@ mod tests {
     fn command_actions_serde_roundtrip() {
         let cases = vec![
             CommandAction::FoundCustomCapital { lat: 0.85, lon: 0.04 },
-            CommandAction::OrderArmy { army_id: 1, lat: 0.8, lon: 0.1, overland: true },
-            CommandAction::OrderFleet { fleet_id: 2, lat: 0.6, lon: -0.1 },
-            CommandAction::OrderScout { scout_id: 3, lat: 0.7, lon: 0.2, overland: false },
+            CommandAction::OrderArmy { army_id: 1, lat: 0.8, lon: 0.1, overland: true, append: false },
+            CommandAction::OrderFleet { fleet_id: 2, lat: 0.6, lon: -0.1, append: true },
+            CommandAction::OrderScout { scout_id: 3, lat: 0.7, lon: 0.2, overland: false, append: false },
             CommandAction::OrderPursue {
                 unit: PursuitTarget::Fleet(2),
                 target: PursuitTarget::Army(9),
@@ -825,7 +858,7 @@ mod tests {
             .apply_command(
                 &world,
                 &snap,
-                PlayerCommand::new(0, 1, CommandAction::OrderArmy { army_id: p1_a, lat: 0.85, lon: 0.04, overland: false }),
+                PlayerCommand::new(0, 1, CommandAction::OrderArmy { army_id: p1_a, lat: 0.85, lon: 0.04, overland: false, append: false }),
             )
             .unwrap_err();
         assert!(err.contains("not yours"), "unexpected err: {err}");
@@ -930,7 +963,7 @@ mod tests {
             .apply_command(
                 &world,
                 &snap,
-                PlayerCommand::new(0, 1, CommandAction::OrderArmy { army_id: p0_army, lat: f32::NAN, lon: 0.0, overland: false })
+                PlayerCommand::new(0, 1, CommandAction::OrderArmy { army_id: p0_army, lat: f32::NAN, lon: 0.0, overland: false, append: false })
             )
             .is_err());
         assert!(c

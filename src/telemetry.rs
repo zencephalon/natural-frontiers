@@ -1070,7 +1070,7 @@ mod tests {
         assert!(c.fog_enabled, "fog defaults on");
         assert!(c.scouts.is_empty() && c.intel.is_empty());
         assert!(c.armies.iter().all(|a| a.pursue.is_none()) && c.fleets.iter().all(|f| f.pursue.is_none()));
-        assert_eq!(c.vision.len(), crate::gpu_sim::SNAP_W * crate::gpu_sim::SNAP_H, "vision rebuilt on load");
+        assert_eq!(c.vision.len(), crate::campaign::VISION_CELLS, "vision rebuilt on load");
         assert!(c.polities.iter().all(|p| p.scouts_raised() == 0));
         // Sight discs alone already light up the player's capital.
         let cap = c.cities.iter().find(|x| x.owner == c.player_id() && x.is_capital).unwrap().clone();

@@ -182,6 +182,7 @@ pub enum GuidedEvent {
     OfferedPeaceOrWon = 29,
     ReturnedToCommand = 30,
     SentSubsidy = 31,
+    QueuedWaypoint = 32,
 }
 
 impl GuidedEvent {
@@ -197,6 +198,7 @@ impl GuidedEvent {
             self,
             Self::SelectedOwnArmy
                 | Self::OrderedArmy
+                | Self::QueuedWaypoint
                 | Self::HaltedUnit
                 | Self::ReturnedToCommand
                 | Self::SplitArmy
@@ -325,10 +327,10 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
     },
     // Stage 2
     StageSpec {
-        title: "Armies, Supply & Rivers",
+        title: "Armies, Waypoints & Supply",
         short_title: "Armies & Supply",
-        briefing: "Left-click an army and right-click the globe to march (hold Shift + right-click to march overland only). A unit's rim shows its supply: white is Supplied and reinforces (≥25% friendly fluid), amber is Strained and weakens, red is Cut off and starves.",
-        tip: "Crossing an unbridged river slows armies to 30% and leaves them Exposed—friendly cities and roads provide safe bridges. Halting [H] lets a supplied army entrench over 15 days for strong cover.",
+        briefing: "Left-click an army and right-click the globe to march. Hold Shift + right-click to chain multiple waypoints into a curved flanking or detour route (and watch the day ETA badge at the end to time pincers); hold Option/Alt + right-click to force an overland march. A unit's rim shows supply: white is Supplied, amber is Strained, red is Cut off.",
+        tip: "Chaining waypoints while paused (or right after issuing an order) shares one command grace window. Crossing an unbridged river slows armies to 30% and leaves them Exposed—friendly cities and roads provide safe bridges. Halting [H] lets a supplied army entrench for cover.",
         objectives: &[
             ObjectiveSpec {
                 event: GuidedEvent::SelectedOwnArmy,
@@ -338,14 +340,20 @@ pub const GUIDED_STAGES: [StageSpec; 10] = [
             },
             ObjectiveSpec {
                 event: GuidedEvent::OrderedArmy,
-                label: "Right-click southern France to march your army toward the frontier",
+                label: "Right-click southern France to start marching toward the frontier",
                 spotlight: Spotlight::Inspector,
                 beacon: Some(BeaconTarget::Order {
                     unit: GuidedUnit::Army,
                     lat_deg: 44.0,
                     lon_deg: 1.35,
-                    label: "March here",
+                    label: "First stop",
                 }),
+            },
+            ObjectiveSpec {
+                event: GuidedEvent::QueuedWaypoint,
+                label: "Hold Shift + right-click a second spot to chain a multi-waypoint leg",
+                spotlight: Spotlight::Inspector,
+                beacon: None,
             },
             ObjectiveSpec {
                 event: GuidedEvent::HaltedUnit,
@@ -919,6 +927,7 @@ pub enum TacticsEvent {
     SpottedEnemyAdvance = 10,
     DugInDefensiveLine = 11,
     RepelledInvasion = 12,
+    QueuedWaypoint = 13,
 }
 
 impl TacticsEvent {
@@ -976,10 +985,15 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         title: "Flank & Pocket",
         short_title: "Flank & Pocket",
         tag: "Flanking",
-        summary: "Pin a dug-in enemy corps on open plains, swing a second corps wide to flank, and shatter their morale.",
-        briefing: "An entrenched enemy corps blocks the road to Lodz. First march I Corps straight into their 90 km crimson ring to pin them in combat—once pinned, swing II Corps outside the ring and strike inside the golden Flank zone (≥100° apart) for +25% damage and +35% morale shock.",
-        tip: "Pin before flanking! If II Corps enters Polish territory alone before I Corps engages, Vistula Corps will sally out to ambush it. Breaking a supplied army routs it for 8 days; breaking a cut-off army forces immediate surrender.",
+        summary: "Pin a dug-in enemy corps on open plains, chain waypoints to swing wide, and shatter their morale.",
+        briefing: "An entrenched enemy corps blocks the road to Lodz. First march I Corps into their crimson firing ring to pin them in combat—then right-click outside their ring with II Corps and hold Shift + right-click into the golden Flank zone (≥100° apart) for +25% damage and +35% morale shock.",
+        tip: "Compare the ~Xd ETA badges at the end of both routes so I Corps pins Vistula Corps just before II Corps hooks behind! Pin before flanking—breaking a supplied army routs it for 8 days; breaking a cut-off army forces immediate surrender.",
         objectives: &[
+            DrillObjectiveSpec {
+                event: TacticsEvent::QueuedWaypoint,
+                label: "Use Shift + right-click to plot a curved multi-waypoint flanking hook",
+                beacon: Some(DrillBeacon::EnemyArmy),
+            },
             DrillObjectiveSpec {
                 event: TacticsEvent::FlankedEnemy,
                 label: "Engage the enemy corps from two widely separated angles (≥100°) to flank them",
@@ -1098,8 +1112,8 @@ pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
         short_title: "Defensive Line",
         tag: "Defense",
         summary: "Use scouts, high ground, Hold posture, and trenches to break an outnumbered enemy offensive.",
-        briefing: "Two French invasion columns are marching south through the western Pyrenees pass toward Zaragoza. With Rifled Arms unlocked, Pyrenees Line's 110 km ring seals the pass and digs deep trenches (+0.85 def)—stronger than unfortified Zaragoza! Send your Scout north, hold the pass in Hold posture [P], and counter-flank with Ebro Reserve.",
-        tip: "Do not march Pyrenees Line off the pass—moving wipes trenches to zero! Let the invaders slam into your entrenched mountain line, then swing Ebro Reserve into their golden Flank zone.",
+        briefing: "Two stronger French invasion columns (52k total) are marching south through the western Pyrenees pass toward Zaragoza. With Rifled Arms unlocked, the high-ground mountain pass gives expanded downhill fire, mountain-clipped LoS, and deep trenches (+0.85 def)—far stronger than abandoning the pass for Zaragoza! Send your Scout north, keep Pyrenees Line dug in on Hold [P], and dig Ebro Reserve into the eastern shoulder of the pass beside it.",
+        tip: "Do not abandon the mountain pass for Zaragoza—moving Pyrenees Line wipes its trenches and surrenders the high ground! Hold both corps entrenched on the Pyrenees ridge in Hold posture [P] so the invaders climb uphill straight into your combined fire.",
         objectives: &[
             DrillObjectiveSpec {
                 event: TacticsEvent::SpottedEnemyAdvance,
@@ -1208,6 +1222,137 @@ impl TacticsDrillState {
 
     pub fn dismiss(&mut self) {
         self.active = false;
+    }
+
+    /// Evaluate all live [`TacticsEvent`]s from `campaign` & `world` for player `me`
+    /// and record them on `self`. Returns the events that newly flipped an objective on.
+    pub fn sync_from_campaign(
+        &mut self,
+        c: &crate::campaign::Campaign,
+        world: &crate::continuum::ContinuumWorld,
+        me: usize,
+    ) -> Vec<TacticsEvent> {
+        use crate::campaign::{Army, PursuitTarget, UnitPosture};
+        use crate::continuum::great_circle_km;
+        if !self.active {
+            return Vec::new();
+        }
+        let enemy = usize::from(me == 0);
+        let enemy_dead = c.polities.get(enemy).is_some_and(|p| !p.alive);
+        let enemy_armies: Vec<&Army> = c.armies.iter().filter(|a| a.owner == enemy).collect();
+        let enemy_broke = enemy_dead
+            || enemy_armies.is_empty()
+            || enemy_armies.iter().any(|a| a.is_routing())
+            || c.polities.get(enemy).is_some_and(|p| p.stats.armies_lost > 0);
+        let owns_city = |name: &str| c.cities.iter().any(|ci| ci.owner == me && ci.name == name);
+        let mut events: Vec<TacticsEvent> = Vec::new();
+
+        match self.drill {
+            TacticsDrill::FlankAndPocket => {
+                if c.armies.iter().any(|a| a.owner == me && a.queued_stops.len() >= 2) {
+                    events.push(TacticsEvent::QueuedWaypoint);
+                }
+                if enemy_armies.iter().any(|a| a.in_combat && a.flanked) {
+                    events.push(TacticsEvent::FlankedEnemy);
+                }
+                if enemy_broke {
+                    events.push(TacticsEvent::BrokeEnemy);
+                }
+                if owns_city("Lodz") || enemy_dead {
+                    events.push(TacticsEvent::CapturedObjective);
+                }
+            }
+            TacticsDrill::RiverCrossing => {
+                if let Some(stutt) = c.cities.iter().find(|ci| ci.name == "Stuttgart") {
+                    let crossed = c.armies.iter().any(|a| {
+                        a.owner == me
+                            && !a.embarked
+                            && !a.is_fording()
+                            && !a.is_routing()
+                            && great_circle_km(a.lat, a.lon, stutt.lat, stutt.lon) < 260.0
+                            && !world.has_river_crossing_at_least((a.lat, a.lon), (stutt.lat, stutt.lon), 1)
+                    });
+                    if crossed || owns_city("Stuttgart") {
+                        events.push(TacticsEvent::CrossedRiverSafely);
+                    }
+                }
+                if enemy_broke {
+                    events.push(TacticsEvent::BrokeEnemy);
+                }
+                if owns_city("Stuttgart") || enemy_dead {
+                    events.push(TacticsEvent::CapturedObjective);
+                }
+            }
+            TacticsDrill::FortressSiege => {
+                if enemy_broke {
+                    events.push(TacticsEvent::DefeatedReliefForce);
+                }
+                if let Some(milan) = c.cities.iter().find(|ci| ci.name == "Milan") {
+                    if (milan.siege_by == Some(me) && milan.siege > 0.0) || milan.owner == me {
+                        events.push(TacticsEvent::BesiegedFortress);
+                    }
+                    if milan.owner == me {
+                        let garrisoned = milan.unrest < 0.05
+                            || c.armies.iter().any(|a| {
+                                a.owner == me
+                                    && !a.embarked
+                                    && !a.is_routing()
+                                    && great_circle_km(a.lat, a.lon, milan.lat, milan.lon) <= 115.0
+                            });
+                        if garrisoned {
+                            events.push(TacticsEvent::GarrisonedCapture);
+                        }
+                    }
+                }
+            }
+            TacticsDrill::AmphibiousAssault => {
+                let took_port = owns_city("Plymouth") || owns_city("Portsmouth") || enemy_dead;
+                let enemy_fleets: Vec<_> = c.fleets.iter().filter(|f| f.owner == enemy).collect();
+                if enemy_fleets.is_empty()
+                    || enemy_fleets.iter().all(|f| f.strength < 40.0)
+                    || c.polities.get(enemy).is_some_and(|p| p.stats.fleets_lost > 0)
+                    || took_port
+                {
+                    events.push(TacticsEvent::WonSeaControl);
+                }
+                if c.armies.iter().any(|a| a.owner == me && !a.embarked && a.sea_supplied) || took_port {
+                    events.push(TacticsEvent::EstablishedBeachhead);
+                }
+                if took_port {
+                    events.push(TacticsEvent::CapturedPort);
+                }
+            }
+            TacticsDrill::DefensiveLine => {
+                if enemy_armies
+                    .iter()
+                    .any(|a| c.target_visible(PursuitTarget::Army(a.id)))
+                {
+                    events.push(TacticsEvent::SpottedEnemyAdvance);
+                }
+                let all_invaders_broken = enemy_dead
+                    || enemy_armies.is_empty()
+                    || enemy_armies.iter().all(|a| a.is_routing())
+                    || (enemy_broke && enemy_armies.iter().map(|a| a.men_k).sum::<f32>() < 22.0);
+                if c.armies
+                    .iter()
+                    .any(|a| a.owner == me && !a.embarked && a.posture == UnitPosture::Hold && a.entrenchment >= 0.75)
+                    || all_invaders_broken
+                {
+                    events.push(TacticsEvent::DugInDefensiveLine);
+                }
+                if owns_city("Zaragoza") && all_invaders_broken {
+                    events.push(TacticsEvent::RepelledInvasion);
+                }
+            }
+        }
+
+        let mut flipped = Vec::new();
+        for ev in events {
+            if self.record(ev) {
+                flipped.push(ev);
+            }
+        }
+        flipped
     }
 }
 

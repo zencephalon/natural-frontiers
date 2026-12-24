@@ -927,8 +927,8 @@ pub struct ContinuumGlobeRenderer {
 /// One more than the number of frames that can be in flight.
 const VISION_RING: usize = 4;
 /// Vision mask resolution (matches the campaign's snapshot grid).
-pub const VISION_W: usize = crate::gpu_sim::SNAP_W;
-pub const VISION_H: usize = crate::gpu_sim::SNAP_H;
+pub const VISION_W: usize = crate::campaign::VISION_W;
+pub const VISION_H: usize = crate::campaign::VISION_H;
 
 impl ContinuumGlobeRenderer {
     /// `visual_4k`: optional render-only 4K relief atlas (`data/visual_4k.bin`).

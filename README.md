@@ -26,7 +26,7 @@ The prototype that used an H3 hex grid is preserved at the git tag `hex-v1`.
 | **Left-drag** | Turn the globe (a short click never turns it) |
 | **Scroll** | Zoom |
 | **Left-click** | Select a unit or city (Shift-click, Shift/Cmd-drag a box, or double-click to select several), or use the active build tool |
-| **Right-click** (or Control-click on a Mac) | March or sail the selection (snaps to city centers), or pursue a visible enemy unit. Hold Shift to march overland only |
+| **Right-click** (or Control-click on a Mac) | March or sail the selection (snaps to city centers), or pursue a visible enemy unit. Hold **Shift** to queue multi-waypoint routes; hold **Option/Alt** to march overland only |
 | **1 – 6** | Command dock: Command, City, Army, Fleet, Scout, Road or railway |
 | **S / M / H / P / X** | Split, merge, halt, engage or hold, disband |
 | **D / G / B / T / L / O** | Diplomacy, Relations, Cities, Research, Ledger, forces list |

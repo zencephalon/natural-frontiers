@@ -58,7 +58,7 @@ use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, 
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
 use natural_frontiers::tutorial::{
     BeaconTarget, DrillBeacon, GuidedEvent, GuidedTutorial, GuidedUnit, Spotlight, TacticsDrill,
-    TacticsDrillState, TacticsEvent, TutorialEvent, TutorialLesson, TutorialState, GUIDED_STAGES,
+    TacticsDrillState, TutorialEvent, TutorialLesson, TutorialState, GUIDED_STAGES,
     TACTICS_DRILLS,
 };
 use serde_json::json;
@@ -1758,7 +1758,12 @@ impl App {
             return;
         }
         match action {
-            CommandAction::OrderArmy { .. } => self.record_guided(GuidedEvent::OrderedArmy),
+            CommandAction::OrderArmy { append, .. } => {
+                self.record_guided(GuidedEvent::OrderedArmy);
+                if *append {
+                    self.record_guided(GuidedEvent::QueuedWaypoint);
+                }
+            }
             CommandAction::HaltUnit { .. } => self.record_guided(GuidedEvent::HaltedUnit),
             CommandAction::RaiseArmy { .. } => self.record_guided(GuidedEvent::RaisedArmy),
             CommandAction::SplitArmy { .. } => self.record_guided(GuidedEvent::SplitArmy),
@@ -1769,14 +1774,24 @@ impl App {
             CommandAction::FoundCity { .. } => self.record_guided(GuidedEvent::FoundedCity),
             CommandAction::BuildCityUpgrade { .. } => self.record_guided(GuidedEvent::BuiltCityUpgrade),
             CommandAction::BuildRoad { .. } => self.record_guided(GuidedEvent::BuiltRoad),
-            CommandAction::OrderFleet { .. } => self.record_guided(GuidedEvent::OrderedFleet),
+            CommandAction::OrderFleet { append, .. } => {
+                self.record_guided(GuidedEvent::OrderedFleet);
+                if *append {
+                    self.record_guided(GuidedEvent::QueuedWaypoint);
+                }
+            }
             CommandAction::BuildFleet { .. } => self.record_guided(GuidedEvent::BuiltFleet),
             CommandAction::SetActiveTech { .. } => self.record_guided(GuidedEvent::PickedTech),
             CommandAction::SetResearchFunding { funding } if *funding != ResearchFunding::None => {
                 self.record_guided(GuidedEvent::SetResearchFunding);
             }
             CommandAction::RaiseScout { .. } => self.record_guided(GuidedEvent::RaisedScout),
-            CommandAction::OrderScout { .. } => self.record_guided(GuidedEvent::OrderedScout),
+            CommandAction::OrderScout { append, .. } => {
+                self.record_guided(GuidedEvent::OrderedScout);
+                if *append {
+                    self.record_guided(GuidedEvent::QueuedWaypoint);
+                }
+            }
             CommandAction::OrderPursue { unit, .. } => {
                 match unit {
                     PursuitTarget::Scout(_) => self.record_guided(GuidedEvent::OrderedScout),
@@ -2401,12 +2416,15 @@ impl App {
         }
     }
 
-    fn record_drill_event(&mut self, ev: TacticsEvent) {
+    /// Sync active Warfighting Tactics drill milestones directly from real campaign state.
+    fn sync_tactics_drill_from_state(&mut self) {
         if !self.tactics_drill.active {
             return;
         }
+        let me = self.player();
         let was_done = self.tactics_drill.all_done();
-        if self.tactics_drill.record(ev) {
+        let flipped = self.tactics_drill.sync_from_campaign(&self.campaign, &self.world, me);
+        if !flipped.is_empty() {
             if !was_done && self.tactics_drill.all_done() {
                 let d = self.tactics_drill.drill;
                 self.settings.completed_drills |= d.bit();
@@ -2419,122 +2437,6 @@ impl App {
             } else {
                 self.play_sfx(SfxCue::UiClick);
             }
-        }
-    }
-
-    /// Sync active Warfighting Tactics drill milestones directly from real campaign state.
-    fn sync_tactics_drill_from_state(&mut self) {
-        if !self.tactics_drill.active {
-            return;
-        }
-        let me = self.player();
-        let enemy = usize::from(me == 0);
-        let drill = self.tactics_drill.drill;
-        let mut events: Vec<TacticsEvent> = Vec::new();
-        {
-            let c = &self.campaign;
-            let enemy_dead = c.polities.get(enemy).is_some_and(|p| !p.alive);
-            let enemy_armies: Vec<&Army> = c.armies.iter().filter(|a| a.owner == enemy).collect();
-            let enemy_broke = enemy_dead
-                || enemy_armies.is_empty()
-                || enemy_armies.iter().any(|a| a.is_routing())
-                || c.polities.get(enemy).is_some_and(|p| p.stats.armies_lost > 0);
-            let owns_city = |name: &str| c.cities.iter().any(|ci| ci.owner == me && ci.name == name);
-
-            match drill {
-                TacticsDrill::FlankAndPocket => {
-                    if enemy_armies.iter().any(|a| a.in_combat && a.flanked) {
-                        events.push(TacticsEvent::FlankedEnemy);
-                    }
-                    if enemy_broke {
-                        events.push(TacticsEvent::BrokeEnemy);
-                    }
-                    if owns_city("Lodz") || enemy_dead {
-                        events.push(TacticsEvent::CapturedObjective);
-                    }
-                }
-                TacticsDrill::RiverCrossing => {
-                    if let Some(stutt) = c.cities.iter().find(|ci| ci.name == "Stuttgart") {
-                        let crossed = c.armies.iter().any(|a| {
-                            a.owner == me
-                                && !a.embarked
-                                && !a.is_fording()
-                                && !a.is_routing()
-                                && great_circle_km(a.lat, a.lon, stutt.lat, stutt.lon) < 260.0
-                                && !self.world.has_river_crossing_at_least((a.lat, a.lon), (stutt.lat, stutt.lon), 1)
-                        });
-                        if crossed || owns_city("Stuttgart") {
-                            events.push(TacticsEvent::CrossedRiverSafely);
-                        }
-                    }
-                    if enemy_broke {
-                        events.push(TacticsEvent::BrokeEnemy);
-                    }
-                    if owns_city("Stuttgart") || enemy_dead {
-                        events.push(TacticsEvent::CapturedObjective);
-                    }
-                }
-                TacticsDrill::FortressSiege => {
-                    if enemy_broke || owns_city("Milan") {
-                        events.push(TacticsEvent::DefeatedReliefForce);
-                    }
-                    if let Some(milan) = c.cities.iter().find(|ci| ci.name == "Milan") {
-                        if (milan.siege_by == Some(me) && milan.siege > 0.0) || milan.owner == me {
-                            events.push(TacticsEvent::BesiegedFortress);
-                        }
-                        if milan.owner == me {
-                            let garrisoned = milan.unrest < 0.05
-                                || c.armies.iter().any(|a| {
-                                    a.owner == me
-                                        && !a.embarked
-                                        && !a.is_routing()
-                                        && great_circle_km(a.lat, a.lon, milan.lat, milan.lon) <= 115.0
-                                });
-                            if garrisoned {
-                                events.push(TacticsEvent::GarrisonedCapture);
-                            }
-                        }
-                    }
-                }
-                TacticsDrill::AmphibiousAssault => {
-                    let took_port = owns_city("Plymouth") || owns_city("Portsmouth") || enemy_dead;
-                    let enemy_fleets: Vec<_> = c.fleets.iter().filter(|f| f.owner == enemy).collect();
-                    if enemy_fleets.is_empty()
-                        || enemy_fleets.iter().all(|f| f.strength < 40.0)
-                        || c.polities.get(enemy).is_some_and(|p| p.stats.fleets_lost > 0)
-                        || took_port
-                    {
-                        events.push(TacticsEvent::WonSeaControl);
-                    }
-                    if c.armies.iter().any(|a| a.owner == me && !a.embarked && a.sea_supplied) || took_port {
-                        events.push(TacticsEvent::EstablishedBeachhead);
-                    }
-                    if took_port {
-                        events.push(TacticsEvent::CapturedPort);
-                    }
-                }
-                TacticsDrill::DefensiveLine => {
-                    if enemy_armies
-                        .iter()
-                        .any(|a| c.target_visible(PursuitTarget::Army(a.id)))
-                    {
-                        events.push(TacticsEvent::SpottedEnemyAdvance);
-                    }
-                    if c.armies
-                        .iter()
-                        .any(|a| a.owner == me && !a.embarked && a.posture == UnitPosture::Hold && a.entrenchment >= 0.75)
-                        || enemy_broke
-                    {
-                        events.push(TacticsEvent::DugInDefensiveLine);
-                    }
-                    if owns_city("Zaragoza") && enemy_broke {
-                        events.push(TacticsEvent::RepelledInvasion);
-                    }
-                }
-            }
-        }
-        for ev in events {
-            self.record_drill_event(ev);
         }
     }
 
@@ -5362,7 +5264,7 @@ impl App {
         }
     }
 
-    fn secondary_click(&mut self, click_pos: Option<Pos2>, rect: Rect, overland: bool) {
+    fn secondary_click(&mut self, click_pos: Option<Pos2>, rect: Rect, overland: bool, append: bool) {
         if self.is_observer() {
             return;
         }
@@ -5385,60 +5287,63 @@ impl App {
             self.set_toast(err, false);
             return;
         }
-        // Right-clicking a visible rival unit with ours selected: all compatible selected units pursue it.
-        if let Some(pos) = click_pos {
-            let badges = self.layout_units(rect);
-            let quarry = self
-                .hits_at(pos, rect, &badges)
-                .into_iter()
-                .filter_map(|(_, sel)| sel.unit())
-                .find(|t| self.campaign.target_info(*t).is_some_and(|i| i.0 != me));
-            if let Some(target) = quarry {
-                let mut ok_units: Vec<PursuitTarget> = Vec::new();
-                let mut first_ok: Option<String> = None;
-                let mut first_err: Option<String> = None;
-                for &unit in &own_units {
-                    let res = self
-                        .dispatch_command(CommandAction::OrderPursue { unit, target, overland })
-                        .map(|ack| ack.message);
-                    match res {
-                        Ok(m) => {
-                            ok_units.push(unit);
-                            if first_ok.is_none() {
-                                first_ok = Some(m);
+        // Right-clicking a visible rival unit with ours selected: all compatible selected units pursue it
+        // (unless holding Shift to append a geographic waypoint leg).
+        if !append {
+            if let Some(pos) = click_pos {
+                let badges = self.layout_units(rect);
+                let quarry = self
+                    .hits_at(pos, rect, &badges)
+                    .into_iter()
+                    .filter_map(|(_, sel)| sel.unit())
+                    .find(|t| self.campaign.target_info(*t).is_some_and(|i| i.0 != me));
+                if let Some(target) = quarry {
+                    let mut ok_units: Vec<PursuitTarget> = Vec::new();
+                    let mut first_ok: Option<String> = None;
+                    let mut first_err: Option<String> = None;
+                    for &unit in &own_units {
+                        let res = self
+                            .dispatch_command(CommandAction::OrderPursue { unit, target, overland })
+                            .map(|ack| ack.message);
+                        match res {
+                            Ok(m) => {
+                                ok_units.push(unit);
+                                if first_ok.is_none() {
+                                    first_ok = Some(m);
+                                }
                             }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
                             }
                         }
                     }
-                }
-                let r = if !ok_units.is_empty() {
-                    if own_units.len() == 1 {
-                        Ok(first_ok.unwrap())
-                    } else {
-                        let qname = self.campaign.target_info(target).map_or("target", |i| i.3);
-                        let via = if overland && ok_units.iter().any(|u| !matches!(u, PursuitTarget::Fleet(_))) {
-                            " overland"
+                    let r = if !ok_units.is_empty() {
+                        if own_units.len() == 1 {
+                            Ok(first_ok.unwrap())
                         } else {
-                            ""
-                        };
-                        Ok(format!("{} pursue {qname}{via}", summarize_unit_counts(&ok_units)))
+                            let qname = self.campaign.target_info(target).map_or("target", |i| i.3);
+                            let via = if overland && ok_units.iter().any(|u| !matches!(u, PursuitTarget::Fleet(_))) {
+                                " overland"
+                            } else {
+                                ""
+                            };
+                            Ok(format!("{} pursue {qname}{via}", summarize_unit_counts(&ok_units)))
+                        }
+                    } else {
+                        Err(first_err.unwrap_or_else(|| "Cannot pursue target".to_string()))
+                    };
+                    self.log_action(if overland { "pursue_overland" } else { "pursue" }, Some((lat, lon)), &r);
+                    match r {
+                        Ok(m) => {
+                            self.ribbons_dirty = true;
+                            self.set_toast(m, true);
+                        }
+                        Err(e) => self.set_toast(e, false),
                     }
-                } else {
-                    Err(first_err.unwrap_or_else(|| "Cannot pursue target".to_string()))
-                };
-                self.log_action(if overland { "pursue_overland" } else { "pursue" }, Some((lat, lon)), &r);
-                match r {
-                    Ok(m) => {
-                        self.ribbons_dirty = true;
-                        self.set_toast(m, true);
-                    }
-                    Err(e) => self.set_toast(e, false),
+                    return;
                 }
-                return;
             }
         }
         // Right-clicking on or near a City or Port snaps movement orders straight into its center.
@@ -5458,6 +5363,7 @@ impl App {
                         lat: land_goal.0,
                         lon: land_goal.1,
                         overland,
+                        append,
                     });
                     let res = ord.map(|_| {
                         let a = self.campaign.army(id).unwrap();
@@ -5469,24 +5375,31 @@ impl App {
                             .filter(|x| !x.bridged)
                             .count();
                         let dest = site_label.map_or_else(String::new, |s| format!(" to {s}"));
-                        let verb = if overland {
-                            "marches overland"
+                        let verb = if append {
+                            format!("queues waypoint #{}", a.queued_stops.len().max(1))
+                        } else if overland {
+                            "marches overland".to_string()
                         } else if sea {
-                            "embarks for an amphibious landing"
+                            "embarks for an amphibious landing".to_string()
                         } else {
-                            "marches"
+                            "marches".to_string()
                         };
                         let ford_note = match unbridged {
                             0 => String::new(),
                             1 => ", 1 unbridged river ford".to_string(),
                             n => format!(", {n} unbridged river fords"),
                         };
+                        let eta_note = self
+                            .campaign
+                            .estimate_route_days(&self.world, PursuitTarget::Army(id))
+                            .map_or_else(String::new, |(_, d)| format!(", ~{d:.1}d"));
                         format!(
-                            "{} {}{}{} (route {:.0} ms)",
+                            "{} {}{}{}{} (route {:.0} ms)",
                             a.name,
                             verb,
                             dest,
                             ford_note,
+                            eta_note,
                             t.elapsed().as_secs_f32() * 1000.0
                         )
                     });
@@ -5498,13 +5411,25 @@ impl App {
                             fleet_id: id,
                             lat: sea_goal.0,
                             lon: sea_goal.1,
+                            append,
                         })
                         .map(|_| {
                             let f = self.campaign.fleet(id).unwrap();
-                            if let Some(site) = snapped_site.as_ref().filter(|s| s.water.is_some()) {
-                                format!("{} sails to {}", f.name, site.name)
+                            let eta_note = self
+                                .campaign
+                                .estimate_route_days(&self.world, PursuitTarget::Fleet(id))
+                                .map_or_else(String::new, |(_, d)| format!(" (~{d:.1}d)"));
+                            if append {
+                                let leg = f.queued_stops.len().max(1);
+                                let dest = snapped_site
+                                    .as_ref()
+                                    .filter(|s| s.water.is_some())
+                                    .map_or_else(String::new, |s| format!(" to {}", s.name));
+                                format!("{} queues waypoint #{leg}{dest}{eta_note}", f.name)
+                            } else if let Some(site) = snapped_site.as_ref().filter(|s| s.water.is_some()) {
+                                format!("{} sails to {}{eta_note}", f.name, site.name)
                             } else {
-                                format!("{} sets sail", f.name)
+                                format!("{} sets sail{eta_note}", f.name)
                             }
                         });
                     (sea_goal, res)
@@ -5515,27 +5440,37 @@ impl App {
                         lat: land_goal.0,
                         lon: land_goal.1,
                         overland,
+                        append,
                     });
                     let res = ord.map(|_| {
                         let s = self.campaign.scout(id).unwrap();
                         let sea = s.waypoints.iter().any(|w| w.2);
                         let dest = site_label.map_or_else(String::new, |n| format!(" to {n}"));
-                        let verb = if overland {
-                            "ride overland"
+                        let eta_note = self
+                            .campaign
+                            .estimate_route_days(&self.world, PursuitTarget::Scout(id))
+                            .map_or_else(String::new, |(_, d)| format!(" (~{d:.1}d)"));
+                        let verb = if append {
+                            format!("queues waypoint #{}", s.queued_stops.len().max(1))
+                        } else if overland {
+                            "ride overland".to_string()
                         } else if sea {
-                            "take to the boats"
+                            "take to the boats".to_string()
                         } else {
-                            "ride out"
+                            "ride out".to_string()
                         };
-                        format!("{} {}{}", s.name, verb, dest)
+                        format!("{} {}{}{eta_note}", s.name, verb, dest)
                     });
                     (land_goal, res)
                 }
             };
             let action = match unit {
+                PursuitTarget::Army(_) if append => "order_army_append",
                 PursuitTarget::Army(_) if overland => "order_army_overland",
                 PursuitTarget::Army(_) => "order_army",
+                PursuitTarget::Fleet(_) if append => "order_fleet_append",
                 PursuitTarget::Fleet(_) => "order_fleet",
+                PursuitTarget::Scout(_) if append => "order_scout_append",
                 PursuitTarget::Scout(_) if overland => "order_scout_overland",
                 PursuitTarget::Scout(_) => "order_scout",
             };
@@ -5561,17 +5496,20 @@ impl App {
                     lat: land_goal.0,
                     lon: land_goal.1,
                     overland,
+                    append,
                 },
                 PursuitTarget::Fleet(id) => CommandAction::OrderFleet {
                     fleet_id: id,
                     lat: sea_goal.0,
                     lon: sea_goal.1,
+                    append,
                 },
                 PursuitTarget::Scout(id) => CommandAction::OrderScout {
                     scout_id: id,
                     lat: land_goal.0,
                     lon: land_goal.1,
                     overland,
+                    append,
                 },
             };
             match self.dispatch_command(cmd) {
@@ -5591,7 +5529,8 @@ impl App {
             } else {
                 ""
             };
-            let mut msg = format!("{} ordered{via}{dest}", summarize_unit_counts(&moved));
+            let verb = if append { "queued waypoint" } else { "ordered" };
+            let mut msg = format!("{} {verb}{via}{dest}", summarize_unit_counts(&moved));
             if failed > 0 {
                 msg.push_str(&format!(" ({failed} could not reach)"));
             }
@@ -5599,7 +5538,14 @@ impl App {
         } else {
             Err(first_err.unwrap_or_else(|| "No route for selected units".to_string()))
         };
-        self.log_action(if overland { "order_group_overland" } else { "order_group" }, Some(land_goal), &r);
+        let act = if append {
+            "order_group_append"
+        } else if overland {
+            "order_group_overland"
+        } else {
+            "order_group"
+        };
+        self.log_action(act, Some(land_goal), &r);
         match r {
             Ok(m) => {
                 self.ribbons_dirty = true;
@@ -7724,7 +7670,8 @@ impl App {
                 "Orders",
                 &[
                     (if cfg!(target_os = "macos") { "Right or Control click" } else { "Right click" }, "March, sail or pursue"),
-                    ("Shift right click", "March overland only"),
+                    ("Shift right click", "Queue multi-waypoint route"),
+                    (if cfg!(target_os = "macos") { "Option right click" } else { "Alt right click" }, "March overland only"),
                     ("S", "Split army"),
                     ("M", "Merge armies"),
                     ("H", "Halt"),
@@ -8148,10 +8095,15 @@ impl App {
                     labelled_meter(ui, "Trenches", &value, a.entrenchment, BRASS);
                 }
                 if !a.waypoints.is_empty() {
-                    let mut pts = vec![(a.lat, a.lon)];
-                    pts.extend(a.waypoints.iter().map(|w| (w.0, w.1)));
-                    let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
+                    let (km, eta_days) = c
+                        .estimate_route_days(&self.world, PursuitTarget::Army(id))
+                        .unwrap_or((0.0, 0.0));
                     let how = if a.waypoints.iter().any(|w| w.2) { ", partly by sea" } else { "" };
+                    let legs = if a.queued_stops.len() > 1 {
+                        format!(", {} legs", a.queued_stops.len())
+                    } else {
+                        String::new()
+                    };
                     let (unbridged, bridged) = self.with_cached_route_crossings(a, |xings| {
                         let u = xings.iter().filter(|x| !x.bridged).count();
                         (u, xings.len() - u)
@@ -8166,7 +8118,12 @@ impl App {
                         String::new()
                     };
                     let row_col = if unbridged > 0 { WARN } else { TEXT_BODY };
-                    tip_row(ui, "On the road", &format!("{} km to go{how}{river_note}", group_digits(km as f64)), row_col);
+                    tip_row(
+                        ui,
+                        "On the road",
+                        &format!("{} km (~{eta_days:.1}d{legs}){how}{river_note}", group_digits(km as f64)),
+                        row_col,
+                    );
                 }
                 pursuit_line(ui, c, a.pursue);
                 if let Some(t) = a.merge_into.and_then(|tid| c.army(tid)) {
@@ -8184,8 +8141,15 @@ impl App {
                     tip_row(ui, "Replacements", reason, WARN);
                 }
                 if !a.embarked {
-                    let eng_km = c.army_engage_km(a.owner);
-                    tip_row(ui, "Combat range", &format!("{eng_km:.0} km"), BRASS_BRIGHT);
+                    let base_km = c.army_engage_km(a.owner);
+                    let eng_km = c.army_fire_max_km(a.owner, a.lat, a.lon);
+                    let high = eng_km > base_km + 3.0;
+                    tip_row(
+                        ui,
+                        "Combat range",
+                        &format!("{eng_km:.0} km{}", if high { " (high ground)" } else { "" }),
+                        if high { GOOD } else { BRASS_BRIGHT },
+                    );
                 }
                 let vis_km = c.unit_vision_km(PursuitTarget::Army(id), a.lat, a.lon);
                 tip_row(ui, "Sight", &format!("{vis_km:.0} km"), TEXT_BODY);
@@ -8242,7 +8206,7 @@ impl App {
                             action = Some(UnitAction::DisbandArmy(id));
                         }
                     });
-                    note(ui, "Right-click the map to march, or an enemy to pursue it.", TEXT_DIM);
+                    note(ui, "Right-click to march or pursue. Shift+right-click chains waypoints; Option/Alt forces overland.", TEXT_DIM);
                 }
             }
             Selection::Fleet(id) => {
@@ -8260,10 +8224,15 @@ impl App {
                 strength_bar(ui, f.strength);
                 supply_meter(ui, &f.supply);
                 if !f.waypoints.is_empty() {
-                    let mut pts = vec![(f.lat, f.lon)];
-                    pts.extend(f.waypoints.iter().copied());
-                    let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
-                    tip_row(ui, "Under sail", &format!("{} km to go", group_digits(km as f64)), TEXT_BODY);
+                    let (km, eta_days) = c
+                        .estimate_route_days(&self.world, PursuitTarget::Fleet(id))
+                        .unwrap_or((0.0, 0.0));
+                    let legs = if f.queued_stops.len() > 1 {
+                        format!(", {} legs", f.queued_stops.len())
+                    } else {
+                        String::new()
+                    };
+                    tip_row(ui, "Under sail", &format!("{} km (~{eta_days:.1}d{legs})", group_digits(km as f64)), TEXT_BODY);
                 }
                 pursuit_line(ui, c, f.pursue);
                 tip_row(ui, "Crew", &format!("{} of {FLEET_CREW_K}k sailors", fmt_men(f.crew_k())), TEXT_BODY);
@@ -8297,7 +8266,7 @@ impl App {
                             action = Some(UnitAction::DisbandFleet(id));
                         }
                     });
-                    note(ui, "Right-click water to sail. Park on a rival's sea lane to blockade it; refit within 300 km of your port.", TEXT_DIM);
+                    note(ui, "Right-click water to sail (Shift+right-click chains waypoints). Refit within 300 km of your port.", TEXT_DIM);
                 }
             }
             Selection::Scout(id) => {
@@ -8313,10 +8282,15 @@ impl App {
                 let frac = (sc.health / 100.0).clamp(0.0, 1.0);
                 labelled_meter(ui, "Health", &format!("{:.0}%", sc.health), frac, health_color(frac));
                 if !sc.waypoints.is_empty() {
-                    let mut pts = vec![(sc.lat, sc.lon)];
-                    pts.extend(sc.waypoints.iter().map(|w| (w.0, w.1)));
-                    let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
-                    tip_row(ui, "Riding", &format!("{} km to go", group_digits(km as f64)), TEXT_BODY);
+                    let (km, eta_days) = c
+                        .estimate_route_days(&self.world, PursuitTarget::Scout(id))
+                        .unwrap_or((0.0, 0.0));
+                    let legs = if sc.queued_stops.len() > 1 {
+                        format!(", {} legs", sc.queued_stops.len())
+                    } else {
+                        String::new()
+                    };
+                    tip_row(ui, "Riding", &format!("{} km (~{eta_days:.1}d{legs})", group_digits(km as f64)), TEXT_BODY);
                 }
                 pursuit_line(ui, c, sc.pursue);
                 let eff_sight = if sc.embarked {
@@ -8340,7 +8314,7 @@ impl App {
                             action = Some(UnitAction::DisbandScout(id));
                         }
                     }
-                    note(ui, "Right-click to ride there, or a rival to shadow it. Scouts take boats from any coast but never hold land.", TEXT_DIM);
+                    note(ui, "Right-click to ride or shadow (Shift+right-click chains waypoints). Scouts never hold land.", TEXT_DIM);
                 }
             }
             Selection::Contact(id) => {
@@ -9233,7 +9207,7 @@ impl App {
                     }
                 }
                 if response.clicked_by(egui::PointerButton::Secondary) {
-                    self.secondary_click(response.interact_pointer_pos(), rect, modifiers.shift);
+                    self.secondary_click(response.interact_pointer_pos(), rect, modifiers.alt, modifiers.shift);
                 }
 
                 let p = self.era.params();
@@ -9708,8 +9682,8 @@ impl App {
             }
         }
 
-        // Pass 2c-ii: Tech-scaled engagement range rings (own + nearby visible enemies)
-        // and the golden >=100° Flank zone arc around pinned enemy armies.
+        // Pass 2c-ii: Tech-scaled, mountain-ridge LoS-clipped engagement contours (own + nearby
+        // visible enemies) and the golden >=100° Flank zone arc around pinned enemy armies.
         {
             let paint_geo_ring = |lat: f32, lon: f32, radius_km: f32, stroke: Stroke, dashed: bool| {
                 let n = 72usize;
@@ -9717,6 +9691,23 @@ impl App {
                     .map(|k| {
                         let b = (k % n) as f32 / n as f32 * std::f32::consts::TAU;
                         let (la, lo) = destination(lat, lon, b, radius_km);
+                        self.screen_with(&proj, la, lo)
+                    })
+                    .collect();
+                let step = if dashed { 2 } else { 1 };
+                for k in (0..n).step_by(step) {
+                    if let (Some(a), Some(b)) = (pts[k], pts[k + 1]) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            };
+            let paint_fire_contour = |owner: usize, lat: f32, lon: f32, stroke: Stroke, dashed: bool| {
+                let n = 72usize;
+                let pts: Vec<Option<Pos2>> = (0..=n)
+                    .map(|k| {
+                        let b = (k % n) as f32 / n as f32 * std::f32::consts::TAU;
+                        let r = c.fire_horizon_distance_km(owner, lat, lon, b);
+                        let (la, lo) = destination(lat, lon, b, r);
                         self.screen_with(&proj, la, lo)
                     })
                     .collect();
@@ -9739,14 +9730,27 @@ impl App {
                 if !is_mine && !c.target_visible(unit) {
                     continue;
                 }
-                if let Some(eng_km) = c.unit_engage_km(unit) {
-                    if is_mine {
-                        let a = if sel_units.len() > 1 { 95 } else { 150 };
-                        paint_geo_ring(lat, lon, eng_km, Stroke::new(1.35_f32, rgba(242, 184, 92, a)), false);
-                    } else {
-                        paint_geo_ring(lat, lon, eng_km, Stroke::new(1.5_f32, rgba(235, 92, 74, 175)), true);
-                        drawn_enemies.push(unit);
+                match unit {
+                    PursuitTarget::Army(_) if !embarked => {
+                        if is_mine {
+                            let a = if sel_units.len() > 1 { 95 } else { 150 };
+                            paint_fire_contour(owner, lat, lon, Stroke::new(1.35_f32, rgba(242, 184, 92, a)), false);
+                        } else {
+                            paint_fire_contour(owner, lat, lon, Stroke::new(1.5_f32, rgba(235, 92, 74, 175)), true);
+                            drawn_enemies.push(unit);
+                        }
                     }
+                    PursuitTarget::Fleet(_) => {
+                        let eng_km = c.fleet_engage_km(owner);
+                        if is_mine {
+                            let a = if sel_units.len() > 1 { 95 } else { 150 };
+                            paint_geo_ring(lat, lon, eng_km, Stroke::new(1.35_f32, rgba(242, 184, 92, a)), false);
+                        } else {
+                            paint_geo_ring(lat, lon, eng_km, Stroke::new(1.5_f32, rgba(235, 92, 74, 175)), true);
+                            drawn_enemies.push(unit);
+                        }
+                    }
+                    _ => {}
                 }
                 if is_mine {
                     match unit {
@@ -9759,8 +9763,6 @@ impl App {
 
             // Nearby visible enemy land armies (and live golden Flank zone when pinned by another friendly corps).
             if let Some(&(_, me, _, _)) = own_land_sel.first() {
-                let my_eng_km = c.army_engage_km(me);
-                let flank_half_rad = (-0.17_f32).acos(); // ~99.8° (matches stakes::FLANK_ANGLE_COS)
                 for ea in c.armies.iter().filter(|a| !a.embarked && c.are_at_war(me, a.owner)) {
                     let target = PursuitTarget::Army(ea.id);
                     if !c.target_visible(target) {
@@ -9768,13 +9770,12 @@ impl App {
                     }
                     let near = own_land_sel
                         .iter()
-                        .any(|&(_, _, sl, so)| great_circle_km(sl, so, ea.lat, ea.lon) <= 650.0);
+                        .any(|&(_, _, sl, so)| great_circle_km(sl, so, ea.lat, ea.lon) <= 500.0);
                     if !near {
                         continue;
                     }
                     if !drawn_enemies.contains(&target) {
-                        let e_km = c.army_engage_km(ea.owner);
-                        paint_geo_ring(ea.lat, ea.lon, e_km, Stroke::new(1.3_f32, rgba(235, 92, 74, 145)), true);
+                        paint_fire_contour(ea.owner, ea.lat, ea.lon, Stroke::new(1.3_f32, rgba(235, 92, 74, 145)), true);
                         drawn_enemies.push(target);
                     }
                     // Highlight the >=100° rear/flank arc whenever another friendly corps is already pinning `ea`.
@@ -9785,7 +9786,7 @@ impl App {
                             && c.is_friendly(me, a.owner)
                             && !own_land_sel.iter().any(|&(sid, ..)| sid == a.id)
                     }) {
-                        if great_circle_km(fa.lat, fa.lon, ea.lat, ea.lon) <= c.army_engage_km(fa.owner) {
+                        if c.army_can_fire_at(fa.owner, fa.lat, fa.lon, ea.lat, ea.lon) {
                             let mut dlon = fa.lon - ea.lon;
                             if dlon > std::f32::consts::PI {
                                 dlon -= std::f32::consts::TAU;
@@ -9810,7 +9811,8 @@ impl App {
                                 let is_flank = pinner_dirs
                                     .iter()
                                     .any(|&(px, py)| px * bx + py * by <= -0.17);
-                                let (la, lo) = destination(ea.lat, ea.lon, b, my_eng_km);
+                                let r = c.fire_horizon_distance_km(me, ea.lat, ea.lon, b);
+                                let (la, lo) = destination(ea.lat, ea.lon, b, r);
                                 let sp = self.screen_with(&proj, la, lo);
                                 if is_flank {
                                     let min_dot = pinner_dirs
@@ -9825,7 +9827,6 @@ impl App {
                                 (sp, is_flank)
                             })
                             .collect();
-                        let _ = flank_half_rad;
                         let glow = rgba(255, 212, 92, 220);
                         let halo = Color32::from_black_alpha(150);
                         for k in 0..n {
@@ -9854,7 +9855,7 @@ impl App {
                     }
                     let near = own_sea_sel
                         .iter()
-                        .any(|&(_, sl, so)| great_circle_km(sl, so, ef.lat, ef.lon) <= 900.0);
+                        .any(|&(_, sl, so)| great_circle_km(sl, so, ef.lat, ef.lon) <= 700.0);
                     if near {
                         let e_km = c.fleet_engage_km(ef.owner);
                         paint_geo_ring(ef.lat, ef.lon, e_km, Stroke::new(1.3_f32, rgba(235, 92, 74, 145)), true);
@@ -9893,6 +9894,61 @@ impl App {
                     }
                 }
             });
+        }
+
+        // Pass 2d-ii: Numbered multi-waypoint pins & route ETA day badges for selected own units
+        // (lets commanders coordinate timed pincers directly on the globe).
+        for unit in self.selection.units().into_iter().take(6) {
+            let Some((owner, stops, dest)) = (match unit {
+                PursuitTarget::Army(id) => c
+                    .army(id)
+                    .map(|a| (a.owner, a.queued_stops.as_slice(), a.waypoints.last().map(|w| (w.0, w.1)))),
+                PursuitTarget::Fleet(id) => c
+                    .fleet(id)
+                    .map(|f| (f.owner, f.queued_stops.as_slice(), f.waypoints.last().copied())),
+                PursuitTarget::Scout(id) => c
+                    .scout(id)
+                    .map(|s| (s.owner, s.queued_stops.as_slice(), s.waypoints.last().map(|w| (w.0, w.1)))),
+            }) else {
+                continue;
+            };
+            if human != Some(owner) {
+                continue;
+            }
+            let Some((dlat, dlon)) = dest else { continue };
+            if stops.len() > 1 {
+                for (idx, &(slat, slon)) in stops.iter().enumerate() {
+                    let Some(sp) = self.screen_with(&proj, slat, slon) else { continue };
+                    let r = 6.2 * badge_s;
+                    painter.circle_filled(sp, r, Color32::from_rgba_unmultiplied(32, 26, 18, 225));
+                    painter.circle_stroke(sp, r, Stroke::new(1.4_f32, rgba(242, 198, 108, 235)));
+                    painter.text(
+                        sp,
+                        Align2::CENTER_CENTER,
+                        format!("{}", idx + 1),
+                        font_bold(8.5 * badge_s),
+                        rgba(255, 236, 186, 255),
+                    );
+                }
+            } else if let Some(sp) = self.screen_with(&proj, dlat, dlon) {
+                painter.circle_filled(sp, 3.2 * badge_s, rgba(242, 198, 108, 225));
+                painter.circle_stroke(sp, 3.2 * badge_s, Stroke::new(1.0_f32, Color32::from_black_alpha(190)));
+            }
+            if let Some((_, eta_days)) = c.estimate_route_days(&self.world, unit) {
+                if let Some(sp) = self.screen_with(&proj, dlat, dlon) {
+                    let tag = format!("~{eta_days:.1}d");
+                    let col = rgba(255, 234, 178, 240);
+                    let w = painter.layout_no_wrap(tag.clone(), font_bold(9.5 * badge_s), col).size().x;
+                    halo_text(
+                        painter,
+                        sp + egui::vec2(-w * 0.5, 9.0 * badge_s),
+                        &tag,
+                        font_bold(9.5 * badge_s),
+                        col,
+                        215,
+                    );
+                }
+            }
         }
 
         // Pass 3: Fanned unit badges (leader lines first, then non-selected units, then selected unit on top).

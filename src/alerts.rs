@@ -16,7 +16,7 @@ pub const ALERT_CAP: usize = 64;
 /// Lookahead (sim days) for "enemy marching on your city" warnings.
 pub const APPROACH_LOOKAHEAD_DAYS: f32 = 6.0;
 /// Approach-warning radius clamp (km).
-pub const APPROACH_MIN_KM: f32 = 200.0;
+pub const APPROACH_MIN_KM: f32 = 120.0;
 pub const APPROACH_MAX_KM: f32 = 900.0;
 /// Re-warn about the same enemy army only after this many sim days.
 pub const APPROACH_REWARN_DAYS: f64 = 40.0;

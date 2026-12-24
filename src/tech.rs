@@ -641,16 +641,16 @@ impl TechId {
             Self::Rangefinders => "+30% sight radius; +18% naval gunnery & fleet combat",
             Self::ObservationBalloons => "+10% sight radius; -15% mountain ridge shadow",
             Self::AerialRecon => "+35% sight radius; cuts mountain ridge LoS shadow by 50%",
-            Self::Radar => "+20% sight radius; 195 km fleet range; +15% fleet combat",
-            Self::Artillery => "+25% army firepower; 90 km combat range; unlocks Bastion Citadel; field redoubts (+0.45 entrench)",
+            Self::Radar => "+20% sight radius; 85 km fleet range; +15% fleet combat",
+            Self::Artillery => "+25% army firepower; 34 km combat range; unlocks Bastion Citadel; field redoubts (+0.45 entrench)",
             Self::ProfessionalDrill => "Armies lose morale 20% slower in battle",
-            Self::Rifling => "+30% army firepower; 110 km combat range; +20% garrison; +25% reinforce; deep trenches (+0.85 entrench)",
+            Self::Rifling => "+30% army firepower; 44 km combat range; +20% garrison; +25% reinforce; deep trenches (+0.85 entrench)",
             Self::MachineGuns => "+25% garrison fire; stronger trenches (+1.00 entrench)",
-            Self::CombinedArms => "+35% army firepower; 135 km combat range; +35% siege speed; pierces 55% of trenches; -30% river fording time",
+            Self::CombinedArms => "+35% army firepower; 56 km combat range; +35% siege speed; pierces 55% of trenches; -30% river fording time",
             Self::ArmoredSpearheads => "+15% army firepower; flanking attacks hit 50% harder",
-            Self::Cartography => "Sea reach 1,200 -> 3,200 km; 130 km fleet range; +90% fleet speed; unlocks Market & Custom House",
+            Self::Cartography => "Sea reach 1,200 -> 3,200 km; 50 km fleet range; +90% fleet speed; unlocks Market & Custom House",
             Self::CharteredCompanies => "+10% trade income",
-            Self::Steamships => "Sea reach 3,200 -> 6,500 km; 160 km fleet range; +120% fleet speed; +25% naval combat",
+            Self::Steamships => "Sea reach 3,200 -> 6,500 km; 65 km fleet range; +120% fleet speed; +25% naval combat",
             Self::DryDockYards => "-25% shipyard days; +10% fleet combat",
             Self::BlueWater => "Sea reach 6,500 -> 14,000 km; +70% fleet speed; polar sea-ice lanes",
             Self::ContainerPorts => "+15% trade income",
@@ -929,28 +929,28 @@ impl TechState {
         if has(TechId::Radar) {
             e.vision_mult *= 1.20;
             e.fleet_combat_mult *= 1.15;
-            e.fleet_engage_km = e.fleet_engage_km.max(195.0);
+            e.fleet_engage_km = e.fleet_engage_km.max(85.0);
         }
 
         // Warfare & Siege
         if has(TechId::Artillery) {
             e.army_combat_mult *= 1.25;
             e.entrench_cap_def = 0.45;
-            e.army_engage_km = e.army_engage_km.max(90.0);
+            e.army_engage_km = e.army_engage_km.max(34.0);
         }
         if has(TechId::Rifling) {
             e.army_combat_mult *= 1.30;
             e.garrison_mult *= 1.20;
             e.reinforce_mult *= 1.25;
             e.entrench_cap_def = 0.85;
-            e.army_engage_km = e.army_engage_km.max(110.0);
+            e.army_engage_km = e.army_engage_km.max(44.0);
         }
         if has(TechId::CombinedArms) {
             e.army_combat_mult *= 1.35;
             e.siege_speed_mult *= 1.35;
             e.entrench_pierce = 0.55;
             e.fording_time_mult *= 0.70;
-            e.army_engage_km = e.army_engage_km.max(135.0);
+            e.army_engage_km = e.army_engage_km.max(56.0);
         }
         if has(TechId::ProfessionalDrill) {
             e.morale_loss_mult *= 0.80;
@@ -971,7 +971,7 @@ impl TechState {
             e.sea_diff_scale *= 1.55;
             e.sea_decay *= 0.80;
             e.shipyard_days = 45.0;
-            e.fleet_engage_km = e.fleet_engage_km.max(130.0);
+            e.fleet_engage_km = e.fleet_engage_km.max(50.0);
         }
         if has(TechId::Steamships) {
             e.shipping_max_km = 6500.0;
@@ -980,7 +980,7 @@ impl TechState {
             e.sea_decay *= 0.85;
             e.fleet_combat_mult *= 1.25;
             e.shipyard_days = 35.0;
-            e.fleet_engage_km = e.fleet_engage_km.max(160.0);
+            e.fleet_engage_km = e.fleet_engage_km.max(65.0);
         }
         if has(TechId::BlueWater) {
             e.shipping_max_km = 14000.0;
@@ -1052,9 +1052,10 @@ pub struct PolityTechEffects {
     pub scout_speed_mult: f32,
     pub army_combat_mult: f32,
     pub fleet_combat_mult: f32,
-    /// Land army firing / engagement radius (km); scales with Warfare tech (`75 -> 90 -> 110 -> 135`).
+    /// Land army flat-ground firing radius (km); scales with Warfare tech (`26 -> 34 -> 44 -> 56`),
+    /// boosted by elevation and clipped by mountain ridges via shared LoS geometry.
     pub army_engage_km: f32,
-    /// Naval squadron firing & convoy-intercept radius (km); scales with Maritime / Radar tech (`105 -> 130 -> 160 -> 195`).
+    /// Naval squadron firing & convoy-intercept radius (km); scales with Maritime / Radar tech (`38 -> 50 -> 65 -> 85`).
     pub fleet_engage_km: f32,
     pub garrison_mult: f32,
     pub reinforce_mult: f32,
@@ -1106,8 +1107,8 @@ impl PolityTechEffects {
             scout_speed_mult: 1.0,
             army_combat_mult: 1.0,
             fleet_combat_mult: 1.0,
-            army_engage_km: 75.0,
-            fleet_engage_km: 105.0,
+            army_engage_km: 26.0,
+            fleet_engage_km: 38.0,
             garrison_mult: 1.0,
             reinforce_mult: 1.0,
             siege_speed_mult: 1.0,

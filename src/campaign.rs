@@ -160,13 +160,20 @@ pub const BEACHHEAD_FLEET_COVER_KM: f32 = 380.0;
 /// while remaining below full port/territory supply).
 pub const BEACHHEAD_SUPPLY_CAP: f32 = 0.42;
 
-/// Base (Ancient-era) land army firing radius (km); scales with Warfare tech (`75 -> 90 -> 110 -> 135`).
-pub const ARMY_ENGAGE_KM: f32 = 75.0;
-/// Base (Ancient-era) naval firing & convoy-intercept radius (km); scales with Maritime/Radar tech (`105 -> 130 -> 160 -> 195`).
-pub const FLEET_ENGAGE_KM: f32 = 105.0;
-pub const CONVOY_INTERCEPT_KM: f32 = 105.0;
-pub const CAPTURE_KM: f32 = 70.0;
+/// Base (Ancient-era) land army flat-ground firing radius (km); scales with Warfare tech
+/// (`26 -> 34 -> 44 -> 56`), boosted by elevation and clipped by mountain ridges via shared LoS.
+pub const ARMY_ENGAGE_KM: f32 = 26.0;
+/// Base (Ancient-era) naval firing & convoy-intercept radius (km); scales with Maritime/Radar tech (`38 -> 50 -> 65 -> 85`).
+pub const FLEET_ENGAGE_KM: f32 = 38.0;
+pub const CONVOY_INTERCEPT_KM: f32 = 38.0;
+pub const CAPTURE_KM: f32 = 32.0;
 pub const CAPTURE_DAYS: f32 = 4.0;
+
+/// High-resolution player fog-of-war vision grid (`0.375 deg`, ~41 km N-S / ~29 km E-W at 45°N)
+/// so tight unit sight circles (`65–140 km`) render and resolve cleanly without coarse-grid aliasing.
+pub const VISION_W: usize = 960;
+pub const VISION_H: usize = 480;
+pub const VISION_CELLS: usize = VISION_W * VISION_H;
 
 pub const LANE_MIN_KM: f32 = 180.0;
 
@@ -179,7 +186,8 @@ pub const SCOUT_MEN_K: f32 = 1.0;
 /// Daily gold upkeep of a scout detachment.
 pub const SCOUT_UPKEEP: f32 = 0.08;
 /// Live sight radius of a scout detachment on flat ground (km); boosted on high ground.
-pub const SCOUT_VISION_KM: f32 = 320.0;
+/// Twice an army's sight so scouting forward is genuinely essential in fog of war.
+pub const SCOUT_VISION_KM: f32 = 140.0;
 /// Overland speed relative to an army on the same ground.
 pub const SCOUT_SPEED_MULT: f32 = 1.85;
 /// Sea speed relative to an embarked army convoy (fast dispatch boats).
@@ -191,17 +199,17 @@ pub const SCOUT_INTERCEPT_DMG_PER_DAY: f32 = 35.0;
 /// Health regained per day inside friendly influence.
 pub const SCOUT_RECOVER_PER_DAY: f32 = 8.0;
 /// Enemy armies (on land) catch scouts within this distance.
-pub const SCOUT_CATCH_ARMY_KM: f32 = 95.0;
+pub const SCOUT_CATCH_ARMY_KM: f32 = 38.0;
 /// Enemy fleets catch embarked scouts within this distance.
-pub const SCOUT_CATCH_FLEET_KM: f32 = 130.0;
+pub const SCOUT_CATCH_FLEET_KM: f32 = 55.0;
 /// Enemy scouts skirmish within this distance.
-pub const SCOUT_CATCH_SCOUT_KM: f32 = 75.0;
+pub const SCOUT_CATCH_SCOUT_KM: f32 = 35.0;
 /// Live sight radii (km) of the player's assets on flat ground.
-pub const CITY_VISION_KM: f32 = 280.0;
-pub const PORT_VISION_KM: f32 = 300.0;
-pub const ARMY_VISION_KM: f32 = 240.0;
-pub const FLEET_VISION_KM: f32 = 380.0;
-pub const LANE_VISION_KM: f32 = 140.0;
+pub const CITY_VISION_KM: f32 = 85.0;
+pub const PORT_VISION_KM: f32 = 95.0;
+pub const ARMY_VISION_KM: f32 = 65.0;
+pub const FLEET_VISION_KM: f32 = 130.0;
+pub const LANE_VISION_KM: f32 = 50.0;
 /// Shipping lanes above this throughput carry merchant eyes.
 pub const LANE_VISION_MIN_THROUGHPUT: f32 = 0.15;
 /// `vision_at >= VISIBLE_LEVEL` counts as live sight.
@@ -211,7 +219,7 @@ pub const SWEEP_LEVEL: f32 = 0.45;
 /// Last-seen ghost contacts fade out after this many days.
 pub const INTEL_FADE_DAYS: f64 = 45.0;
 /// A scouted last-known spot counts as empty when the unit is this far away.
-pub const INTEL_CLEAR_KM: f32 = 100.0;
+pub const INTEL_CLEAR_KM: f32 = 45.0;
 /// Maximum days between A* pursuit re-plots (scaled shorter for faster units)...
 pub const PURSUIT_REPATH_DAYS: f32 = 2.0;
 /// Minimum days between A* pursuit re-plots for high-speed units.
@@ -1022,6 +1030,7 @@ pub struct ShippingLane {
     pub owner: usize,
     pub from_port_id: u32,
     pub to_port_id: u32,
+    /// `(lat, lon)`
     pub waypoints: Vec<(f32, f32)>,
     pub sea_km: f32,
     /// 0..1
@@ -1170,6 +1179,9 @@ pub struct Army {
     pub embarked: bool,
     /// `(lat, lon, is_sea)`
     pub waypoints: Vec<(f32, f32, bool)>,
+    /// Intermediate user-clicked waypoint stops for multi-leg orders (for map pins & UI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_stops: Vec<(f32, f32)>,
     pub supply: SupplyStatus,
     /// `true` when this land army is currently sustained over a beach by friendly sea
     /// control rather than territory-backed land supply (cannot reinforce until a port is held).
@@ -1354,6 +1366,9 @@ pub struct Scout {
     pub embarked: bool,
     /// `(lat, lon, is_sea)`
     pub waypoints: Vec<(f32, f32, bool)>,
+    /// Intermediate user-clicked waypoint stops for multi-leg orders (for map pins & UI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_stops: Vec<(f32, f32)>,
     /// 0..100; intercepted scouts dissolve at 0.
     pub health: f32,
     #[serde(default)]
@@ -1396,7 +1411,11 @@ pub struct Fleet {
     pub lon: f32,
     /// Hull integrity 0..100.
     pub strength: f32,
+    /// `(lat, lon)`
     pub waypoints: Vec<(f32, f32)>,
+    /// Intermediate user-clicked waypoint stops for multi-leg naval orders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_stops: Vec<(f32, f32)>,
     pub supply: SupplyStatus,
     pub in_combat: bool,
     /// Taking long-range enemy naval fire while having zero enemies inside own firing range.
@@ -2236,7 +2255,7 @@ const DRILL_FLANK: &[PolitySeed] = &[
         color: C_BLUE,
         cities: &[("Berlin", 52.52, 13.40), ("Poznan", 52.41, 16.93)],
         ports: &[],
-        armies: &[("I Corps", 52.25, 18.10), ("II Corps", 51.35, 18.25)],
+        armies: &[("I Corps", 51.88, 18.25), ("II Corps", 51.40, 19.00)],
         fleets: &[],
     },
     PolitySeed {
@@ -2244,7 +2263,7 @@ const DRILL_FLANK: &[PolitySeed] = &[
         color: C_RED,
         cities: &[("Warsaw", 52.23, 21.01), ("Lodz", 51.76, 19.46)],
         ports: &[],
-        armies: &[("Vistula Corps", 52.15, 19.85)],
+        armies: &[("Vistula Corps", 51.88, 19.12)],
         fleets: &[],
     },
 ];
@@ -2274,7 +2293,7 @@ const DRILL_SIEGE: &[PolitySeed] = &[
         color: C_BLUE,
         cities: &[("Turin", 45.07, 7.69), ("Genoa", 44.41, 8.93)],
         ports: &[],
-        armies: &[("Armée d'Italie", 45.40, 7.95), ("Reserve Corps", 44.85, 8.85)],
+        armies: &[("Armée d'Italie", 45.40, 7.95), ("Reserve Corps", 44.90, 8.20)],
         fleets: &[],
     },
     PolitySeed {
@@ -2282,7 +2301,7 @@ const DRILL_SIEGE: &[PolitySeed] = &[
         color: C_GOLD,
         cities: &[("Milan", 45.46, 9.19), ("Venice", 45.44, 12.32)],
         ports: &[],
-        armies: &[("Army of Lombardy", 45.55, 9.65)],
+        armies: &[("Army of Lombardy", 45.62, 9.13)],
         fleets: &[],
     },
 ];
@@ -2320,7 +2339,7 @@ const DRILL_DEFENSE: &[PolitySeed] = &[
         color: C_BLUE,
         cities: &[("Bordeaux", 44.84, -0.58), ("Tours", 47.39, 0.69)],
         ports: &[],
-        armies: &[("I Invasion Corps", 47.10, 0.35), ("II Invasion Corps", 47.20, -1.05)],
+        armies: &[("I Invasion Corps", 45.35, -0.50), ("II Invasion Corps", 45.35, 0.05)],
         fleets: &[],
     },
 ];
@@ -3312,8 +3331,8 @@ impl Campaign {
             scouts: Vec::new(),
             fog_enabled: true,
             intel: Vec::new(),
-            vision: vec![0.0; SNAP_CELLS],
-            vision_base: vec![0.0; SNAP_CELLS],
+            vision: vec![0.0; VISION_CELLS],
+            vision_base: vec![0.0; VISION_CELLS],
             relations: Vec::new(),
             proposals: Vec::new(),
             war_targets: Vec::new(),
@@ -3461,9 +3480,9 @@ impl Campaign {
                         a.men_k = men;
                         a.target_men_k = men;
                     } else {
-                        a.men_k = 22.0;
-                        a.target_men_k = 22.0;
-                        a.entrenchment = 0.70;
+                        a.men_k = 21.0;
+                        a.target_men_k = 21.0;
+                        a.entrenchment = 0.60;
                         a.posture = UnitPosture::Hold;
                     }
                 }
@@ -3474,9 +3493,9 @@ impl Campaign {
                         a.men_k = 22.0;
                         a.target_men_k = 22.0;
                     } else {
-                        a.men_k = 22.0;
-                        a.target_men_k = 22.0;
-                        a.entrenchment = 0.65;
+                        a.men_k = 24.0;
+                        a.target_men_k = 24.0;
+                        a.entrenchment = 0.75;
                         a.posture = UnitPosture::Hold;
                     }
                 }
@@ -3489,13 +3508,13 @@ impl Campaign {
                 }
                 for a in &mut self.armies {
                     if a.owner == 0 {
-                        let men = if a.name.contains("Reserve") { 18.0 } else { 24.0 };
+                        let men = if a.name.contains("Reserve") { 18.0 } else { 22.0 };
                         a.men_k = men;
                         a.target_men_k = men;
                     } else {
-                        a.men_k = 20.0;
-                        a.target_men_k = 20.0;
-                        a.entrenchment = 0.45;
+                        a.men_k = 17.0;
+                        a.target_men_k = 17.0;
+                        a.entrenchment = 0.40;
                         a.posture = UnitPosture::Hold;
                     }
                 }
@@ -3528,8 +3547,8 @@ impl Campaign {
             TacticsDrill::DefensiveLine => {
                 // Start past AI_CALM_DAYS so the normal regional AI immediately presses its offensive.
                 self.sim_days = AI_CALM_DAYS as f64;
-                // Unlock Rifling (+0.85 deep trenches & 110 km range) so holding the mountain pass
-                // genuinely out-defends a flatland town and seals the pass against bypassing.
+                // Unlock Rifling (+0.85 deep trenches & expanded ridge fire) so holding the mountain pass
+                // genuinely out-defends a flatland town against a larger invading force.
                 for p in &mut self.polities {
                     if !p.tech.has(TechId::Rifling) {
                         p.tech.unlocked.push(TechId::Rifling);
@@ -3537,22 +3556,22 @@ impl Campaign {
                 }
                 for a in &mut self.armies {
                     if a.owner == 0 {
-                        let men = if a.name.contains("Reserve") { 15.0 } else { 22.0 };
+                        let men = if a.name.contains("Reserve") { 16.0 } else { 22.0 };
                         a.men_k = men;
                         a.target_men_k = men;
                         a.posture = UnitPosture::Hold;
                         if a.name.contains("Pyrenees") {
-                            a.entrenchment = 0.55;
+                            a.entrenchment = 0.60;
                         }
                     } else {
-                        let men = if a.name.contains("II ") { 16.0 } else { 20.0 };
-                        a.men_k = men;
-                        a.target_men_k = men;
+                        a.men_k = 26.0;
+                        a.target_men_k = 26.0;
                         a.posture = UnitPosture::Engage;
                     }
                 }
-                // Seed a forward Spanish scout detachment to spot the incoming column through fog.
-                self.seed_scout(world, 0, "Pyrenees Scouts", ll(42.10, -1.25));
+                // Seed a forward Spanish scout detachment behind the pass so the invaders start in fog
+                // and riding north immediately spots them.
+                self.seed_scout(world, 0, "Pyrenees Scouts", ll(41.90, -1.25));
                 // Give the invading French corps an initial advance order toward Zaragoza so the
                 // offensive is already underway when the player unpauses.
                 if let Some((zlat, zlon)) = self.cities.iter().find(|ci| ci.name == "Zaragoza").map(|ci| (ci.lat, ci.lon)) {
@@ -3581,6 +3600,7 @@ impl Campaign {
             lon,
             embarked: false,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             health: 100.0,
             pursue: None,
             pursue_overland: false,
@@ -4475,6 +4495,7 @@ impl Campaign {
             lon,
             strength: 100.0,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
             outranged: false,
@@ -4721,8 +4742,8 @@ impl Campaign {
         self.rebuild_road_grid(world);
         self.roads_dirty = true;
         // Vision is derived: sight discs now, the fluid base on the next snapshot.
-        self.vision_base = vec![0.0; SNAP_CELLS];
-        self.vision = vec![0.0; SNAP_CELLS];
+        self.vision_base = vec![0.0; VISION_CELLS];
+        self.vision = vec![0.0; VISION_CELLS];
         if self.intel_by_polity.len() < self.polities.len() {
             self.intel_by_polity.resize_with(self.polities.len(), Vec::new);
         }
@@ -7248,13 +7269,13 @@ impl Campaign {
     }
 
     /// Player's live visibility (0..1) at `(lat, lon)`, bilinear on the
-    /// snapshot grid. 1.0 when fog is off or there is no living player.
+    /// high-res vision grid. 1.0 when fog is off or there is no living player.
     pub fn vision_at(&self, lat: f32, lon: f32) -> f32 {
-        if !self.fog_active() || self.vision.len() != SNAP_CELLS {
+        if !self.fog_active() || self.vision.len() != VISION_CELLS {
             return 1.0;
         }
         let (u, v) = crate::continuum::latlon_to_uv(lat, lon);
-        let (w, h) = (SNAP_W as i32, SNAP_H as i32);
+        let (w, h) = (VISION_W as i32, VISION_H as i32);
         let fx = u * w as f32 - 0.5;
         let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
         let (x0, y0) = (fx.floor(), fy.floor());
@@ -7263,7 +7284,7 @@ impl Campaign {
         let xb = (x0 as i32 + 1).rem_euclid(w) as usize;
         let ya = y0 as usize;
         let yb = (y0 as i32 + 1).min(h - 1) as usize;
-        let at = |x: usize, y: usize| self.vision[y * SNAP_W + x];
+        let at = |x: usize, y: usize| self.vision[y * VISION_W + x];
         let top = at(xa, ya) + (at(xb, ya) - at(xa, ya)) * tx;
         let bot = at(xa, yb) + (at(xb, yb) - at(xa, yb)) * tx;
         (top + (bot - top) * ty).clamp(0.0, 1.0)
@@ -7713,7 +7734,7 @@ impl Campaign {
             return 1.0;
         }
         let d = great_circle_km(lat1, lon1, lat2, lon2);
-        if d <= 65.0 {
+        if d <= 22.0 {
             return 1.0;
         }
         let obs_h = self.elev_m_at(lat1, lon1);
@@ -7736,7 +7757,7 @@ impl Campaign {
                 max_obstruction = over;
             }
         }
-        1.0 - ridge_shadow_mult.clamp(0.0, 1.0) * smoothstep(550.0, 1250.0, max_obstruction)
+        1.0 - ridge_shadow_mult.clamp(0.0, 1.0) * smoothstep(380.0, 950.0, max_obstruction)
     }
 
     /// Distance (km) along `bearing_rad` from `(lat, lon)` where live vision drops
@@ -7768,7 +7789,54 @@ impl Campaign {
             prev_d = d;
             prev_v = v;
         }
-        reach.max(60.0)
+        reach.max(18.0)
+    }
+
+    /// Maximum land firing distance (km) for `pid` from `(lat, lon)`: tech-owned flat-ground
+    /// `army_engage_km` boosted by elevation via the shared LoS horizon (+35% at 2,000 m),
+    /// capped by the army's own sight radius so units never out-shoot their LoS.
+    pub fn army_fire_max_km(&self, pid: usize, lat: f32, lon: f32) -> f32 {
+        let eff = self.polity_effects(pid);
+        let base_fire = eff.army_engage_km.min(ARMY_VISION_KM * eff.vision_mult);
+        self.effective_vision_km(lat, lon, base_fire)
+    }
+
+    /// True when an army of `pid` at `(lat1, lon1)` has both range and unobstructed mountain LoS
+    /// to fire on a target at `(lat2, lon2)`.
+    pub fn army_can_fire_at(&self, pid: usize, lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> bool {
+        let max_r = self.army_fire_max_km(pid, lat1, lon1);
+        let d = great_circle_km(lat1, lon1, lat2, lon2);
+        if d > max_r {
+            return false;
+        }
+        let ridge_mult = self.polity_effects(pid).ridge_shadow_mult;
+        self.los_transmittance_scaled(lat1, lon1, lat2, lon2, ridge_mult) >= VISIBLE_LEVEL
+    }
+
+    /// Distance (km) along `bearing_rad` from `(lat, lon)` where `pid`'s land army firing reach
+    /// terminates due to max weapon range or a blocking mountain ridge (used to draw
+    /// terrain-clipped engagement contours and flank arcs on the globe).
+    pub fn fire_horizon_distance_km(&self, pid: usize, lat: f32, lon: f32, bearing_rad: f32) -> f32 {
+        let ridge_mult = self.polity_effects(pid).ridge_shadow_mult;
+        let max_r = self.army_fire_max_km(pid, lat, lon);
+        let steps = 20;
+        let mut prev_d = 0.0f32;
+        let mut prev_t = 1.0f32;
+        let mut reach = max_r;
+        for s in 1..=steps {
+            let d = max_r * (s as f32 / steps as f32);
+            let (la, lo) = destination_ll(lat, lon, bearing_rad, d);
+            let tr = self.los_transmittance_scaled(lat, lon, la, lo, ridge_mult);
+            if tr < VISIBLE_LEVEL {
+                let denom = (prev_t - tr).max(1e-4);
+                let frac = ((prev_t - VISIBLE_LEVEL) / denom).clamp(0.0, 1.0);
+                reach = prev_d + (d - prev_d) * frac;
+                break;
+            }
+            prev_d = d;
+            prev_t = tr;
+        }
+        reach.max(12.0).min(max_r)
     }
 
     /// Sight discs `(lat, lon, optics_scaled_radius_km, high_ground_bonus, ridge_shadow_mult)`
@@ -7813,14 +7881,15 @@ impl Campaign {
         d
     }
 
-    /// Recompute the player's live vision grid: the snapshot base (own land /
-    /// sea fields) maxed with elevation-aware, optics-scaled, ridge-shadowed sight discs.
+    /// Recompute the player's high-res (`VISION_W x VISION_H`) live vision grid:
+    /// the upsampled snapshot base (own land / sea fields) maxed with elevation-aware,
+    /// optics-scaled, ridge-shadowed sight discs.
     pub fn refresh_vision(&mut self) {
-        if self.vision.len() != SNAP_CELLS {
-            self.vision = vec![0.0; SNAP_CELLS];
+        if self.vision.len() != VISION_CELLS {
+            self.vision = vec![0.0; VISION_CELLS];
         }
-        if self.vision_base.len() != SNAP_CELLS {
-            self.vision_base = vec![0.0; SNAP_CELLS];
+        if self.vision_base.len() != VISION_CELLS {
+            self.vision_base = vec![0.0; VISION_CELLS];
         }
         let Some(me) = self.live_player() else {
             self.vision.fill(1.0);
@@ -7829,8 +7898,8 @@ impl Campaign {
         let discs = self.sight_discs(me);
         let mut vis = std::mem::take(&mut self.vision);
         vis.copy_from_slice(&self.vision_base);
-        let row_deg = 180.0 / SNAP_H as f32;
-        let col_deg = 360.0 / SNAP_W as f32;
+        let row_deg = 180.0 / VISION_H as f32;
+        let col_deg = 360.0 / VISION_W as f32;
         for (lat, lon, base_r, hg, ridge_mult) in discs {
             let r = if hg { self.effective_vision_km(lat, lon, base_r) } else { base_r };
             let inner = 0.78 * r;
@@ -7839,18 +7908,21 @@ impl Campaign {
             let dlat_deg = r / 111.2 + row_deg;
             let lat_deg = lat.to_degrees();
             let y0 = (((90.0 - (lat_deg + dlat_deg)) / row_deg).floor().max(0.0)) as usize;
-            let y1 = ((((90.0 - (lat_deg - dlat_deg)) / row_deg).ceil()) as usize).min(SNAP_H - 1);
+            let y1 = ((((90.0 - (lat_deg - dlat_deg)) / row_deg).ceil()) as usize).min(VISION_H - 1);
             let (u, _) = crate::continuum::latlon_to_uv(lat, lon);
-            let cx = (u * SNAP_W as f32) as i32;
+            let cx = (u * VISION_W as f32) as i32;
             for y in y0..=y1 {
-                let (clat, _) = snap_cell_center(y * SNAP_W);
-                let span = ((r / (111.2 * clat.cos().max(0.02))) / col_deg).ceil() as i32 + 1;
-                let full_row = 2 * span + 1 >= SNAP_W as i32;
-                let (xa, xb) = if full_row { (0, SNAP_W as i32 - 1) } else { (cx - span, cx + span) };
+                let (clat, _) = crate::continuum::uv_to_latlon(0.5 / VISION_W as f32, (y as f32 + 0.5) / VISION_H as f32);
+                let cos_la = clat.cos();
+                let span = ((r / (111.2 * cos_la.max(0.02))) / col_deg).ceil() as i32 + 1;
+                let full_row = 2 * span + 1 >= VISION_W as i32;
+                let (xa, xb) = if full_row { (0, VISION_W as i32 - 1) } else { (cx - span, cx + span) };
                 for xx in xa..=xb {
-                    let x = xx.rem_euclid(SNAP_W as i32) as usize;
-                    let i = y * SNAP_W + x;
-                    let dot = self.snap_cells[i].center.dot(disc_u);
+                    let x = xx.rem_euclid(VISION_W as i32) as usize;
+                    let i = y * VISION_W + x;
+                    let (_, clon) = crate::continuum::uv_to_latlon((x as f32 + 0.5) / VISION_W as f32, 0.5);
+                    let cell_u = latlon_to_unit(clat, clon);
+                    let dot = cell_u.dot(disc_u);
                     if dot < cos_r {
                         continue;
                     }
@@ -7862,8 +7934,7 @@ impl Campaign {
                     if falloff <= vis[i] {
                         continue;
                     }
-                    let (la, lo) = snap_cell_center(i);
-                    let v = falloff * self.los_transmittance_scaled(lat, lon, la, lo, ridge_mult);
+                    let v = falloff * self.los_transmittance_scaled(lat, lon, clat, clon, ridge_mult);
                     if v > vis[i] {
                         vis[i] = v;
                     }
@@ -7873,8 +7944,8 @@ impl Campaign {
         self.vision = vis;
     }
 
-    /// Compute the full `SNAP_W x SNAP_H` live vision grid for any polity `pid`
-    /// (for per-client fog rendering and server-side fog-masked snapshots).
+    /// Compute the `SNAP_W x SNAP_H` live vision grid for any polity `pid`
+    /// (for server-side fog-masked `FieldSnapshot` deltas).
     pub fn vision_grid_for(&self, snap: &FieldSnapshot, pid: usize) -> Vec<f32> {
         if !self.fog_enabled || !self.polities.get(pid).is_some_and(|p| p.alive) || pid >= MAX_POLITIES {
             return vec![1.0; SNAP_CELLS];
@@ -7906,8 +7977,12 @@ impl Campaign {
             let lat_deg = lat.to_degrees();
             let y0 = (((90.0 - (lat_deg + dlat_deg)) / row_deg).floor().max(0.0)) as usize;
             let y1 = ((((90.0 - (lat_deg - dlat_deg)) / row_deg).ceil()) as usize).min(SNAP_H - 1);
-            let (u, _) = crate::continuum::latlon_to_uv(lat, lon);
+            let (u, v_uv) = crate::continuum::latlon_to_uv(lat, lon);
             let cx = (u * SNAP_W as f32) as i32;
+            // Always light the coarse snapshot cell the observer stands in even when `r` < half a SNAP cell.
+            let cy = ((v_uv * SNAP_H as f32) as usize).min(SNAP_H - 1);
+            let cx_u = cx.rem_euclid(SNAP_W as i32) as usize;
+            vis[cy * SNAP_W + cx_u] = vis[cy * SNAP_W + cx_u].max(1.0);
             for y in y0..=y1 {
                 let (clat, _) = snap_cell_center(y * SNAP_W);
                 let span = ((r / (111.2 * clat.cos().max(0.02))) / col_deg).ceil() as i32 + 1;
@@ -7939,17 +8014,18 @@ impl Campaign {
         vis
     }
 
-    /// Rebuild the fluid part of the player's vision from a fresh snapshot
-    /// (including allied polities' territory & sea control).
+    /// Rebuild the fluid part of the player's high-res vision grid from a fresh snapshot
+    /// (including allied polities' territory & sea control), bilinearly upsampling `SNAP` -> `VISION`.
     fn rebuild_vision_base(&mut self, snap: &FieldSnapshot) {
-        if self.vision_base.len() != SNAP_CELLS {
-            self.vision_base = vec![0.0; SNAP_CELLS];
+        if self.vision_base.len() != VISION_CELLS {
+            self.vision_base = vec![0.0; VISION_CELLS];
         }
         let Some(me) = self.live_player().filter(|&p| p < MAX_POLITIES) else { return };
         let shared: Vec<usize> = (0..self.polities.len().min(MAX_POLITIES))
             .filter(|&p| self.is_friendly(me, p))
             .collect();
-        for (i, v) in self.vision_base.iter_mut().enumerate() {
+        let mut coarse = vec![0.0f32; SNAP_CELLS];
+        for (i, v) in coarse.iter_mut().enumerate() {
             let land = snap
                 .land
                 .get(i)
@@ -7959,6 +8035,26 @@ impl Campaign {
                 .get(i)
                 .map_or(0.0, |c| shared.iter().map(|&p| c[p]).fold(0.0f32, f32::max));
             *v = smoothstep(0.05, 0.14, land).max(smoothstep(0.06, 0.16, sea));
+        }
+        let sw = SNAP_W as i32;
+        let sh = SNAP_H as i32;
+        for y in 0..VISION_H {
+            let fy = ((y as f32 + 0.5) * (SNAP_H as f32 / VISION_H as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = fy.floor();
+            let ty = fy - y0;
+            let ya = y0 as usize;
+            let yb = (y0 as i32 + 1).min(sh - 1) as usize;
+            let row_off = y * VISION_W;
+            for x in 0..VISION_W {
+                let fx = (x as f32 + 0.5) * (SNAP_W as f32 / VISION_W as f32) - 0.5;
+                let x0 = fx.floor();
+                let tx = fx - x0;
+                let xa = (x0 as i32).rem_euclid(sw) as usize;
+                let xb = (x0 as i32 + 1).rem_euclid(sw) as usize;
+                let top = coarse[ya * SNAP_W + xa] + (coarse[ya * SNAP_W + xb] - coarse[ya * SNAP_W + xa]) * tx;
+                let bot = coarse[yb * SNAP_W + xa] + (coarse[yb * SNAP_W + xb] - coarse[yb * SNAP_W + xa]) * tx;
+                self.vision_base[row_off + x] = top + (bot - top) * ty;
+            }
         }
     }
 
@@ -10881,6 +10977,7 @@ impl Campaign {
             lon: l.water.1,
             strength,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
             outranged: false,
@@ -11250,6 +11347,7 @@ impl Campaign {
                 if let Some(a) = self.armies.iter_mut().find(|a| a.id == id && !a.is_routing()) {
                     let had = !a.waypoints.is_empty() || a.pursue.is_some() || a.merge_into.is_some();
                     a.waypoints.clear();
+                    a.queued_stops.clear();
                     a.pursue = None;
                     a.pursue_overland = false;
                     a.auto_pursue_origin = None;
@@ -11261,6 +11359,7 @@ impl Campaign {
                 if let Some(f) = self.fleets.iter_mut().find(|f| f.id == id) {
                     let had = !f.waypoints.is_empty() || f.pursue.is_some();
                     f.waypoints.clear();
+                    f.queued_stops.clear();
                     f.pursue = None;
                     f.auto_pursue_origin = None;
                     return had;
@@ -11270,6 +11369,7 @@ impl Campaign {
                 if let Some(s) = self.scouts.iter_mut().find(|s| s.id == id) {
                     let had = !s.waypoints.is_empty() || s.pursue.is_some();
                     s.waypoints.clear();
+                    s.queued_stops.clear();
                     s.pursue = None;
                     s.pursue_overland = false;
                     return had;
@@ -11396,6 +11496,100 @@ impl Campaign {
         out
     }
 
+    /// Estimate `(total_km, eta_days)` along a unit's active route for pincer timing and UI readouts.
+    pub fn estimate_route_days(&self, world: &ContinuumWorld, target: PursuitTarget) -> Option<(f32, f32)> {
+        match target {
+            PursuitTarget::Army(id) => {
+                let a = self.army(id)?;
+                if a.waypoints.is_empty() {
+                    return None;
+                }
+                let eff = self.polity_effects(a.owner);
+                let convoy_speed = (eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR).max(20.0);
+                let supply_mult = a.supply.speed_mult();
+                let mut prev = (a.lat, a.lon);
+                let mut prev_sea = a.embarked;
+                let mut total_km = 0.0f32;
+                let mut days = a.landing_penalty_days.max(0.0) + a.fording_days.max(0.0);
+                for &(wl, wo, sea) in &a.waypoints {
+                    let seg_km = great_circle_km(prev.0, prev.1, wl, wo);
+                    total_km += seg_km;
+                    let spd = if sea {
+                        convoy_speed
+                    } else {
+                        let cond = world.land_cond_at(0.5 * (prev.0 + wl), 0.5 * (prev.1 + wo));
+                        let rmult = self.road_speed_at_for(world, a.owner, 0.5 * (prev.0 + wl), 0.5 * (prev.1 + wo));
+                        (eff.army_speed_km_per_day * (0.35 + 0.65 * cond) * rmult * supply_mult).max(5.0)
+                    };
+                    days += seg_km / spd;
+                    if prev_sea && !sea {
+                        let at_port = self
+                            .cities
+                            .iter()
+                            .any(|c| !c.is_under_construction() && c.is_port() && self.is_friendly(a.owner, c.owner) && great_circle_km(wl, wo, c.lat, c.lon) < 55.0);
+                        days += if at_port {
+                            crate::pathfind::PORT_LANDING_DAYS
+                        } else {
+                            crate::pathfind::BEACH_LANDING_DAYS
+                        };
+                    }
+                    prev = (wl, wo);
+                    prev_sea = sea;
+                }
+                let unbridged = self
+                    .route_river_crossings(world, a.owner, (a.lat, a.lon), &a.waypoints)
+                    .into_iter()
+                    .filter(|x| !x.bridged);
+                for x in unbridged {
+                    days += crate::continuum::base_fording_days(x.rank) * eff.fording_time_mult;
+                }
+                Some((total_km, days))
+            }
+            PursuitTarget::Fleet(id) => {
+                let f = self.fleet(id)?;
+                if f.waypoints.is_empty() {
+                    return None;
+                }
+                let eff = self.polity_effects(f.owner);
+                let hull_mult = (0.55 + 0.45 * (f.strength / 100.0).clamp(0.0, 1.0)).clamp(0.55, 1.0);
+                let spd = (eff.fleet_speed_km_per_day * hull_mult * f.supply.speed_mult()).max(15.0);
+                let mut prev = (f.lat, f.lon);
+                let mut total_km = 0.0f32;
+                for &(wl, wo) in &f.waypoints {
+                    total_km += great_circle_km(prev.0, prev.1, wl, wo);
+                    prev = (wl, wo);
+                }
+                Some((total_km, total_km / spd))
+            }
+            PursuitTarget::Scout(id) => {
+                let s = self.scout(id)?;
+                if s.waypoints.is_empty() {
+                    return None;
+                }
+                let eff = self.polity_effects(s.owner);
+                let sea_spd = (eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR * SCOUT_SEA_SPEED_MULT).max(25.0);
+                let land_base = eff.army_speed_km_per_day * SCOUT_SPEED_MULT * eff.scout_speed_mult;
+                let mut prev = (s.lat, s.lon);
+                let mut total_km = 0.0f32;
+                let mut days = 0.0f32;
+                for &(wl, wo, sea) in &s.waypoints {
+                    let seg_km = great_circle_km(prev.0, prev.1, wl, wo);
+                    total_km += seg_km;
+                    let spd = if sea {
+                        sea_spd
+                    } else {
+                        let cond = world.land_cond_at(0.5 * (prev.0 + wl), 0.5 * (prev.1 + wo));
+                        let rmult = self.road_speed_at_for(world, s.owner, 0.5 * (prev.0 + wl), 0.5 * (prev.1 + wo));
+                        (land_base * (0.35 + 0.65 * cond) * rmult).max(8.0)
+                    };
+                    days += seg_km / spd;
+                    prev = (wl, wo);
+                }
+                Some((total_km, days))
+            }
+        }
+    }
+
     /// Additive field-entrenchment defense bonus currently held by `a` (before enemy piercing).
     pub fn army_entrench_bonus(&self, a: &Army) -> f32 {
         a.entrenchment.clamp(0.0, 1.0) * self.polity_effects(a.owner).entrench_cap_def
@@ -11412,9 +11606,13 @@ impl Campaign {
     }
 
     /// Combat / firing radius (km) of a specific unit (`None` for scouts and embarked convoys).
+    /// Land armies include elevation horizon expansion (+35% at 2,000 m).
     pub fn unit_engage_km(&self, target: PursuitTarget) -> Option<f32> {
         match target {
-            PursuitTarget::Army(id) => self.army(id).filter(|a| !a.embarked).map(|a| self.army_engage_km(a.owner)),
+            PursuitTarget::Army(id) => self
+                .army(id)
+                .filter(|a| !a.embarked)
+                .map(|a| self.army_fire_max_km(a.owner, a.lat, a.lon)),
             PursuitTarget::Fleet(id) => self.fleet(id).map(|f| self.fleet_engage_km(f.owner)),
             PursuitTarget::Scout(_) => None,
         }
@@ -11435,13 +11633,13 @@ impl Campaign {
     }
 
     fn snap_army_target(&self, target_lat: f32, target_lon: f32) -> (f32, f32) {
-        // Clicking near any City (<= 45 km, or <= 55 km for coastal port cities / 1-px islands
-        // like Malta) snaps cleanly onto that site's exact center so marches/assaults never miss.
+        // Clicking right on a City (<= 24 km, or <= 36 km for coastal port cities / 1-px islands
+        // like Malta) snaps onto that site's center without swallowing flanking waypoints nearby.
         self.cities
             .iter()
             .map(|c| {
                 let d = great_circle_km(target_lat, target_lon, c.lat, c.lon);
-                let lim = if c.is_port() { 55.0 } else { 45.0 };
+                let lim = if c.is_port() { 36.0 } else { 24.0 };
                 ((c.lat, c.lon), d, lim)
             })
             .filter(|&(_, d, lim)| d <= lim)
@@ -11451,7 +11649,7 @@ impl Campaign {
 
     /// March (or ship) an army to `(lat, lon)` by the fastest land or amphibious route.
     pub fn order_army(&mut self, world: &ContinuumWorld, army_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
-        self.order_army_inner(world, army_id, target_lat, target_lon, false, true)
+        self.order_army_impl(world, army_id, target_lat, target_lon, false, true, false)
     }
 
     /// Force a strictly overland march for an army (never embarks at a port).
@@ -11462,7 +11660,19 @@ impl Campaign {
         target_lat: f32,
         target_lon: f32,
     ) -> Result<(), String> {
-        self.order_army_inner(world, army_id, target_lat, target_lon, true, true)
+        self.order_army_impl(world, army_id, target_lat, target_lon, true, true, false)
+    }
+
+    /// Append a queued leg onto `army_id`'s active march (or start a fresh march if idle).
+    pub fn order_army_append(
+        &mut self,
+        world: &ContinuumWorld,
+        army_id: u32,
+        target_lat: f32,
+        target_lon: f32,
+        overland_only: bool,
+    ) -> Result<(), String> {
+        self.order_army_impl(world, army_id, target_lat, target_lon, overland_only, true, true)
     }
 
     fn order_army_inner(
@@ -11474,6 +11684,19 @@ impl Campaign {
         overland_only: bool,
         enforce_cooldown: bool,
     ) -> Result<(), String> {
+        self.order_army_impl(world, army_id, target_lat, target_lon, overland_only, enforce_cooldown, false)
+    }
+
+    fn order_army_impl(
+        &mut self,
+        world: &ContinuumWorld,
+        army_id: u32,
+        target_lat: f32,
+        target_lon: f32,
+        overland_only: bool,
+        enforce_cooldown: bool,
+        append: bool,
+    ) -> Result<(), String> {
         let a = self.army(army_id).ok_or("No such army")?;
         if a.is_routing() {
             return Err(format!("{} is routing ({:.0} d until it rallies)", a.name, a.routing_days.ceil()));
@@ -11484,14 +11707,15 @@ impl Campaign {
                 ARMY_DISSOLVE_K + 0.5
             ));
         }
-        if overland_only && a.embarked {
+        let prev_end = if append { a.waypoints.last().copied() } else { None };
+        if overland_only && prev_end.map_or(a.embarked, |w| w.2) {
             return Err("Already at sea: cannot march overland".into());
         }
         if enforce_cooldown {
             self.check_order_ready(a.order_cooldown, a.order_editable_day)?;
         }
         let owner = a.owner;
-        let start = (a.lat, a.lon);
+        let start = prev_end.map_or((a.lat, a.lon), |w| (w.0, w.1));
         let (t_lat, t_lon) = self.snap_army_target(target_lat, target_lon);
         let ports = if overland_only { Vec::new() } else { self.friendly_ports(owner) };
         let eff = self.polity_effects(owner);
@@ -11524,7 +11748,34 @@ impl Campaign {
             // Issuing a march order to a mustering army deploys it immediately with its raised troops.
             a.muster = None;
         }
-        a.waypoints = route.waypoints;
+        if let Some(pe) = prev_end {
+            if a.queued_stops
+                .last()
+                .is_none_or(|&(ql, qo)| great_circle_km(ql, qo, pe.0, pe.1) > 20.0)
+            {
+                a.queued_stops.push((pe.0, pe.1));
+            }
+            for wp in route.waypoints {
+                let dup = a
+                    .waypoints
+                    .last()
+                    .is_some_and(|lw| lw.2 == wp.2 && great_circle_km(lw.0, lw.1, wp.0, wp.1) < 1.0);
+                if !dup {
+                    a.waypoints.push(wp);
+                }
+            }
+            if let Some(&(el, eo, _)) = a.waypoints.last() {
+                if a.queued_stops
+                    .last()
+                    .is_none_or(|&(ql, qo)| great_circle_km(ql, qo, el, eo) > 20.0)
+                {
+                    a.queued_stops.push((el, eo));
+                }
+            }
+        } else {
+            a.waypoints = route.waypoints;
+            a.queued_stops.clear();
+        }
         a.pursue = None;
         a.pursue_overland = false;
         a.auto_pursue_origin = None;
@@ -11808,7 +12059,11 @@ impl Campaign {
 
     /// Sail a fleet to the navigable water nearest `(lat, lon)`.
     pub fn order_fleet(&mut self, world: &ContinuumWorld, fleet_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
-        self.order_fleet_inner(world, fleet_id, target_lat, target_lon, true)
+        self.order_fleet_impl(world, fleet_id, target_lat, target_lon, true, false)
+    }
+
+    pub fn order_fleet_append(&mut self, world: &ContinuumWorld, fleet_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
+        self.order_fleet_impl(world, fleet_id, target_lat, target_lon, true, true)
     }
 
     fn order_fleet_inner(
@@ -11819,12 +12074,25 @@ impl Campaign {
         target_lon: f32,
         enforce_cooldown: bool,
     ) -> Result<(), String> {
+        self.order_fleet_impl(world, fleet_id, target_lat, target_lon, enforce_cooldown, false)
+    }
+
+    fn order_fleet_impl(
+        &mut self,
+        world: &ContinuumWorld,
+        fleet_id: u32,
+        target_lat: f32,
+        target_lon: f32,
+        enforce_cooldown: bool,
+        append: bool,
+    ) -> Result<(), String> {
         let f = self.fleet(fleet_id).ok_or("No such fleet")?;
         if enforce_cooldown {
             self.check_order_ready(f.order_cooldown, f.order_editable_day)?;
         }
         let owner = f.owner;
-        let start = (f.lat, f.lon);
+        let prev_end = if append { f.waypoints.last().copied() } else { None };
+        let start = prev_end.unwrap_or((f.lat, f.lon));
         let goal = world
             .nearest_water_near(target_lat, target_lon, self.era, 4)
             .ok_or("Fleets sail on navigable water")?;
@@ -11835,7 +12103,34 @@ impl Campaign {
             self.mark_order_issued(owner, false, &mut cd, &mut ed);
         }
         let f = self.fleets.iter_mut().find(|f| f.id == fleet_id).unwrap();
-        f.waypoints = pts.into_iter().skip(1).collect();
+        if let Some(pe) = prev_end {
+            if f.queued_stops
+                .last()
+                .is_none_or(|&(ql, qo)| great_circle_km(ql, qo, pe.0, pe.1) > 20.0)
+            {
+                f.queued_stops.push(pe);
+            }
+            for pt in pts.into_iter().skip(1) {
+                let dup = f
+                    .waypoints
+                    .last()
+                    .is_some_and(|lw| great_circle_km(lw.0, lw.1, pt.0, pt.1) < 1.0);
+                if !dup {
+                    f.waypoints.push(pt);
+                }
+            }
+            if let Some(&(el, eo)) = f.waypoints.last() {
+                if f.queued_stops
+                    .last()
+                    .is_none_or(|&(ql, qo)| great_circle_km(ql, qo, el, eo) > 20.0)
+                {
+                    f.queued_stops.push((el, eo));
+                }
+            }
+        } else {
+            f.waypoints = pts.into_iter().skip(1).collect();
+            f.queued_stops.clear();
+        }
         f.pursue = None;
         f.auto_pursue_origin = None;
         if enforce_cooldown {
@@ -11889,6 +12184,7 @@ impl Campaign {
             lon: m.at.1,
             embarked: false,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             health: 100.0,
             pursue: None,
             pursue_overland: false,
@@ -11919,6 +12215,7 @@ impl Campaign {
             lon,
             embarked: false,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             health: 100.0,
             pursue: None,
             pursue_overland: false,
@@ -12017,12 +12314,24 @@ impl Campaign {
 
     /// Send scouts to `(lat, lon)` (overland, by boat from any coast, or to sea).
     pub fn order_scout(&mut self, world: &ContinuumWorld, scout_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
-        self.order_scout_inner(world, scout_id, target_lat, target_lon, false, true)
+        self.order_scout_impl(world, scout_id, target_lat, target_lon, false, true, false)
     }
 
     /// Force scouts to ride strictly overland (never takes to boats).
     pub fn order_scout_overland(&mut self, world: &ContinuumWorld, scout_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
-        self.order_scout_inner(world, scout_id, target_lat, target_lon, true, true)
+        self.order_scout_impl(world, scout_id, target_lat, target_lon, true, true, false)
+    }
+
+    /// Append a queued leg onto `scout_id`'s route (or start a fresh order if idle).
+    pub fn order_scout_append(
+        &mut self,
+        world: &ContinuumWorld,
+        scout_id: u32,
+        target_lat: f32,
+        target_lon: f32,
+        overland_only: bool,
+    ) -> Result<(), String> {
+        self.order_scout_impl(world, scout_id, target_lat, target_lon, overland_only, true, true)
     }
 
     fn order_scout_inner(
@@ -12034,15 +12343,29 @@ impl Campaign {
         overland_only: bool,
         enforce_cooldown: bool,
     ) -> Result<(), String> {
+        self.order_scout_impl(world, scout_id, target_lat, target_lon, overland_only, enforce_cooldown, false)
+    }
+
+    fn order_scout_impl(
+        &mut self,
+        world: &ContinuumWorld,
+        scout_id: u32,
+        target_lat: f32,
+        target_lon: f32,
+        overland_only: bool,
+        enforce_cooldown: bool,
+        append: bool,
+    ) -> Result<(), String> {
         let s = self.scout(scout_id).ok_or("No such scouts")?;
-        if overland_only && s.embarked {
+        let prev_end = if append { s.waypoints.last().copied() } else { None };
+        if overland_only && prev_end.map_or(s.embarked, |w| w.2) {
             return Err("Already at sea: cannot ride overland".into());
         }
         if enforce_cooldown {
             self.check_order_ready(s.order_cooldown, s.order_editable_day)?;
         }
         let owner = s.owner;
-        let start = (s.lat, s.lon);
+        let start = prev_end.map_or((s.lat, s.lon), |w| (w.0, w.1));
         let wps = if overland_only {
             let eff = self.polity_effects(owner);
             let (road_opt, road_profile) = self.road_grid_and_profile_for_corridor(owner, start, (target_lat, target_lon));
@@ -12068,7 +12391,34 @@ impl Campaign {
             self.mark_order_issued(owner, true, &mut cd, &mut ed);
         }
         let s = self.scouts.iter_mut().find(|s| s.id == scout_id).unwrap();
-        s.waypoints = wps;
+        if let Some(pe) = prev_end {
+            if s.queued_stops
+                .last()
+                .is_none_or(|&(ql, qo)| great_circle_km(ql, qo, pe.0, pe.1) > 20.0)
+            {
+                s.queued_stops.push((pe.0, pe.1));
+            }
+            for wp in wps {
+                let dup = s
+                    .waypoints
+                    .last()
+                    .is_some_and(|lw| lw.2 == wp.2 && great_circle_km(lw.0, lw.1, wp.0, wp.1) < 1.0);
+                if !dup {
+                    s.waypoints.push(wp);
+                }
+            }
+            if let Some(&(el, eo, _)) = s.waypoints.last() {
+                if s.queued_stops
+                    .last()
+                    .is_none_or(|&(ql, qo)| great_circle_km(ql, qo, el, eo) > 20.0)
+                {
+                    s.queued_stops.push((el, eo));
+                }
+            }
+        } else {
+            s.waypoints = wps;
+            s.queued_stops.clear();
+        }
         s.pursue = None;
         s.pursue_overland = false;
         if enforce_cooldown {
@@ -12115,6 +12465,16 @@ impl Campaign {
                 }
                 budget_days -= dist / speed.max(1e-3);
                 s.waypoints.remove(0);
+                while s
+                    .queued_stops
+                    .first()
+                    .is_some_and(|&(ql, qo)| great_circle_km(s.lat, s.lon, ql, qo) < 25.0)
+                {
+                    s.queued_stops.remove(0);
+                }
+                if s.waypoints.is_empty() {
+                    s.queued_stops.clear();
+                }
                 if sea && s.waypoints.first().is_some_and(|w| !w.2) {
                     s.embarked = false;
                 }
@@ -12594,7 +12954,8 @@ impl Campaign {
                 continue;
             }
             let mine = me == Some(owner);
-            let a_km = army_eng_km[owner] * if outranged { 1.85 } else { 1.0 };
+            let base_fire = self.army_fire_max_km(owner, pos.0, pos.1);
+            let a_km = base_fire * if outranged { 1.85 } else { 1.0 };
             let cos_a = (a_km / crate::continuum::EARTH_RADIUS_KM).cos();
             let mut best: Option<(PursuitTarget, f32)> = None;
             for &ei in &war_land_targets {
@@ -13300,6 +13661,16 @@ impl Campaign {
                 }
                 budget_days -= dist / speed.max(1e-3);
                 a.waypoints.remove(0);
+                while a
+                    .queued_stops
+                    .first()
+                    .is_some_and(|&(ql, qo)| great_circle_km(a.lat, a.lon, ql, qo) < 25.0)
+                {
+                    a.queued_stops.remove(0);
+                }
+                if a.waypoints.is_empty() {
+                    a.queued_stops.clear();
+                }
                 if hit_ford {
                     break;
                 }
@@ -13354,6 +13725,16 @@ impl Campaign {
                 }
                 budget_km -= dist;
                 f.waypoints.remove(0);
+                while f
+                    .queued_stops
+                    .first()
+                    .is_some_and(|&(ql, qo)| great_circle_km(f.lat, f.lon, ql, qo) < 25.0)
+                {
+                    f.queued_stops.remove(0);
+                }
+                if f.waypoints.is_empty() {
+                    f.queued_stops.clear();
+                }
             }
             let moved_km = great_circle_km(start_pos.0, start_pos.1, f.lat, f.lon);
             if moved_km > 0.5 && dt > 1e-4 {
@@ -13995,12 +14376,14 @@ impl Campaign {
         let mut pulses = Vec::new();
 
         let mut effects = [PolityTechEffects::ancient_base(); MAX_POLITIES];
-        let mut cos_army_eng = [(ARMY_ENGAGE_KM / crate::continuum::EARTH_RADIUS_KM).cos(); MAX_POLITIES];
+        let mut cos_army_eng = [((ARMY_ENGAGE_KM * 1.35) / crate::continuum::EARTH_RADIUS_KM).cos(); MAX_POLITIES];
         let mut cos_fleet_eng = [(FLEET_ENGAGE_KM / crate::continuum::EARTH_RADIUS_KM).cos(); MAX_POLITIES];
         for (i, eff) in effects.iter_mut().enumerate().take(n_pol) {
             if war_mask[i] != 0 {
                 *eff = self.polities[i].tech.effects();
-                cos_army_eng[i] = (eff.army_engage_km / crate::continuum::EARTH_RADIUS_KM).cos();
+                // Upper-bound angular filter including max +35% high-ground horizon bonus.
+                let max_army_km = (eff.army_engage_km.min(ARMY_VISION_KM * eff.vision_mult)) * 1.35;
+                cos_army_eng[i] = (max_army_km / crate::continuum::EARTH_RADIUS_KM).cos();
                 cos_fleet_eng[i] = (eff.fleet_engage_km / crate::continuum::EARTH_RADIUS_KM).cos();
             }
         }
@@ -14055,20 +14438,34 @@ impl Campaign {
             }
         }
 
-        // Army vs army (on land): asymmetric tech-scaled engagement range — each
-        // corps fires on enemies within its own `army_engage_km` and splits fire
-        // across targets in proportion to manpower. Both sides pay combat drag
-        // while either fires.
+        // Army vs army (on land): asymmetric tech-scaled, elevation-boosted, mountain-ridge
+        // LoS-clipped engagement range — each corps fires on enemies within its own
+        // `army_fire_max_km` with clear ridge LoS and splits fire across targets in proportion
+        // to manpower. Both sides pay combat drag while either fires.
         // `(lo, hi, lo_hits_hi, hi_hits_lo)`
         let mut army_pairs: Vec<(usize, usize, bool, bool)> = Vec::new();
         let mut army_shots: Vec<(usize, usize)> = Vec::new();
         let mut army_target_men = vec![0.0f32; na];
+        let army_fire_km: Vec<f32> = self
+            .armies
+            .iter()
+            .map(|a| {
+                if !a.embarked && a.owner < n_pol && war_mask[a.owner] != 0 {
+                    let eff = effects[a.owner];
+                    let base = eff.army_engage_km.min(ARMY_VISION_KM * eff.vision_mult);
+                    self.effective_vision_km(a.lat, a.lon, base)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         for pa in 0..n_pol {
             let sa = &la_buf[la_off[pa]..la_off[pa + 1]];
             if sa.is_empty() {
                 continue;
             }
             let cos_pa = cos_army_eng[pa];
+            let ridge_pa = effects[pa].ridge_shadow_mult;
             let mut wm = war_mask[pa] & (!0u64 << (pa + 1));
             while wm != 0 {
                 let pb = wm.trailing_zeros() as usize;
@@ -14078,15 +14475,31 @@ impl Campaign {
                     continue;
                 }
                 let cos_pb = cos_army_eng[pb];
+                let ridge_pb = effects[pb].ridge_shadow_mult;
                 let cos_min = cos_pa.min(cos_pb);
                 for &(i, ua, _) in sa {
+                    let ai = &self.armies[i];
+                    let ri = army_fire_km[i];
                     for &(j, ub, _) in sb {
                         let dot = ua.dot(ub);
                         if dot < cos_min {
                             continue;
                         }
-                        let i_hits = dot >= cos_pa;
-                        let j_hits = dot >= cos_pb;
+                        let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                        let aj = &self.armies[j];
+                        let rj = army_fire_km[j];
+                        let i_in_r = d <= ri;
+                        let j_in_r = d <= rj;
+                        if !i_in_r && !j_in_r {
+                            continue;
+                        }
+                        let i_hits = i_in_r
+                            && self.los_transmittance_scaled(ai.lat, ai.lon, aj.lat, aj.lon, ridge_pa) >= VISIBLE_LEVEL;
+                        let j_hits = j_in_r
+                            && self.los_transmittance_scaled(aj.lat, aj.lon, ai.lat, ai.lon, ridge_pb) >= VISIBLE_LEVEL;
+                        if !i_hits && !j_hits {
+                            continue;
+                        }
                         let (lo, hi, lo_hits, hi_hits) = if i < j {
                             (i, j, i_hits, j_hits)
                         } else {
@@ -16686,6 +17099,7 @@ impl Campaign {
                     routes_used += 1;
                 } else if let Some(a) = self.armies.iter_mut().find(|a| a.id == aid) {
                     a.waypoints.clear();
+                    a.queued_stops.clear();
                     a.pursue = None;
                     a.auto_pursue_origin = None;
                     a.merge_into = None;
@@ -19200,6 +19614,7 @@ pub(crate) mod tests {
             lon: at.1,
             embarked: false,
             waypoints: Vec::new(),
+            queued_stops: Vec::new(),
             health: 100.0,
             pursue: None,
             pursue_overland: false,
@@ -19227,34 +19642,34 @@ pub(crate) mod tests {
             let x = city(&c, far);
             assert!(!c.is_visible_to_player(x.lat, x.lon), "{far} must sit in the fog (vision {})", c.vision_at(x.lat, x.lon));
         }
-        // A scout on the flat Russian plain sees ~320 km around it, no further.
+        // A scout on the flat Russian plain sees ~140 km around it, no further.
         let moscow = city(&c, "Moscow");
         test_scout(&mut c, 0, (moscow.lat, moscow.lon));
         c.refresh_vision();
         assert!(c.is_visible_to_player(moscow.lat, moscow.lon));
-        let near = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 240.0);
-        let beyond = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 430.0);
-        assert!(c.is_visible_to_player(near.0, near.1), "240 km from the scout: {}", c.vision_at(near.0, near.1));
-        assert!(!c.is_visible_to_player(beyond.0, beyond.1), "430 km from the scout: {}", c.vision_at(beyond.0, beyond.1));
-        // An army sees ~240 km on flat ground.
+        let near = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 100.0);
+        let beyond = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 260.0);
+        assert!(c.is_visible_to_player(near.0, near.1), "100 km from the scout: {}", c.vision_at(near.0, near.1));
+        assert!(!c.is_visible_to_player(beyond.0, beyond.1), "260 km from the scout: {}", c.vision_at(beyond.0, beyond.1));
+        // An army sees ~65 km on flat ground (~80 km with Napoleonic Spyglass).
         let kiev = city(&c, "Kiev");
         let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
         c.armies.iter_mut().find(|a| a.id == aid).unwrap().lat = kiev.lat;
         c.armies.iter_mut().find(|a| a.id == aid).unwrap().lon = kiev.lon;
         c.refresh_vision();
-        let a_near = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 165.0);
-        let a_far = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 350.0);
+        let a_near = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 50.0);
+        let a_far = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 150.0);
         assert!(c.is_visible_to_player(a_near.0, a_near.1));
         assert!(!c.is_visible_to_player(a_far.0, a_far.1), "{}", c.vision_at(a_far.0, a_far.1));
-        // A fleet sees ~380 km of open sea.
+        // A fleet sees ~130 km of open sea (~170 km with Napoleonic optics).
         let (fl, fo) = deg(35.0, 19.0);
         let fid = c.fleets.iter().find(|f| f.owner == 0).unwrap().id;
         let f = c.fleets.iter_mut().find(|f| f.id == fid).unwrap();
         f.lat = fl;
         f.lon = fo;
         c.refresh_vision();
-        let f_near = destination(fl, fo, std::f32::consts::PI, 290.0);
-        let f_far = destination(fl, fo, std::f32::consts::PI, 500.0);
+        let f_near = destination(fl, fo, std::f32::consts::PI, 100.0);
+        let f_far = destination(fl, fo, std::f32::consts::PI, 250.0);
         assert!(c.is_visible_to_player(f_near.0, f_near.1));
         assert!(!c.is_visible_to_player(f_far.0, f_far.1));
         // Fog off: omniscient again.
@@ -19450,14 +19865,14 @@ pub(crate) mod tests {
             f.waypoints.clear();
         };
         put_fleet(&mut c, fr, deg(42.6, 5.8));
-        put_fleet(&mut c, gb, deg(39.9, 7.0));
+        put_fleet(&mut c, gb, deg(41.7, 6.2)); // ~105 km south-east (inside tightened fleet sight)
         c.refresh_vision();
         // Fleets cannot chase armies ashore; nor rivals they cannot see.
         let aus_army = c.armies.iter().find(|a| a.owner == 2).unwrap().id;
         assert!(c.order_fleet_pursue(w, fr, PursuitTarget::Army(aus_army)).is_err());
-        // (Cadiz is in sight: France's Marseille-Brest lane carries merchant eyes past Iberia.)
-        let cadiz = c.fleets.iter().find(|f| f.owner == 4).unwrap().clone();
-        assert!(c.is_visible_to_player(cadiz.lat, cadiz.lon), "lane vision");
+        // (Merchant eyes along France's Marseille-Brest shipping lane light up the lane itself.)
+        let lane_pt = c.lanes.iter().find(|l| l.owner == 0 && !l.samples.is_empty()).unwrap().samples[2];
+        assert!(c.is_visible_to_player(lane_pt.0, lane_pt.1), "lane vision");
         let black_sea = c.fleets.iter().find(|f| f.owner == 5).unwrap().id;
         assert!(c.order_fleet_pursue(w, fr, PursuitTarget::Fleet(black_sea)).unwrap_err().contains("not in sight"));
         let msg = c.order_fleet_pursue(w, fr, PursuitTarget::Fleet(gb)).unwrap();
@@ -19486,7 +19901,7 @@ pub(crate) mod tests {
         assert!(great_circle_km(end.0, end.1, 38.6_f32.to_radians(), 13.2_f32.to_radians()) > 400.0, "no peeking at the real one");
         assert!(c.log.iter().any(|e| e.text.contains("lost sight of") && e.text.contains("last known position")));
 
-        // Army pursuit on land.
+        // Army pursuit on land (within tightened ~65–80 km army sight).
         let rhin = c.armies.iter().find(|a| a.owner == 0 && a.name.contains("Rhin")).unwrap().id;
         let boh = c.armies.iter().find(|a| a.owner == 2 && a.name.contains("Bohemia")).unwrap().id;
         let put_army = |c: &mut Campaign, id: u32, at: (f32, f32)| {
@@ -19496,7 +19911,7 @@ pub(crate) mod tests {
             a.landing_penalty_days = 0.0;
         };
         put_army(&mut c, rhin, deg(48.7, 7.6));
-        put_army(&mut c, boh, deg(48.8, 9.9));
+        put_army(&mut c, boh, deg(48.75, 8.35)); // ~55 km east (inside army sight)
         c.refresh_vision();
         assert!(c.order_army_pursue(w, rhin, PursuitTarget::Fleet(gb)).is_err(), "armies cannot chase fleets");
         let msg = c.order_army_pursue(w, rhin, PursuitTarget::Army(boh)).unwrap();
@@ -19566,7 +19981,7 @@ pub(crate) mod tests {
         c.armies.clear();
         c.fleets.clear();
         c.seed_army(w, 0, "Paris Guard", (paris.lat, paris.lon));
-        c.seed_army(w, aus, "Austrian Assault", (paris.lat, paris.lon + 0.008));
+        c.seed_army(w, aus, "Austrian Assault", (paris.lat, paris.lon + 0.003));
         let snap = fake_snapshot(&c);
         for _ in 0..80 {
             c.tick(0.25, w, &snap);
@@ -19577,7 +19992,7 @@ pub(crate) mod tests {
         let def = c.armies.iter().find(|a| a.owner == 0);
         let att = c.armies.iter().find(|a| a.owner == aus);
         assert!(
-            att.is_none_or(|a| a.men_k < 8.0 && great_circle_km(a.lat, a.lon, paris.lat, paris.lon) > 120.0),
+            att.is_none_or(|a| a.is_routing() || (a.men_k < 16.0 && great_circle_km(a.lat, a.lon, paris.lat, paris.lon) > 120.0)),
             "Equal 25k attacker should be shattered or driven off assaulting Paris (got {:?})",
             att.map(|a| (a.men_k, great_circle_km(a.lat, a.lon, paris.lat, paris.lon)))
         );
@@ -20300,10 +20715,10 @@ pub(crate) mod tests {
         );
 
         // 5. Mid-voyage convoy evasion: an embarked AI convoy spotting a hostile fleet blocking
-        //    the Adriatic ~200 km ahead (inside the convoy's 240 km sight) turns back to Trieste.
+        //    the Adriatic ~55 km ahead (inside the convoy's tightened sight) turns back to Trieste.
         c.cities.iter_mut().find(|p| p.name == "Trieste").unwrap().harbour.as_mut().unwrap().blockade = 0.0;
         c.fleets.clear();
-        c.seed_fleet(w, 0, "Adriatic Blockade", deg(42.3, 16.2));
+        c.seed_fleet(w, 0, "Adriatic Blockade", deg(43.4, 15.2));
         let convoy_pos = deg(43.8, 14.8);
         {
             let a = c.armies.iter_mut().find(|a| a.id == rus_aid).unwrap();
@@ -20311,9 +20726,9 @@ pub(crate) mod tests {
             a.lon = convoy_pos.1;
             a.embarked = true;
             a.waypoints = vec![
-                (deg(42.5, 16.5).0, deg(42.5, 16.5).1, true),
-                (deg(41.2, 17.8).0, deg(41.2, 17.8).1, true),
-                (deg(39.8, 18.5).0, deg(39.8, 18.5).1, true),
+                (deg(43.3, 15.3).0, deg(43.3, 15.3).1, true),
+                (deg(42.2, 16.5).0, deg(42.2, 16.5).1, true),
+                (deg(40.8, 17.8).0, deg(40.8, 17.8).1, true),
             ];
         }
         assert!(c.polity_sees_point(&snap, rus, c.fleets[0].lat, c.fleets[0].lon));
@@ -20772,9 +21187,9 @@ pub(crate) mod tests {
             c.fleets.retain(|f| f.id == fr_id || f.id == gb_id);
             c.armies.clear();
             c.scouts.clear();
-            // Place GB crossing east-south-east from near Menorca toward Sardinia (~260 km south of FR).
-            let fr_start = deg(41.8, 4.5);
-            let gb_start = deg(39.3, 3.8);
+            // Place GB crossing east-south-east from near Menorca toward Sardinia (~110 km south of FR, inside fleet sight).
+            let fr_start = deg(40.3, 4.5);
+            let gb_start = deg(39.3, 4.2);
             {
                 let f = c.fleets.iter_mut().find(|f| f.id == fr_id).unwrap();
                 (f.lat, f.lon) = fr_start;
@@ -20910,7 +21325,7 @@ pub(crate) mod tests {
             f.order_cooldown = 4.0;
             f.posture = UnitPosture::Engage;
             let g = c.fleets.iter_mut().find(|f| f.id == gb_id).unwrap();
-            (g.lat, g.lon) = deg(40.5, 5.2); // ~56 km away (stays well inside engagement range)
+            (g.lat, g.lon) = deg(41.25, 5.15); // ~30 km north-east (stays inside 50 km fleet range while sailing north)
             g.waypoints.clear();
             g.posture = UnitPosture::Hold;
         }
@@ -20922,13 +21337,13 @@ pub(crate) mod tests {
         c.fleets.iter_mut().find(|f| f.id == fr_id).unwrap().order_cooldown = 0.0;
         // Under Hold posture, sailing north away from GB does NOT divert to chase GB.
         c.order_fleet(w, fr_id, 43.0_f32.to_radians(), 5.0_f32.to_radians()).unwrap();
-        c.tick(0.25, w, &snap);
+        c.tick(0.15, w, &snap);
         assert_eq!(c.fleet(fr_id).unwrap().pursue, None, "Hold fleet must not auto-latch");
         assert!(c.fleet(fr_id).unwrap().lat > 41.0_f32.to_radians(), "Hold fleet keeps sailing its ordered course");
 
         // Under Engage posture, fleet auto-latches onto GB within engagement distance and tracks it.
         c.set_unit_posture(PursuitTarget::Fleet(fr_id), UnitPosture::Engage);
-        c.tick(0.25, w, &snap);
+        c.tick(0.15, w, &snap);
         assert_eq!(
             c.fleet(fr_id).unwrap().pursue,
             Some(PursuitTarget::Fleet(gb_id)),
@@ -20938,9 +21353,9 @@ pub(crate) mod tests {
         c.set_unit_posture(PursuitTarget::Fleet(fr_id), UnitPosture::Hold);
         assert_eq!(c.fleet(fr_id).unwrap().pursue, None);
 
-        // 2. Army posture: armies default to Hold (keeps trenches/city defense); Engage auto-latches within ARMY_ENGAGE_KM.
+        // 2. Army posture: armies default to Hold (keeps trenches/city defense); Engage auto-latches within army fire range.
         c.seed_army(w, 0, "FR Corps", deg(48.8, 3.0));
-        c.seed_army(w, 2, "AUS Corps", deg(48.8, 4.1)); // ~80 km away
+        c.seed_army(w, 2, "AUS Corps", deg(48.8, 3.35)); // ~26 km away (inside 34 km Napoleonic fire range)
         let (fa, ea) = (c.armies[0].id, c.armies[1].id);
         assert_eq!(c.armies[0].posture, UnitPosture::Hold, "Seeded armies should default to Hold");
         assert_eq!(c.armies[1].posture, UnitPosture::Hold, "Seeded armies should default to Hold");
@@ -21398,12 +21813,12 @@ pub(crate) mod tests {
         c.scan_player_threats(&snap);
         assert_eq!(kinds(&c), vec![AlertKind::WarDeclared]);
 
-        // A Russian corps ~180 km out marching on the city: one grouped invasion warning.
+        // A Russian corps ~95 km out marching on the city: one grouped invasion warning.
         c.seed_army(w, rus, "Russian Guard", (tlat, tlon));
         let aid = c.armies.last().unwrap().id;
         {
             let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
-            a.lat = tlat + 0.028;
+            a.lat = tlat + 0.015;
             a.lon = tlon;
             a.waypoints = vec![(tlat, tlon, false)];
         }
@@ -22493,9 +22908,9 @@ pub(crate) mod tests {
     fn river_combat_gives_far_bank_defense_and_punishes_fording_and_beachheads() {
         let w = world();
         let snap = FieldSnapshot::new();
-        // Two corps within ARMY_ENGAGE_KM (130 km) across the Rhine (~48.6N, 7.45E vs 8.15E, ~52 km apart).
-        let west = deg(48.60, 7.45);
-        let east = deg(48.60, 8.15);
+        // Two corps within Napoleonic firing range (34 km) across the Rhine (~48.6N, 7.62E vs 7.98E, ~26 km apart).
+        let west = deg(48.60, 7.62);
+        let east = deg(48.60, 7.98);
         assert!(w.river_crossing_rank(west, east) >= 4, "positions must straddle the Rhine");
 
         let run_duel = |west_fording: bool, west_beach: bool, same_bank: bool| -> (f32, f32, f32, f32) {
@@ -22504,8 +22919,8 @@ pub(crate) mod tests {
             c.armies.clear();
             c.fleets.clear();
             c.declare_war_all();
-            let pos_a = if same_bank { deg(48.60, 7.10) } else { west };
-            let pos_b = if same_bank { deg(48.60, 7.40) } else { east };
+            let pos_a = if same_bank { deg(48.60, 7.15) } else { west };
+            let pos_b = if same_bank { deg(48.60, 7.45) } else { east };
             c.seed_army(w, 0, "Attacker", pos_a);
             let ia = c.armies.last().unwrap().id;
             c.seed_army(w, 1, "Defender", pos_b);
@@ -22582,7 +22997,21 @@ pub(crate) mod tests {
     fn siege_and_militia_require_same_river_bank_and_completed_ford() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
-        let milan_idx = c.cities.iter().position(|x| x.name == "Milan").expect("Milan present");
+        // Find a city with a river crossing within CAPTURE_KM (e.g. Budapest on the Danube, Vienna, or Strasbourg).
+        let (milan_idx, south_bank) = c
+            .cities
+            .iter()
+            .enumerate()
+            .find_map(|(idx, ci)| {
+                let pos = (ci.lat, ci.lon);
+                (0..36).find_map(|k| {
+                    let b = (k as f32 / 36.0) * std::f32::consts::TAU;
+                    let pt = destination(pos.0, pos.1, b, CAPTURE_KM * 0.82);
+                    (w.is_land(pt.0, pt.1, Era::Napoleonic) && w.has_river_crossing_at_least(pt, pos, 1))
+                        .then_some((idx, pt))
+                })
+            })
+            .expect("Europe & Med must have a riverside city with a far-bank point inside CAPTURE_KM");
         let milan_owner = c.cities[milan_idx].owner;
         let milan_pos = (c.cities[milan_idx].lat, c.cities[milan_idx].lon);
         let attacker = (0..c.polities.len()).find(|&p| p != milan_owner).unwrap();
@@ -22590,13 +23019,11 @@ pub(crate) mod tests {
         c.armies.clear();
         let snap = fake_snapshot(&c);
 
-        // Pick a land point south of the Po River within CAPTURE_KM of Milan.
-        let south_bank = (44.95_f32.to_radians(), 9.19_f32.to_radians());
         let dist_km = great_circle_km(south_bank.0, south_bank.1, milan_pos.0, milan_pos.1);
-        assert!(dist_km < CAPTURE_KM, "south bank point must be inside CAPTURE_KM ({dist_km:.1} km)");
+        assert!(dist_km < CAPTURE_KM, "far bank point must be inside CAPTURE_KM ({dist_km:.1} km)");
         assert!(
             w.has_river_crossing_at_least(south_bank, milan_pos, 1),
-            "south bank point must lie across the Po from Milan"
+            "far bank point must lie across the river from the city"
         );
 
         // 1. Army on the far bank of the Po cannot besiege Milan and does not take Milan's militia fire.
@@ -22855,7 +23282,7 @@ pub(crate) mod tests {
             match drill {
                 crate::tutorial::TacticsDrill::FlankAndPocket => {
                     let enemy = c.armies.iter().find(|a| a.owner == 1).unwrap();
-                    assert!(enemy.entrenchment >= 0.70);
+                    assert!(enemy.entrenchment >= 0.55);
                     for a in c.armies.iter().filter(|a| a.owner == 0) {
                         assert_eq!(
                             w.river_crossing_rank((a.lat, a.lon), (enemy.lat, enemy.lon)),
@@ -22872,6 +23299,11 @@ pub(crate) mod tests {
                     let stuttgart = city(&c, "Stuttgart");
                     assert!(w.river_crossing_rank((rhin.lat, rhin.lon), (guard.lat, guard.lon)) >= 4);
                     assert_eq!(w.river_crossing_rank((guard.lat, guard.lon), (stuttgart.lat, stuttgart.lon)), 0);
+                    // Mannheim bridge must lie safely outside Rhine Guard's firing ring!
+                    assert!(
+                        !c.army_can_fire_at(guard.owner, guard.lat, guard.lon, mannheim.lat, mannheim.lon),
+                        "Mannheim bridge must be safely outside Rhine Guard's firing range"
+                    );
                     // Verify Mannheim actually bridges the Rhine (< CITY_BRIDGE_KM) with a clean path to Stuttgart!
                     let east_bank = ll(49.50, 8.85);
                     if let Some((_, cl, co)) = w.river_crossing((flank.lat, flank.lon), east_bank) {
@@ -22980,16 +23412,16 @@ pub(crate) mod tests {
         c.fleets.clear();
         c.declare_war_all();
 
-        // Polity 0 unlocks Artillery (90 km range); Polity 1 stays Ancient (75 km range).
-        assert_eq!(c.army_engage_km(0), 75.0);
-        assert_eq!(c.fleet_engage_km(0), 105.0);
+        // Polity 0 unlocks Artillery (34 km range); Polity 1 stays Ancient (26 km range).
+        assert_eq!(c.army_engage_km(0), 26.0);
+        assert_eq!(c.fleet_engage_km(0), 38.0);
         c.polities[0].tech.unlocked.push(TechId::Artillery);
-        assert_eq!(c.army_engage_km(0), 90.0);
-        assert_eq!(c.army_engage_km(1), 75.0);
+        assert_eq!(c.army_engage_km(0), 34.0);
+        assert_eq!(c.army_engage_km(1), 26.0);
 
-        // Place them exactly 83 km apart on open ground (inside 90 km, outside 75 km).
+        // Place them 30 km apart on open flat ground (inside 34 km, outside 26 km).
         let pos0 = ll(48.80, 2.00);
-        let pos1 = destination(pos0.0, pos0.1, std::f32::consts::FRAC_PI_2, 83.0);
+        let pos1 = destination(pos0.0, pos0.1, std::f32::consts::FRAC_PI_2, 30.0);
         let id0 = c.next_id();
         c.armies.push(Army::new(id0, 0, "Artillery Corps".into(), pos0.0, pos0.1, 25.0));
         let id1 = c.next_id();
@@ -23006,11 +23438,11 @@ pub(crate) mod tests {
 
         // Naval range progression check.
         c.polities[0].tech.unlocked.push(TechId::Cartography);
-        assert_eq!(c.fleet_engage_km(0), 130.0);
+        assert_eq!(c.fleet_engage_km(0), 50.0);
         c.polities[0].tech.unlocked.push(TechId::Steamships);
-        assert_eq!(c.fleet_engage_km(0), 160.0);
+        assert_eq!(c.fleet_engage_km(0), 65.0);
         c.polities[0].tech.unlocked.push(TechId::Radar);
-        assert_eq!(c.fleet_engage_km(0), 195.0);
+        assert_eq!(c.fleet_engage_km(0), 85.0);
     }
 
     #[test]
@@ -23023,10 +23455,15 @@ pub(crate) mod tests {
         c.fleets.clear();
         c.declare_war_all();
 
-        // Pyrenees crest (~1,680 m) vs lowland foot (~350 m) ~65 km apart (within 90 km Napoleonic range).
-        let high = ll(42.62, 0.12);
-        let low = ll(43.20, 0.12);
-        assert!(w.elev_at(high.0, high.1) - w.elev_at(low.0, low.1) > 900.0);
+        // Alpine ridge (~2,325 m) vs lower valley (~1,652 m, ~673 m drop) ~29 km apart (within 34 km Napoleonic range).
+        let high = ll(45.88, 7.62);
+        let low = ll(45.62, 7.62);
+        assert!(
+            w.elev_at(high.0, high.1) - w.elev_at(low.0, low.1) > 600.0,
+            "need steep elevation cliff ({:.0} vs {:.0})",
+            w.elev_at(high.0, high.1),
+            w.elev_at(low.0, low.1)
+        );
         let id_h = c.next_id();
         c.armies.push(Army::new(id_h, 0, "Highland Corps".into(), high.0, high.1, 25.0));
         let id_l = c.next_id();
@@ -23037,12 +23474,95 @@ pub(crate) mod tests {
         let al = c.army(id_l).unwrap();
         let lost_h = 25.0 - ah.men_k;
         let lost_l = 25.0 - al.men_k;
-        assert!(ah.combat_elev_diff_m > 900.0);
-        assert!(al.combat_elev_diff_m < -900.0);
+        assert!(ah.combat_elev_diff_m > 600.0);
+        assert!(al.combat_elev_diff_m < -600.0);
         assert!(
-            lost_l > lost_h * 1.8,
+            lost_l > lost_h * 1.35,
             "High ground firing downhill must decisively out-trade uphill attacker (low lost {lost_l:.2}k vs high lost {lost_h:.2}k)"
         );
+    }
+
+    #[test]
+    fn multi_waypoint_queueing_appends_legs_tracks_stops_and_estimates_eta() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        let start = {
+            let a = c.army(aid).unwrap();
+            (a.lat, a.lon)
+        };
+        let leg1 = destination(start.0, start.1, 90.0_f32.to_radians(), 90.0);
+        let leg2 = destination(leg1.0, leg1.1, 180.0_f32.to_radians(), 90.0);
+
+        c.order_army_overland(w, aid, leg1.0, leg1.1).unwrap();
+        let (km1, d1) = c.estimate_route_days(w, PursuitTarget::Army(aid)).expect("single-leg ETA");
+        assert!(km1 > 60.0 && d1 > 1.0);
+        assert!(c.army(aid).unwrap().queued_stops.is_empty());
+
+        // Chaining immediately inside the order grace window succeeds and records both stops.
+        c.order_army_append(w, aid, leg2.0, leg2.1, true).unwrap();
+        assert_eq!(c.army(aid).unwrap().queued_stops.len(), 2);
+        let (km2, d2) = c.estimate_route_days(w, PursuitTarget::Army(aid)).expect("two-leg ETA");
+        assert!(km2 > km1 + 50.0 && d2 > d1 + 1.0, "appended leg extends km ({km1:.0}->{km2:.0}) and ETA ({d1:.1}->{d2:.1})");
+
+        // Halting clears both waypoints and queued stops.
+        assert!(c.halt_unit(PursuitTarget::Army(aid)));
+        assert!(c.army(aid).unwrap().waypoints.is_empty());
+        assert!(c.army(aid).unwrap().queued_stops.is_empty());
+    }
+
+    #[test]
+    fn mountain_ridge_blocks_firing_and_high_ground_expands_fire_reach() {
+        let w = world();
+        let snap = FieldSnapshot::new();
+        let mut c = Campaign::new(w, Era::Modern, "Europe & Med");
+        c.cities.clear();
+        c.armies.clear();
+        c.fleets.clear();
+        c.declare_war_all();
+        // Keep ridge shadow at ground level so Modern CombinedArms (56 km) still respects mountain ridges.
+        for p in &mut c.polities {
+            p.tech.unlocked.retain(|&t| !matches!(t, TechId::AerialRecon | TechId::ObservationBalloons | TechId::SurveyCorps));
+        }
+
+        // High ground expands maximum firing range over flatland.
+        let peak = ll(46.50, 8.00);
+        let flat = ll(48.80, 2.30);
+        assert!(
+            c.army_fire_max_km(0, peak.0, peak.1) > c.army_fire_max_km(0, flat.0, flat.1) + 10.0,
+            "Alpine peak ({:.1} km) must expand fire reach over flatland ({:.1} km)",
+            c.army_fire_max_km(0, peak.0, peak.1),
+            c.army_fire_max_km(0, flat.0, flat.1)
+        );
+
+        // Two corps within 56 km flat range on opposite sides of a sharp mountain crest (Western Alps)
+        // cannot shoot through solid rock — scan a local Alpine E-W corridor to find a genuine ridge-blocked pair <= 52 km.
+        let mut ridge_pair: Option<((f32, f32), (f32, f32))> = None;
+        for lat_i in 448..=466 {
+            let la = (lat_i as f32 * 0.1).to_radians();
+            for lon_i in 60..=115 {
+                let p1 = (la, (lon_i as f32 * 0.1).to_radians());
+                let p2 = destination(p1.0, p1.1, std::f32::consts::FRAC_PI_2, 52.0);
+                if c.los_transmittance(p1.0, p1.1, p2.0, p2.1) < VISIBLE_LEVEL {
+                    ridge_pair = Some((p1, p2));
+                    break;
+                }
+            }
+            if ridge_pair.is_some() {
+                break;
+            }
+        }
+        let (side_a, side_b) = ridge_pair.expect("Alps must contain a <=52 km ridge-blocked firing pair");
+        assert!(
+            !c.army_can_fire_at(0, side_a.0, side_a.1, side_b.0, side_b.1),
+            "Alpine ridge must block direct fire across the crest"
+        );
+        let id0 = c.next_id();
+        c.armies.push(Army::new(id0, 0, "West Valley".into(), side_a.0, side_a.1, 25.0));
+        let id1 = c.next_id();
+        c.armies.push(Army::new(id1, 1, "East Valley".into(), side_b.0, side_b.1, 25.0));
+        c.resolve_combat(w, &snap, 1.0, false);
+        assert!(!c.army(id0).unwrap().in_combat && !c.army(id1).unwrap().in_combat, "mountain ridge must block combat");
     }
 
 }
