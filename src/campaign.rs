@@ -152,6 +152,13 @@ pub const MUSTER_RADIUS_KM: f32 = 120.0;
 
 pub const SUPPLIED_LEVEL: f32 = 0.25;
 pub const STRAINED_LEVEL: f32 = 0.08;
+/// Max distance (km) inland from navigable water an army can draw over-the-beach naval supply.
+pub const BEACHHEAD_COAST_KM: f32 = 180.0;
+/// Max distance (km) from a beachhead's offshore water a fleet directly affects its supply.
+pub const BEACHHEAD_FLEET_COVER_KM: f32 = 380.0;
+/// Cap for over-the-beach naval supply (keeps a covered beachhead supplied in combat
+/// while remaining below full port/territory supply).
+pub const BEACHHEAD_SUPPLY_CAP: f32 = 0.42;
 
 pub const ARMY_ENGAGE_KM: f32 = 130.0;
 pub const FLEET_ENGAGE_KM: f32 = 175.0;
@@ -1117,6 +1124,10 @@ pub struct Army {
     /// `(lat, lon, is_sea)`
     pub waypoints: Vec<(f32, f32, bool)>,
     pub supply: SupplyStatus,
+    /// `true` when this land army is currently sustained over a beach by friendly sea
+    /// control rather than territory-backed land supply (cannot reinforce until a port is held).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sea_supplied: bool,
     pub in_combat: bool,
     pub landing_penalty_days: f32,
     /// Remaining sim-days struggling across an unbridged river (`0` = clear ground).
@@ -10760,6 +10771,7 @@ impl Campaign {
         self.armies.push(Army {
             target_men_k: detach_target,
             supply: a.supply,
+            sea_supplied: a.sea_supplied,
             landing_penalty_days: a.landing_penalty_days,
             fording_days: a.fording_days,
             fording_rank: a.fording_rank,
@@ -12600,7 +12612,7 @@ impl Campaign {
         }
         self.move_units(world, snapshot, dt);
         self.move_scouts(world, dt);
-        self.update_supply(snapshot, dt);
+        self.update_supply(world, snapshot, dt);
         let pulse_now = day_before.floor() != self.sim_days.floor();
         self.resolve_combat(world, snapshot, dt, pulse_now);
         self.update_entrenchment(dt);
@@ -13053,17 +13065,23 @@ impl Campaign {
         local.min(ring_max * 1.15) * anchor_cap
     }
 
-    fn update_supply(&mut self, snap: &FieldSnapshot, dt: f32) {
+    fn update_supply(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, dt: f32) {
         let n = self.polities.len().min(MAX_POLITIES);
         let mut friend_mask = [0u64; MAX_POLITIES];
+        let mut war_mask = [0u64; MAX_POLITIES];
         for a in 0..n {
             let mut fm = 0u64;
+            let mut wm = 0u64;
             for b in 0..n {
                 if self.is_friendly(a, b) {
                     fm |= 1u64 << b;
                 }
+                if self.are_at_war(a, b) {
+                    wm |= 1u64 << b;
+                }
             }
             friend_mask[a] = fm;
+            war_mask[a] = wm;
         }
 
         // Bucket cities, operational ports, and depots by owner into flat slices so
@@ -13096,8 +13114,8 @@ impl Campaign {
         let depot_off = make_offsets(&depot_cnt);
 
         let mut city_u = vec![Vec3::ZERO; city_off[n]];
-        // (water_u, city_lat, city_lon, has_drydock)
-        let mut port_u: Vec<(Vec3, f32, f32, bool)> = vec![(Vec3::ZERO, 0.0, 0.0, false); port_off[n]];
+        // (water_u, city_lat, city_lon, has_drydock, blockade, sea_component)
+        let mut port_u: Vec<(Vec3, f32, f32, bool, f32, u32)> = vec![(Vec3::ZERO, 0.0, 0.0, false, 0.0, 0); port_off[n]];
         let mut depot_u = vec![Vec3::ZERO; depot_off[n]];
         let mut cw = city_off;
         let mut pw = port_off;
@@ -13112,11 +13130,15 @@ impl Campaign {
             cw[o] += 1;
             if !c.is_under_construction() {
                 if let Some(h) = &c.harbour {
+                    let (wx, wy) = world.latlon_to_px(h.water_lat, h.water_lon);
+                    let scomp = world.sea_component(wx, wy, self.era);
                     port_u[pw[o]] = (
                         latlon_to_unit(h.water_lat, h.water_lon),
                         c.lat,
                         c.lon,
                         c.has_building(CityBuilding::Drydock),
+                        h.blockade.clamp(0.0, 1.0),
+                        scomp,
                     );
                     pw[o] += 1;
                 }
@@ -13129,6 +13151,7 @@ impl Campaign {
 
         let cos_220 = (220.0 / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_1500 = (1500.0 / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_fleet_cover = (BEACHHEAD_FLEET_COVER_KM / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_depot = (DEPOT_REINFORCE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_refit = (FLEET_REFIT_KM / crate::continuum::EARTH_RADIUS_KM).cos();
 
@@ -13142,11 +13165,11 @@ impl Campaign {
             }
             sum
         };
-        let friendly_sea = |fmask: u64, la: f32, lo: f32| -> f32 {
+        let sea_for_mask = |mask: u64, la: f32, lo: f32| -> f32 {
             let s = snap.sample_sea(la, lo);
             let mut sum = 0.0f32;
             for (p, v) in s.iter() {
-                if p < n && (fmask & (1u64 << p)) != 0 {
+                if p < n && (mask & (1u64 << p)) != 0 {
                     sum += v;
                 }
             }
@@ -13159,7 +13182,7 @@ impl Campaign {
             while m != 0 {
                 let p = m.trailing_zeros() as usize;
                 m &= m - 1;
-                for &(wu, _, _, _) in &port_u[port_off[p]..port_off[p + 1]] {
+                for &(wu, ..) in &port_u[port_off[p]..port_off[p + 1]] {
                     let dot = pos_u.dot(wu);
                     if dot >= max_dot {
                         max_dot = dot;
@@ -13184,13 +13207,68 @@ impl Campaign {
         }
 
         let mut dead = [0.0f32; MAX_POLITIES];
+
+        // Update fleets first so disembarked coastal armies see each squadron's
+        // current supply state when checking offshore beachhead cover.
+        let mut fleet_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
+        // (owner, unit_vec, strength_0_1, is_supplied_or_strained, sea_component)
+        let mut fleet_cover_list: Vec<(usize, Vec3, f32, bool, u32)> = Vec::with_capacity(self.fleets.len());
+        for (k, f) in self.fleets.iter_mut().enumerate() {
+            let o = f.owner.min(n.saturating_sub(1));
+            let fmask = if n > 0 { friend_mask[o] } else { 0 };
+            let fu = latlon_to_unit(f.lat, f.lon);
+            let level = sea_for_mask(fmask, f.lat, f.lon) + port_reach(fmask, fu);
+            f.supply = SupplyStatus::from_level(level);
+            let paid = f.owner < n && treasury[f.owner] > 0.0;
+            let lost = match f.supply {
+                SupplyStatus::Supplied(_) => {
+                    if paid && !f.in_combat && f.strength < 100.0 && f.owner < n {
+                        let mut best_dot = cos_refit;
+                        let mut best_dock: Option<(f32, f32, bool)> = None;
+                        for &(wu, cl, co, drydock, ..) in &port_u[port_off[f.owner]..port_off[f.owner + 1]] {
+                            let dot = fu.dot(wu);
+                            if dot >= best_dot {
+                                best_dot = dot;
+                                best_dock = Some((cl, co, drydock));
+                            }
+                        }
+                        if let Some((pl, po, drydock)) = best_dock {
+                            let refit_rate = if drydock { 1.2 * 1.60 } else { 1.2 };
+                            fleet_drafts.push((k, f.owner, pl, po, (refit_rate * dt).min(100.0 - f.strength)));
+                        }
+                    }
+                    0.0
+                }
+                SupplyStatus::Strained(_) => 0.2 * dt,
+                SupplyStatus::CutOff => 1.5 * dt,
+            };
+            let lost = lost.min(f.strength.max(0.0));
+            f.strength -= lost;
+            if f.owner < n {
+                dead[f.owner] += FLEET_CREW_K * lost / 100.0;
+            }
+            if f.owner < n && f.strength > 5.0 {
+                let (fx, fy) = world.latlon_to_px(f.lat, f.lon);
+                let fcomp = world.sea_component(fx, fy, self.era);
+                fleet_cover_list.push((
+                    f.owner,
+                    fu,
+                    (f.strength / 100.0).clamp(0.0, 1.0),
+                    !matches!(f.supply, SupplyStatus::CutOff),
+                    fcomp,
+                ));
+            }
+        }
+
         let mut army_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
         for (k, a) in self.armies.iter_mut().enumerate() {
             let o = a.owner.min(n.saturating_sub(1));
             let fmask = if n > 0 { friend_mask[o] } else { 0 };
+            let wmask = if n > 0 { war_mask[o] } else { 0 };
+            let eff = if a.owner < n { effects[a.owner] } else { PolityTechEffects::ancient_base() };
             let au = latlon_to_unit(a.lat, a.lon);
-            let level = if a.embarked {
-                friendly_sea(fmask, a.lat, a.lon).max(port_reach(fmask, au))
+            let (level, sea_supplied) = if a.embarked {
+                (sea_for_mask(fmask, a.lat, a.lon).max(port_reach(fmask, au)), false)
             } else {
                 let local = friendly_land(fmask, a.lat, a.lon);
                 let mut max_dot = -2.0f32;
@@ -13223,7 +13301,7 @@ impl Campaign {
                         }
                     }
                 }
-                if close {
+                let land_level = if close {
                     local
                 } else if max_dot < -1.5 {
                     0.0
@@ -13244,16 +13322,106 @@ impl Campaign {
                         let anchor_cap = (1.0 - ((d_anchor - 450.0) / 550.0).clamp(0.0, 1.0)).max(0.0);
                         local.min(ring_max * 1.15) * anchor_cap
                     }
+                };
+
+                // Over-the-beach naval supply: when land supply is weak, a coastal army
+                // can draw supply from friendly sea control backed by an operational
+                // friendly/allied port in the same ocean within era sea reach.
+                let mut naval_level = 0.0f32;
+                if land_level < BEACHHEAD_SUPPLY_CAP && a.owner < n {
+                    // Quick check that we or an ally own at least one operational port.
+                    let mut has_port = false;
+                    let mut pm = fmask;
+                    while pm != 0 {
+                        let p = pm.trailing_zeros() as usize;
+                        pm &= pm - 1;
+                        if port_off[p + 1] > port_off[p] {
+                            has_port = true;
+                            break;
+                        }
+                    }
+                    if has_port {
+                        if let Some((wl, wo)) = world.nearest_water_near(a.lat, a.lon, self.era, 5) {
+                            let d_coast = great_circle_km(a.lat, a.lon, wl, wo);
+                            if d_coast < BEACHHEAD_COAST_KM {
+                                let coast_factor =
+                                    (1.0 - ((d_coast - 80.0) / (BEACHHEAD_COAST_KM - 80.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                                let wu = latlon_to_unit(wl, wo);
+                                let (wx, wy) = world.latlon_to_px(wl, wo);
+                                let beach_comp = world.sea_component(wx, wy, self.era);
+                                let max_reach = eff.shipping_max_km.max(1200.0);
+                                let reach_start = 0.75 * max_reach;
+                                let reach_end = 1.25 * max_reach;
+                                let mut port_factor = 0.0f32;
+                                let mut pm = fmask;
+                                while pm != 0 {
+                                    let p = pm.trailing_zeros() as usize;
+                                    pm &= pm - 1;
+                                    for &(pwu, _, _, _, blockade, pcomp) in &port_u[port_off[p]..port_off[p + 1]] {
+                                        if beach_comp != 0 && pcomp != beach_comp {
+                                            continue;
+                                        }
+                                        let d_port = wu.dot(pwu).clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                                        if d_port < reach_end {
+                                            let dist_f = 1.0 - ((d_port - reach_start) / (reach_end - reach_start)).clamp(0.0, 1.0);
+                                            let cand = (dist_f * (1.0 - 0.75 * blockade)).clamp(0.0, 1.0);
+                                            port_factor = port_factor.max(cand);
+                                        }
+                                    }
+                                }
+                                if port_factor > 0.0 {
+                                    let f_sea = sea_for_mask(fmask, wl, wo);
+                                    let h_sea = sea_for_mask(wmask, wl, wo);
+                                    let mut friendly_fleet_str = 0.0f32;
+                                    let mut hostile_fleet_str = 0.0f32;
+                                    for &(fo, fu, fstr, fsup, fcomp) in &fleet_cover_list {
+                                        if beach_comp != 0 && fcomp != 0 && fcomp != beach_comp {
+                                            continue;
+                                        }
+                                        let dot = wu.dot(fu);
+                                        if dot < cos_fleet_cover {
+                                            continue;
+                                        }
+                                        let d_fl = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                                        let prox = (1.0 - ((d_fl - 180.0) / (BEACHHEAD_FLEET_COVER_KM - 180.0)).clamp(0.0, 1.0))
+                                            .clamp(0.0, 1.0);
+                                        let bit = 1u64 << fo;
+                                        if (fmask & bit) != 0 && fsup {
+                                            friendly_fleet_str += fstr * prox;
+                                        } else if (wmask & bit) != 0 {
+                                            hostile_fleet_str += fstr * prox;
+                                        }
+                                    }
+                                    let sea_presence = f_sea.min(1.0);
+                                    let contested_denom = (f_sea + h_sea).max(0.25);
+                                    let field_control = (f_sea / contested_denom).clamp(0.0, 1.0);
+                                    let net_fleet = friendly_fleet_str - 1.5 * hostile_fleet_str;
+                                    let fleet_term = if net_fleet >= 0.0 {
+                                        // Direct offshore fleet cover reinforces sea influence (e.g. against
+                                        // an enemy port's passive harbour aura), gated on actual sea influence
+                                        // reaching the beach so fleets behind peninsulas cannot project through land.
+                                        0.45 * net_fleet * (f_sea / 0.25).clamp(0.0, 1.0)
+                                    } else {
+                                        0.65 * net_fleet
+                                    };
+                                    let control = (field_control * sea_presence.sqrt() + fleet_term).clamp(0.0, 1.0);
+                                    naval_level = (BEACHHEAD_SUPPLY_CAP * port_factor * coast_factor * control).min(BEACHHEAD_SUPPLY_CAP);
+                                }
+                            }
+                        }
+                    }
                 }
+                let best = land_level.max(naval_level);
+                (best, naval_level > land_level && naval_level >= STRAINED_LEVEL)
             };
             a.supply = SupplyStatus::from_level(level);
+            a.sea_supplied = sea_supplied;
             a.reinforce_k_per_day = 0.0;
             let paid = a.owner < n && treasury[a.owner] > 0.0;
-            let eff = if a.owner < n { effects[a.owner] } else { PolityTechEffects::ancient_base() };
             let lost = match a.supply {
                 SupplyStatus::Supplied(_) => {
                     let cap = a.target_men_k.clamp(ARMY_DISSOLVE_K, MAX_CORPS_MEN_K);
-                    if paid && !a.in_combat && !a.embarked && !a.is_mustering() && a.men_k < cap {
+                    if paid && !a.in_combat && !a.embarked && !a.sea_supplied && !a.is_mustering() && a.men_k < cap {
                         let mut near_depot = false;
                         let mut m = fmask;
                         'depots: while m != 0 {
@@ -13282,43 +13450,6 @@ impl Campaign {
             }
             if !paid {
                 a.men_k -= 0.005 * a.men_k * dt;
-            }
-        }
-
-        let mut fleet_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
-        for (k, f) in self.fleets.iter_mut().enumerate() {
-            let o = f.owner.min(n.saturating_sub(1));
-            let fmask = if n > 0 { friend_mask[o] } else { 0 };
-            let fu = latlon_to_unit(f.lat, f.lon);
-            let level = friendly_sea(fmask, f.lat, f.lon) + port_reach(fmask, fu);
-            f.supply = SupplyStatus::from_level(level);
-            let paid = f.owner < n && treasury[f.owner] > 0.0;
-            let lost = match f.supply {
-                SupplyStatus::Supplied(_) => {
-                    if paid && !f.in_combat && f.strength < 100.0 && f.owner < n {
-                        let mut best_dot = cos_refit;
-                        let mut best_dock: Option<(f32, f32, bool)> = None;
-                        for &(wu, cl, co, drydock) in &port_u[port_off[f.owner]..port_off[f.owner + 1]] {
-                            let dot = fu.dot(wu);
-                            if dot >= best_dot {
-                                best_dot = dot;
-                                best_dock = Some((cl, co, drydock));
-                            }
-                        }
-                        if let Some((pl, po, drydock)) = best_dock {
-                            let refit_rate = if drydock { 1.2 * 1.60 } else { 1.2 };
-                            fleet_drafts.push((k, f.owner, pl, po, (refit_rate * dt).min(100.0 - f.strength)));
-                        }
-                    }
-                    0.0
-                }
-                SupplyStatus::Strained(_) => 0.2 * dt,
-                SupplyStatus::CutOff => 1.5 * dt,
-            };
-            let lost = lost.min(f.strength.max(0.0));
-            f.strength -= lost;
-            if f.owner < n {
-                dead[f.owner] += FLEET_CREW_K * lost / 100.0;
             }
         }
 
@@ -17021,6 +17152,70 @@ impl Campaign {
             }
         }
 
+        // a2) Cover friendly amphibious invasions and overseas coastal beachheads
+        // so landed armies retain naval supply lines against rival coasts.
+        let at_war = (0..self.polities.len()).any(|o| self.are_at_war(pid, o));
+        if at_war && !idle.is_empty() && used < budget {
+            let max_cover_range = self.polity_effects(pid).shipping_max_km.min(3500.0);
+            let mut beach_targets: Vec<(f32, f32)> = Vec::new();
+            for a in &self.armies {
+                if a.owner != pid || a.is_mustering() || a.is_routing() || a.men_k < 5.0 {
+                    continue;
+                }
+                let target_water = if let Some(&(wl, wo, _)) = a.waypoints.iter().rev().find(|w| w.2) {
+                    Some((wl, wo))
+                } else if a.embarked {
+                    Some((a.lat, a.lon))
+                } else if a.sea_supplied || !matches!(a.supply, SupplyStatus::Supplied(_)) {
+                    let near_friendly_city = self.cities.iter().any(|c| {
+                        !c.is_under_construction()
+                            && self.is_friendly(pid, c.owner)
+                            && great_circle_km(a.lat, a.lon, c.lat, c.lon) <= 400.0
+                    });
+                    if near_friendly_city {
+                        None
+                    } else {
+                        world
+                            .nearest_water_near(a.lat, a.lon, self.era, 5)
+                            .filter(|&(wl, wo)| great_circle_km(a.lat, a.lon, wl, wo) < BEACHHEAD_COAST_KM)
+                    }
+                } else {
+                    None
+                };
+                if let Some((wl, wo)) = target_water {
+                    if !beach_targets.iter().any(|&(bl, bo)| great_circle_km(bl, bo, wl, wo) < 250.0) {
+                        beach_targets.push((wl, wo));
+                    }
+                }
+            }
+            for (wl, wo) in beach_targets {
+                if idle.is_empty() || used >= budget {
+                    break;
+                }
+                let already = self.fleets.iter().any(|f| {
+                    f.owner == pid
+                        && (great_circle_km(f.lat, f.lon, wl, wo) < 300.0
+                            || f.waypoints.last().is_some_and(|&(tl, to)| great_circle_km(tl, to, wl, wo) < 300.0))
+                });
+                if already {
+                    continue;
+                }
+                if let Some(pos) = idle
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(_, fl, fo, _))| great_circle_km(fl, fo, wl, wo) < max_cover_range)
+                    .min_by(|(_, a), (_, b)| great_circle_km(a.1, a.2, wl, wo).total_cmp(&great_circle_km(b.1, b.2, wl, wo)))
+                    .map(|(i, _)| i)
+                {
+                    let (fid, fl, fo, _) = idle[pos];
+                    if great_circle_km(fl, fo, wl, wo) > 60.0 && self.order_fleet(world, fid, wl, wo).is_ok() {
+                        idle.remove(pos);
+                        used += 1;
+                    }
+                }
+            }
+        }
+
         // b) Protect threatened shipping lanes (own and allied).
         let weak_lanes: Vec<((f32, f32), f32)> = self
             .lanes
@@ -20282,7 +20477,7 @@ pub(crate) mod tests {
 
         // 2. Cutting off supply erodes entrenchment instead of digging.
         let empty_snap = FieldSnapshot::new();
-        c.update_supply(&empty_snap, 0.5);
+        c.update_supply(w, &empty_snap, 0.5);
         c.update_entrenchment(2.0);
         assert!(
             c.army(aid).unwrap().entrenchment < 0.92,
@@ -21956,6 +22151,156 @@ pub(crate) mod tests {
         assert!(
             c.cities[milan_idx].siege < before_siege,
             "same-bank defender must contest and decay the siege"
+        );
+    }
+
+    #[test]
+    fn beachhead_naval_supply_requires_sea_control_and_can_be_interdicted() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let fr = c.polities.iter().position(|p| p.name == "France").unwrap();
+        let eg = c.polities.iter().position(|p| p.name == "Egypt").unwrap();
+        let alex = city(&c, "Alexandria");
+        let alex_water = alex.water_pos().expect("Alexandria is a port");
+
+        // Drop a French expeditionary corps on Alexandria (~2,700 km from Marseille, well inside
+        // Napoleonic 3,200 km sea reach, far beyond 1,000 km land supply anchor).
+        c.armies.clear();
+        c.fleets.clear();
+        c.seed_army(w, fr, "Armee d'Orient", (alex.lat, alex.lon));
+        let aid = c.armies[0].id;
+        c.armies[0].men_k = 18.0; // Below target_men_k so we can check beachhead reinforcement.
+
+        // Helper to paint sea influence around Alexandria's offshore waters.
+        let paint_sea = |snap: &mut FieldSnapshot, pid: usize, val: f32| {
+            let (u, v) = crate::continuum::latlon_to_uv(alex_water.0, alex_water.1);
+            let sx = ((u * SNAP_W as f32) as usize).min(SNAP_W - 1);
+            let sy = ((v * SNAP_H as f32) as usize).min(SNAP_H - 1);
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let x = (sx as i32 + dx).rem_euclid(SNAP_W as i32) as usize;
+                    let y = (sy as i32 + dy).clamp(0, SNAP_H as i32 - 1) as usize;
+                    snap.sea[y * SNAP_W + x].set(pid, val);
+                }
+            }
+        };
+
+        // 1. Without sea control or fleet cover, the beachhead is CutOff.
+        let mut snap = fake_snapshot(&c);
+        paint_sea(&mut snap, eg, 0.8);
+        c.update_supply(w, &snap, 0.5);
+        assert_eq!(c.army(aid).unwrap().supply, SupplyStatus::CutOff);
+        assert!(!c.army(aid).unwrap().sea_supplied);
+
+        // 2. With French sea control + an offshore French squadron, the beachhead is Supplied by sea
+        //    even against Egypt's passive harbour aura — and does not reinforce locally over the beach.
+        paint_sea(&mut snap, fr, 0.9);
+        c.seed_fleet(w, fr, "Med Squadron", alex_water);
+        let fr_fid = c.fleets[0].id;
+        c.update_supply(w, &snap, 0.5);
+        let a = c.army(aid).unwrap();
+        assert!(
+            matches!(a.supply, SupplyStatus::Supplied(_)),
+            "Covered coastal beachhead should be Supplied by sea, got {:?}",
+            a.supply
+        );
+        assert!(a.sea_supplied, "Beachhead army should report sea_supplied");
+        assert_eq!(a.reinforce_k_per_day, 0.0, "Open beachhead must not reinforce locally");
+
+        // 3. Driving off the French squadron and parking an enemy fleet offshore cuts off the beachhead.
+        c.fleets.retain(|f| f.id != fr_fid);
+        c.seed_fleet(w, eg, "Alexandrian Fleet", alex_water);
+        c.update_supply(w, &snap, 0.5);
+        assert_eq!(
+            c.army(aid).unwrap().supply,
+            SupplyStatus::CutOff,
+            "Hostile fleet off an uncovered beachhead must interdict supply"
+        );
+
+        // 4. Restore French fleet cover, then remove all French ports: no port tether -> CutOff.
+        c.fleets.clear();
+        c.seed_fleet(w, fr, "Med Squadron", alex_water);
+        for ci in &mut c.cities {
+            if ci.owner == fr {
+                ci.harbour = None;
+            }
+        }
+        c.update_supply(w, &snap, 0.5);
+        assert_eq!(
+            c.army(aid).unwrap().supply,
+            SupplyStatus::CutOff,
+            "Without any friendly port in the same ocean, sea supply must fail"
+        );
+    }
+
+    #[test]
+    fn broken_sea_supplied_island_beachhead_routs_instead_of_surrendering() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let fr = c.polities.iter().position(|p| p.name == "France").unwrap();
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        let portsmouth = city(&c, "Portsmouth");
+        let pm_water = portsmouth.water_pos().expect("Portsmouth is a port");
+
+        // Land a French corps on Britain (an island with no French cities) under French naval cover.
+        c.armies.clear();
+        c.fleets.clear();
+        c.seed_army(w, fr, "Channel Expedition", (portsmouth.lat, portsmouth.lon));
+        let fr_aid = c.armies[0].id;
+        c.seed_army(w, brit, "Home Army", (portsmouth.lat, portsmouth.lon));
+        c.seed_fleet(w, fr, "Channel Cover", pm_water);
+
+        let mut snap = fake_snapshot(&c);
+        let (u, v) = crate::continuum::latlon_to_uv(pm_water.0, pm_water.1);
+        let sx = ((u * SNAP_W as f32) as usize).min(SNAP_W - 1);
+        let sy = ((v * SNAP_H as f32) as usize).min(SNAP_H - 1);
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let x = (sx as i32 + dx).rem_euclid(SNAP_W as i32) as usize;
+                let y = (sy as i32 + dy).clamp(0, SNAP_H as i32 - 1) as usize;
+                snap.sea[y * SNAP_W + x].set(fr, 1.0);
+            }
+        }
+        c.update_supply(w, &snap, 0.25);
+        assert!(matches!(c.army(fr_aid).unwrap().supply, SupplyStatus::Supplied(_)));
+
+        // Push French morale right to the breaking threshold and run a combat tick.
+        c.armies.iter_mut().find(|a| a.id == fr_aid).unwrap().morale = 0.26;
+        c.resolve_combat(w, &snap, 1.0, false);
+        let a = c.army(fr_aid).expect("Sea-supplied beachhead army must rout rather than insta-surrender");
+        assert!(a.is_routing(), "Broken beachhead army should enter routing state");
+    }
+
+    #[test]
+    fn ai_fleet_covers_distant_friendly_beachhead() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let fr = c.polities.iter().position(|p| p.name == "France").unwrap();
+        let alex = city(&c, "Alexandria");
+        let alex_water = alex.water_pos().expect("Alexandria is a port");
+        let marseille = c.port_cities().find(|p| p.owner == fr && p.name == "Marseille").unwrap().clone();
+        let mars_water = marseille.water_pos().unwrap();
+
+        c.armies.clear();
+        c.fleets.clear();
+        // Put a French corps on Alexandria (> 2,500 km from Marseille) with an idle fleet waiting off Marseille.
+        c.seed_army(w, fr, "Alexandria Landing", (alex.lat, alex.lon));
+        c.armies[0].supply = SupplyStatus::CutOff;
+        c.seed_fleet(w, fr, "Toulon Squadron", mars_water);
+        let fid = c.fleets[0].id;
+
+        let snap = fake_snapshot(&c);
+        c.ai_fleet_order(w, &snap, fr, None, 4);
+        let f = c.fleet(fid).unwrap();
+        assert!(!f.waypoints.is_empty(), "Idle AI fleet should sail to cover distant friendly beachhead");
+        let dest = *f.waypoints.last().unwrap();
+        assert!(
+            great_circle_km(dest.0, dest.1, alex_water.0, alex_water.1) < 250.0,
+            "AI fleet destination should be off Alexandria beachhead, got {:.0} km away",
+            great_circle_km(dest.0, dest.1, alex_water.0, alex_water.1)
         );
     }
 

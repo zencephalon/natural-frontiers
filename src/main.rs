@@ -7548,6 +7548,12 @@ impl App {
                          a surrounded army surrenders. Rest in supply to recover.",
                     );
                 }
+                if a.sea_supplied {
+                    chip(ui, "Supplied by sea", SEA).on_hover_text(
+                        "Over-the-beach supply from friendly sea control within port reach. \
+                         Keep rival fleets off the coast, and capture a port to reinforce or push inland.",
+                    );
+                }
                 supply_meter(ui, &a.supply);
                 if !a.embarked && a.entrenchment > 0.01 {
                     let value = format!("+{:.2} defense", c.army_entrench_bonus(a));
@@ -7586,7 +7592,8 @@ impl App {
                 if a.reinforce_k_per_day > 0.0 {
                     tip_row(ui, "Replacements", &format!("{:.2}k a day", a.reinforce_k_per_day), GOOD);
                 } else if a.men_k < cap - 0.05 && matches!(a.supply, SupplyStatus::Supplied(_)) && !a.in_combat && !a.embarked {
-                    tip_row(ui, "Replacements", "no men left nearby", WARN);
+                    let reason = if a.sea_supplied { "capture a port to reinforce" } else { "no men left nearby" };
+                    tip_row(ui, "Replacements", reason, WARN);
                 }
                 let vis_km = c.unit_vision_km(PursuitTarget::Army(id), a.lat, a.lon);
                 tip_row(ui, "Sight", &format!("{vis_km:.0} km"), TEXT_BODY);
@@ -10356,7 +10363,9 @@ fn supply_meter(ui: &mut egui::Ui, s: &SupplyStatus) {
         SupplyStatus::CutOff => "cut off, starving".to_string(),
         _ => format!("{}, {:.0}%", s.label().to_lowercase(), frac * 100.0),
     };
-    labelled_meter(ui, "Supply", &value, frac, col).on_hover_text("Comes from your influence where the unit stands");
+    labelled_meter(ui, "Supply", &value, frac, col).on_hover_text(
+        "Comes from your land influence around friendly cities, or from friendly sea control on a coastal beachhead within port reach",
+    );
 }
 
 /// Small wrapped remark inside a card.

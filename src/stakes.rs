@@ -159,6 +159,7 @@ impl Army {
             embarked: false,
             waypoints: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
+            sea_supplied: false,
             in_combat: false,
             landing_penalty_days: 0.0,
             fording_days: 0.0,
@@ -784,10 +785,19 @@ impl Campaign {
             }
             return;
         }
+        let (ax, ay) = world.latlon_to_px(at.0, at.1);
+        let at_comp = world.land_component(ax, ay, self.era);
         let refuge = self
             .cities
             .iter()
             .filter(|c| !c.is_under_construction() && self.is_friendly(owner, c.owner))
+            .filter(|c| {
+                if at_comp == 0 {
+                    return true;
+                }
+                let (cx, cy) = world.latlon_to_px(c.lat, c.lon);
+                world.land_component(cx, cy, self.era) == at_comp
+            })
             .filter(|c| {
                 !self.armies.iter().any(|x| {
                     !x.embarked && self.are_at_war(owner, x.owner) && great_circle_km(x.lat, x.lon, c.lat, c.lon) < ARMY_ENGAGE_KM
@@ -795,11 +805,57 @@ impl Campaign {
             })
             .map(|c| (c.lat, c.lon, great_circle_km(at.0, at.1, c.lat, c.lon)))
             .min_by(|a, b| a.2.total_cmp(&b.2));
+        let mut routed = false;
         if let Some((la, lo, _)) = refuge {
-            let _ = self.order_army_inner(world, id, la, lo, true, false);
+            routed = self.order_army_inner(world, id, la, lo, true, false).is_ok();
+        }
+        // Overseas beachheads with no friendly city on the same landmass still disengage
+        // away from nearby hostiles along the coast instead of freezing under fire.
+        if !routed {
+            let enemies: Vec<(f32, f32)> = self
+                .armies
+                .iter()
+                .filter(|x| !x.embarked && self.are_at_war(owner, x.owner) && great_circle_km(at.0, at.1, x.lat, x.lon) < 400.0)
+                .map(|x| (x.lat, x.lon))
+                .collect();
+            let mut best: Option<(f32, f32, f32)> = None;
+            for dist_km in [220.0f32, 130.0] {
+                for k in 0..8 {
+                    let b = k as f32 * std::f32::consts::TAU / 8.0;
+                    let (cla, clo) = destination(at.0, at.1, b, dist_km);
+                    if !world.is_land(cla, clo, self.era) {
+                        continue;
+                    }
+                    let (cx, cy) = world.latlon_to_px(cla, clo);
+                    if at_comp != 0 && world.land_component(cx, cy, self.era) != at_comp {
+                        continue;
+                    }
+                    let min_enemy = enemies
+                        .iter()
+                        .map(|&(el, eo)| great_circle_km(cla, clo, el, eo))
+                        .fold(f32::INFINITY, f32::min);
+                    if min_enemy < ARMY_ENGAGE_KM {
+                        continue;
+                    }
+                    let coastal_bonus = world
+                        .nearest_water_near(cla, clo, self.era, 4)
+                        .filter(|&(wl, wo)| great_circle_km(cla, clo, wl, wo) < BEACHHEAD_COAST_KM)
+                        .map_or(0.0, |_| 40.0);
+                    let score = min_enemy.min(600.0) + coastal_bonus;
+                    if best.map_or(true, |b| score > b.2) {
+                        best = Some((cla, clo, score));
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            if let Some((la, lo, _)) = best {
+                routed = self.order_army_inner(world, id, la, lo, true, false).is_ok();
+            }
         }
         if let Some(x) = self.armies.iter_mut().find(|x| x.id == id) {
-            if refuge.is_none() {
+            if !routed {
                 x.waypoints.clear();
             }
             x.routing_days = ROUT_DAYS;
