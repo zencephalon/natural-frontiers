@@ -22,7 +22,7 @@ use crate::campaign::Campaign;
 use crate::continuum::Era;
 use crate::gpu_sim::FieldSnapshot;
 use crate::paths;
-use crate::tutorial::GuidedTutorial;
+use crate::tutorial::{GuidedTutorial, TacticsDrillState};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -73,6 +73,9 @@ pub struct SaveState {
     /// Progress of the 10-stage interactive Tutorial scenario, if active.
     #[serde(default)]
     pub guided_tutorial: Option<GuidedTutorial>,
+    /// Progress of a standalone Warfighting Tactics drill, if active.
+    #[serde(default)]
+    pub tactics_drill: Option<TacticsDrillState>,
     pub campaign: Campaign,
 }
 
@@ -855,6 +858,7 @@ mod tests {
             last_substeps: 3,
             player_slots: Vec::new(),
             guided_tutorial: None,
+            tactics_drill: None,
             campaign: c,
         }
     }

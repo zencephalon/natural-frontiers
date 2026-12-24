@@ -113,6 +113,8 @@ pub struct Settings {
     pub sfx_muted: bool,
     /// Whether the player has completed or dismissed the first-campaign field guide.
     pub tutorial_completed: bool,
+    /// Bitmask of completed Warfighting Tactics drills (`TacticsDrill::bit`).
+    pub completed_drills: u32,
     /// Periodic rolling autosave cadence in simulated days (`0` = off).
     pub autosave_days: u32,
     /// Write an autosave when quitting or leaving an active campaign.
@@ -153,6 +155,7 @@ impl Default for Settings {
             sfx_volume: 0.75,
             sfx_muted: false,
             tutorial_completed: false,
+            completed_drills: 0,
             autosave_days: 60,
             autosave_on_exit: true,
             session_telemetry: false,

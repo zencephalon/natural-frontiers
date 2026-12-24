@@ -57,7 +57,9 @@ use natural_frontiers::sfx::{SfxCue, SfxPlayer};
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
 use natural_frontiers::tutorial::{
-    BeaconTarget, GuidedEvent, GuidedTutorial, GuidedUnit, Spotlight, TutorialEvent, TutorialState, GUIDED_STAGES,
+    BeaconTarget, DrillBeacon, GuidedEvent, GuidedTutorial, GuidedUnit, Spotlight, TacticsDrill,
+    TacticsDrillState, TacticsEvent, TutorialEvent, TutorialLesson, TutorialState, GUIDED_STAGES,
+    TACTICS_DRILLS,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -509,6 +511,7 @@ struct StartMenuState {
     scenarios: Vec<ScenarioInfo>,
     scenario_idx: usize,
     nation_idx: usize,
+    tutorial_lesson: TutorialLesson,
     observer: bool,
     era: Era,
     difficulty: Difficulty,
@@ -522,6 +525,7 @@ impl StartMenuState {
             scenarios: scenarios(),
             scenario_idx: 0,
             nation_idx: 0,
+            tutorial_lesson: TutorialLesson::Fundamentals,
             observer: false,
             era,
             difficulty: Difficulty::Standard,
@@ -532,6 +536,16 @@ impl StartMenuState {
 
     fn current_scenario(&self) -> &ScenarioInfo {
         &self.scenarios[self.scenario_idx.min(self.scenarios.len().saturating_sub(1))]
+    }
+
+    /// Scenario metadata for the currently selected scenario or Tutorial sub-lesson.
+    fn active_scenario_info(&self) -> ScenarioInfo {
+        let sc = self.current_scenario();
+        if sc.is_tutorial && self.tutorial_lesson != TutorialLesson::Fundamentals {
+            natural_frontiers::campaign::scenario_info(self.tutorial_lesson.theater_id())
+        } else {
+            sc.clone()
+        }
     }
 
     fn current_nation(&self) -> Option<&NationPreview> {
@@ -766,6 +780,8 @@ struct App {
     tutorial: TutorialState,
     /// Full 10-stage interactive curriculum for the dedicated `"Tutorial"` scenario.
     guided_tutorial: GuidedTutorial,
+    /// Standalone Warfighting Tactics drill tracker (selected from the Tutorial sub-picker).
+    tactics_drill: TacticsDrillState,
     /// Previous frame's active dock tool (used by the Tutorial to detect returning to Command mode).
     prev_tool: Tool,
     /// Persistent user settings (`<user_data_dir>/saves/settings.json`).
@@ -1105,6 +1121,7 @@ impl App {
             sfx_prev_pulses: 0,
             tutorial,
             guided_tutorial: GuidedTutorial::inactive(),
+            tactics_drill: TacticsDrillState::inactive(),
             prev_tool: Tool::Command,
             settings,
             applied_ui_font_scale,
@@ -1141,10 +1158,20 @@ impl App {
                 app.era = era;
                 app.start_menu.era = era;
             }
+            let env_drill = std::env::var("NF_TUTORIAL_DRILL")
+                .ok()
+                .and_then(|v| TacticsDrill::from_slug_or_num(&v));
             let env_theater = std::env::var("NF_THEATER")
                 .ok()
                 .and_then(|v| THEATERS.into_iter().find(|t| t.eq_ignore_ascii_case(&v)));
-            if let Some(t) = env_theater {
+            if let Some(d) = env_drill {
+                if let Some(idx) = app.start_menu.scenarios.iter().position(|s| s.is_tutorial) {
+                    app.start_menu.scenario_idx = idx;
+                }
+                app.start_menu.tutorial_lesson = TutorialLesson::Tactics(d);
+                app.start_menu.era = Era::Napoleonic;
+                app.theater = d.theater_id().to_string();
+            } else if let Some(t) = env_theater {
                 if let Some(idx) = app.start_menu.scenarios.iter().position(|s| s.id == t) {
                     app.start_menu.scenario_idx = idx;
                 }
@@ -1170,6 +1197,7 @@ impl App {
                 || (!force_start_screen
                     && (app.autoshot.is_some()
                         || app.auto_report.is_some()
+                        || env_drill.is_some()
                         || env_theater.is_some()
                         || env_nation.is_some()
                         || env_observer
@@ -1192,8 +1220,9 @@ impl App {
                 }
             } else {
                 app.screen = Screen::Start;
-                let s_id = app.start_menu.current_scenario().id;
-                let s_cam = app.start_menu.current_scenario().camera;
+                let s_info = app.start_menu.active_scenario_info();
+                let s_id = s_info.id;
+                let s_cam = s_info.camera;
                 app.campaign = Campaign::new_for_player(&app.world, app.start_menu.era, s_id, app.start_menu.nation_idx);
                 if env_nation.is_some() {
                     if let Some(n) = app.start_menu.current_nation() {
@@ -1411,6 +1440,7 @@ impl App {
                 _ => Vec::new(),
             },
             guided_tutorial: self.campaign.is_tutorial().then(|| self.guided_tutorial.clone()),
+            tactics_drill: self.campaign.is_tactics_drill().then(|| self.tactics_drill.clone()),
             campaign: self.campaign.clone(),
         }
     }
@@ -1910,8 +1940,11 @@ impl App {
         }
     }
 
-    /// Resolve the current guided objective's globe beacon `(lat_rad, lon_rad, cam_dist, label)`.
+    /// Resolve the current guided objective's (or active Tactics Drill's) globe beacon `(lat_rad, lon_rad, cam_dist, label)`.
     fn guided_beacon_coords(&self) -> Option<(f32, f32, f32, String)> {
+        if self.tactics_drill.active {
+            return self.drill_beacon_coords();
+        }
         let target = self.guided_tutorial.active_beacon()?;
         let me = self.player();
         let c = &self.campaign;
@@ -2066,6 +2099,7 @@ impl App {
 
         let mut do_prev = false;
         let mut do_next = false;
+        let mut do_try_drills = false;
         let mut do_exit = false;
         let mut jump_to: Option<usize> = None;
         let mut toggle_collapse = false;
@@ -2290,6 +2324,14 @@ impl App {
                             if ui.add(tinted_button(next_lbl, tint)).clicked() {
                                 do_next = true;
                             }
+                            if self.guided_tutorial.is_last()
+                                && ui
+                                    .add(option_button(iconed(icon::SWORD, "Tactics drills"), false))
+                                    .on_hover_text("Continue to standalone Warfighting Tactics drills (flanking, rivers, sieges, landings, defense)")
+                                    .clicked()
+                            {
+                                do_try_drills = true;
+                            }
                         });
                     });
                 });
@@ -2346,11 +2388,487 @@ impl App {
                     self.focus_on_with_dist(la, lo, dist);
                 }
             }
+        } else if do_try_drills {
+            self.play_sfx(SfxCue::TreatySeal);
+            self.settings.tutorial_completed = true;
+            self.persist_settings();
+            self.start_campaign_as(TacticsDrill::FlankAndPocket.theater_id(), 0);
         } else if do_exit {
             self.play_sfx(SfxCue::UiClick);
             self.guided_tutorial.dismiss();
             self.campaign.set_tutorial_peace_guard(false);
             self.set_toast("Tutorial guide closed — full AI diplomacy is now active. Restart anytime from Settings.", true);
+        }
+    }
+
+    fn record_drill_event(&mut self, ev: TacticsEvent) {
+        if !self.tactics_drill.active {
+            return;
+        }
+        let was_done = self.tactics_drill.all_done();
+        if self.tactics_drill.record(ev) {
+            if !was_done && self.tactics_drill.all_done() {
+                let d = self.tactics_drill.drill;
+                self.settings.completed_drills |= d.bit();
+                self.persist_settings();
+                self.play_sfx(SfxCue::TreatySeal);
+                self.set_toast(
+                    format!("Drill complete: {}! Advance to the next drill or replay anytime.", d.spec().title),
+                    true,
+                );
+            } else {
+                self.play_sfx(SfxCue::UiClick);
+            }
+        }
+    }
+
+    /// Sync active Warfighting Tactics drill milestones directly from real campaign state.
+    fn sync_tactics_drill_from_state(&mut self) {
+        if !self.tactics_drill.active {
+            return;
+        }
+        let me = self.player();
+        let enemy = usize::from(me == 0);
+        let drill = self.tactics_drill.drill;
+        let mut events: Vec<TacticsEvent> = Vec::new();
+        {
+            let c = &self.campaign;
+            let enemy_dead = c.polities.get(enemy).is_some_and(|p| !p.alive);
+            let enemy_armies: Vec<&Army> = c.armies.iter().filter(|a| a.owner == enemy).collect();
+            let enemy_broke = enemy_dead
+                || enemy_armies.is_empty()
+                || enemy_armies.iter().any(|a| a.is_routing())
+                || c.polities.get(enemy).is_some_and(|p| p.stats.armies_lost > 0);
+            let owns_city = |name: &str| c.cities.iter().any(|ci| ci.owner == me && ci.name == name);
+
+            match drill {
+                TacticsDrill::FlankAndPocket => {
+                    if enemy_armies.iter().any(|a| a.in_combat && a.flanked) {
+                        events.push(TacticsEvent::FlankedEnemy);
+                    }
+                    if enemy_broke {
+                        events.push(TacticsEvent::BrokeEnemy);
+                    }
+                    if owns_city("Lodz") || enemy_dead {
+                        events.push(TacticsEvent::CapturedObjective);
+                    }
+                }
+                TacticsDrill::RiverCrossing => {
+                    if let Some(stutt) = c.cities.iter().find(|ci| ci.name == "Stuttgart") {
+                        let crossed = c.armies.iter().any(|a| {
+                            a.owner == me
+                                && !a.embarked
+                                && !a.is_fording()
+                                && !a.is_routing()
+                                && great_circle_km(a.lat, a.lon, stutt.lat, stutt.lon) < 260.0
+                                && !self.world.has_river_crossing_at_least((a.lat, a.lon), (stutt.lat, stutt.lon), 1)
+                        });
+                        if crossed || owns_city("Stuttgart") {
+                            events.push(TacticsEvent::CrossedRiverSafely);
+                        }
+                    }
+                    if enemy_broke {
+                        events.push(TacticsEvent::BrokeEnemy);
+                    }
+                    if owns_city("Stuttgart") || enemy_dead {
+                        events.push(TacticsEvent::CapturedObjective);
+                    }
+                }
+                TacticsDrill::FortressSiege => {
+                    if enemy_broke || owns_city("Milan") {
+                        events.push(TacticsEvent::DefeatedReliefForce);
+                    }
+                    if let Some(milan) = c.cities.iter().find(|ci| ci.name == "Milan") {
+                        if (milan.siege_by == Some(me) && milan.siege > 0.0) || milan.owner == me {
+                            events.push(TacticsEvent::BesiegedFortress);
+                        }
+                        if milan.owner == me {
+                            let garrisoned = milan.unrest < 0.05
+                                || c.armies.iter().any(|a| {
+                                    a.owner == me
+                                        && !a.embarked
+                                        && !a.is_routing()
+                                        && great_circle_km(a.lat, a.lon, milan.lat, milan.lon) <= 115.0
+                                });
+                            if garrisoned {
+                                events.push(TacticsEvent::GarrisonedCapture);
+                            }
+                        }
+                    }
+                }
+                TacticsDrill::AmphibiousAssault => {
+                    let took_port = owns_city("Plymouth") || owns_city("Portsmouth") || enemy_dead;
+                    let enemy_fleets: Vec<_> = c.fleets.iter().filter(|f| f.owner == enemy).collect();
+                    if enemy_fleets.is_empty()
+                        || enemy_fleets.iter().all(|f| f.strength < 40.0)
+                        || c.polities.get(enemy).is_some_and(|p| p.stats.fleets_lost > 0)
+                        || took_port
+                    {
+                        events.push(TacticsEvent::WonSeaControl);
+                    }
+                    if c.armies.iter().any(|a| a.owner == me && !a.embarked && a.sea_supplied) || took_port {
+                        events.push(TacticsEvent::EstablishedBeachhead);
+                    }
+                    if took_port {
+                        events.push(TacticsEvent::CapturedPort);
+                    }
+                }
+                TacticsDrill::DefensiveLine => {
+                    if enemy_armies
+                        .iter()
+                        .any(|a| c.target_visible(PursuitTarget::Army(a.id)))
+                    {
+                        events.push(TacticsEvent::SpottedEnemyAdvance);
+                    }
+                    if c.armies
+                        .iter()
+                        .any(|a| a.owner == me && !a.embarked && a.posture == UnitPosture::Hold && a.entrenchment >= 0.50)
+                        || enemy_broke
+                    {
+                        events.push(TacticsEvent::DugInDefensiveLine);
+                    }
+                    if owns_city("Zaragoza") && enemy_broke {
+                        events.push(TacticsEvent::RepelledInvasion);
+                    }
+                }
+            }
+        }
+        for ev in events {
+            self.record_drill_event(ev);
+        }
+    }
+
+    fn drill_beacon_coords(&self) -> Option<(f32, f32, f32, String)> {
+        let target = self.tactics_drill.active_beacon()?;
+        let me = self.player();
+        let enemy = usize::from(me == 0);
+        let c = &self.campaign;
+        match target {
+            DrillBeacon::Coords {
+                lat_deg,
+                lon_deg,
+                dist,
+                label,
+            } => Some((lat_deg.to_radians(), lon_deg.to_radians(), dist, label.to_string())),
+            DrillBeacon::EnemyArmy => c
+                .armies
+                .iter()
+                .find(|a| a.owner == enemy && c.target_visible(PursuitTarget::Army(a.id)))
+                .map(|a| (a.lat, a.lon, 1.48, a.name.clone()))
+                .or_else(|| {
+                    c.cities
+                        .iter()
+                        .find(|ci| ci.owner == enemy)
+                        .map(|ci| (ci.lat, ci.lon, 1.52, format!("Enemy approach ({})", ci.name)))
+                }),
+            DrillBeacon::EnemyFleet => c
+                .fleets
+                .iter()
+                .find(|f| f.owner == enemy && c.target_visible(PursuitTarget::Fleet(f.id)))
+                .map(|f| (f.lat, f.lon, 1.48, f.name.clone())),
+            DrillBeacon::EnemyCity(name) => c
+                .cities
+                .iter()
+                .find(|ci| ci.name == name)
+                .map(|ci| (ci.lat, ci.lon, 1.48, ci.name.clone())),
+            DrillBeacon::OwnCity(name) => c
+                .cities
+                .iter()
+                .find(|ci| ci.owner == me && ci.name == name)
+                .map(|ci| (ci.lat, ci.lon, 1.48, format!("{} (Bridge)", ci.name))),
+            DrillBeacon::OwnScout => c
+                .scouts
+                .iter()
+                .find(|sc| sc.owner == me)
+                .map(|sc| (sc.lat, sc.lon, 1.50, sc.name.clone())),
+            DrillBeacon::OwnArmy => c
+                .armies
+                .iter()
+                .find(|a| a.owner == me)
+                .map(|a| (a.lat, a.lon, 1.48, a.name.clone())),
+        }
+    }
+
+    /// Docked top-left briefing & live tactical checklist for standalone Warfighting Tactics drills.
+    fn tactics_drill_panel(&mut self, ctx: &egui::Context) {
+        if !self.tactics_drill.active
+            || self.is_observer()
+            || self.campaign.awaiting_capital
+            || self.hud.summary.open
+            || self.pending_leave.is_some()
+        {
+            return;
+        }
+        self.sync_tactics_drill_from_state();
+        let Some(sp) = self.tactics_drill.spec() else { return };
+
+        let s = self.settings.ui_font_scale.clamp(0.85, 1.45);
+        let screen = ctx.screen_rect();
+        let top_off = self.top_bar_h() + 10.0;
+        let (done_n, total_n) = self.tactics_drill.counts();
+        let all_done = self.tactics_drill.all_done();
+        let modal_open = self.hud.ledger_open || self.hud.tech_open || self.hud.treaty_draft.is_some();
+
+        if modal_open {
+            let next_text = sp
+                .objectives
+                .iter()
+                .enumerate()
+                .find(|(i, _)| !self.tactics_drill.objective_done(*i))
+                .map(|(_, o)| o.label)
+                .unwrap_or("Drill complete — close this window to advance!");
+            let edge = if all_done { GOOD } else { BRASS };
+            egui::Area::new(egui::Id::new("tactics_drill_modal_strip"))
+                .order(egui::Order::Tooltip)
+                .anchor(Align2::CENTER_TOP, [0.0, self.top_bar_h() + 6.0])
+                .show(ctx, |ui| {
+                    card_frame(CARD_BG, edge, egui::Margin::symmetric(12.0, 5.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(iconed(
+                                    icon::SWORD,
+                                    &format!("Drill {}/{} ({done_n}/{total_n})", sp.drill.index() + 1, TacticsDrill::ALL.len()),
+                                ))
+                                .small()
+                                .bold()
+                                .color(if all_done { GOOD } else { BRASS_BRIGHT }),
+                            );
+                            ui.label(RichText::new("·").small().color(TEXT_DIM));
+                            ui.label(
+                                RichText::new(next_text)
+                                    .small()
+                                    .color(if all_done { GOOD } else { TEXT_HEAD }),
+                            );
+                        });
+                    });
+                });
+            return;
+        }
+
+        let mut switch_drill: Option<TacticsDrill> = None;
+        let mut do_restart = false;
+        let mut do_next = false;
+        let mut do_exit = false;
+        let mut toggle_collapse = false;
+        let mut focus_beacon = false;
+        let beacon = self.drill_beacon_coords();
+
+        let area = egui::Area::new(egui::Id::new("tactics_drill_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::LEFT_TOP, [14.0, top_off])
+            .show(ctx, |ui| {
+                let edge = if all_done { GOOD } else { BRASS };
+                if self.tactics_drill.collapsed {
+                    card_frame(CARD_BG, edge, egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(iconed(
+                                    icon::SWORD,
+                                    &format!(
+                                        "Drill {}/{} · {} ({done_n}/{total_n})",
+                                        sp.drill.index() + 1,
+                                        TacticsDrill::ALL.len(),
+                                        sp.short_title
+                                    ),
+                                ))
+                                .small()
+                                .bold()
+                                .color(if all_done { GOOD } else { BRASS_BRIGHT }),
+                            );
+                            if icon_button(ui, icon::CARET_DOWN, "Expand tactics drill card").clicked() {
+                                toggle_collapse = true;
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                let max_w = (336.0 * s).min(screen.width() * 0.36).clamp(270.0, 410.0);
+                card_frame(CARD_BG, edge, egui::Margin::symmetric(13.0, 10.0)).show(ui, |ui| {
+                    ui.set_width(max_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(iconed(
+                                icon::SWORD,
+                                &format!("TACTICS DRILL  ·  {} / {}", sp.drill.index() + 1, TacticsDrill::ALL.len()),
+                            ))
+                            .small()
+                            .bold()
+                            .color(if all_done { GOOD } else { BRASS }),
+                        );
+                        if all_done {
+                            ui.label(RichText::new(iconed(icon::CHECK_CIRCLE, "Complete")).small().bold().color(GOOD));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, icon::MINUS, "Minimize drill card").clicked() {
+                                toggle_collapse = true;
+                            }
+                            if ui
+                                .add(egui::Button::new(RichText::new("Exit").small().color(TEXT_DIM)).frame(false))
+                                .on_hover_text("Hide this drill card and command freely")
+                                .clicked()
+                            {
+                                do_exit = true;
+                            }
+                        });
+                    });
+
+                    // Compact 1..5 drill switcher pills.
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let gap = 4.0;
+                        let n = TacticsDrill::ALL.len();
+                        let pw = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(24.0);
+                        let ph = 16.0 * s;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for d in TacticsDrill::ALL {
+                            let is_cur = d == sp.drill;
+                            let is_done = (self.settings.completed_drills & d.bit()) != 0 || (is_cur && all_done);
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::click());
+                            let (bg, border, fg) = if is_cur {
+                                (if all_done { with_alpha(GOOD, 55) } else { BRASS_WASH }, if all_done { GOOD } else { BRASS_BRIGHT }, TEXT_HEAD)
+                            } else if is_done {
+                                (with_alpha(GOOD, 35), with_alpha(GOOD, 140), GOOD)
+                            } else if resp.hovered() {
+                                (PILL_HOVER, BRASS_DIM, TEXT_BODY)
+                            } else {
+                                (PILL_BG, EDGE_DIM, TEXT_DIM)
+                            };
+                            ui.painter().rect(r, 3.0, bg, Stroke::new(1.0_f32, border));
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                d.spec().tag,
+                                font_bold(9.5 * s),
+                                fg,
+                            );
+                            if resp
+                                .on_hover_text(format!("Drill {}: {} — {}", d.index() + 1, d.spec().title, d.spec().summary))
+                                .clicked()
+                                && !is_cur
+                            {
+                                switch_drill = Some(d);
+                            }
+                        }
+                    });
+
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(sp.title).font(font_display(16.5 * s)).color(TEXT_HEAD));
+
+                    let max_body_h = if self.selection != Selection::None {
+                        (screen.height() * 0.30).clamp(110.0, 260.0)
+                    } else {
+                        (screen.height() * 0.48).clamp(150.0, 390.0)
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_source("tactics_drill_body")
+                        .max_height(max_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(sp.briefing).color(TEXT_BODY));
+                            ui.add_space(6.0);
+                            well_frame(egui::Margin::symmetric(9.0, 7.0)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let mut first_open = true;
+                                for (i, obj) in sp.objectives.iter().enumerate() {
+                                    let done = self.tactics_drill.objective_done(i);
+                                    let is_next = !done && first_open;
+                                    if !done {
+                                        first_open = false;
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        let (glyph, col) = if done {
+                                            (icon::CHECK_CIRCLE, GOOD)
+                                        } else if is_next {
+                                            (icon::CARET_RIGHT, BRASS_BRIGHT)
+                                        } else {
+                                            (icon::CARET_RIGHT, TEXT_DIM)
+                                        };
+                                        ui.label(RichText::new(glyph).font(font_icon(12.5 * s)).color(col));
+                                        let txt = RichText::new(obj.label).small().color(if done {
+                                            with_alpha(GOOD, 210)
+                                        } else if is_next {
+                                            TEXT_HEAD
+                                        } else {
+                                            TEXT_DIM
+                                        });
+                                        ui.label(if is_next { txt.strong() } else { txt });
+                                    });
+                                }
+                            });
+                            ui.add_space(5.0);
+                            ui.label(RichText::new(sp.tip).small().color(TEXT_DIM));
+                        });
+
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(option_button(iconed(icon::ARROW_COUNTER_CLOCKWISE, "Restart"), false))
+                            .on_hover_text("Reset this drill to its starting positions")
+                            .clicked()
+                        {
+                            do_restart = true;
+                        }
+                        if let Some((_, _, _, ref blabel)) = beacon {
+                            if ui
+                                .add(option_button(iconed(icon::CROSSHAIR, "Show"), false))
+                                .on_hover_text(format!("Focus camera on {blabel}"))
+                                .clicked()
+                            {
+                                focus_beacon = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let has_next = sp.drill.next().is_some();
+                            let next_lbl = if has_next {
+                                "Next drill"
+                            } else if all_done {
+                                "Back to menu"
+                            } else {
+                                "Finish"
+                            };
+                            let tint = if all_done { GOOD } else { BRASS };
+                            if ui.add(tinted_button(next_lbl, tint)).clicked() {
+                                do_next = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        self.hud.tutorial_bottom = area.response.rect.bottom() + 8.0;
+        self.hud.tutorial_right = area.response.rect.right();
+
+        if toggle_collapse {
+            self.play_sfx(SfxCue::UiTab);
+            self.tactics_drill.collapsed = !self.tactics_drill.collapsed;
+        }
+        if focus_beacon {
+            if let Some((la, lo, dist, _)) = beacon {
+                self.play_sfx(SfxCue::UiClick);
+                self.focus_on_with_dist(la, lo, dist);
+            }
+        }
+        if let Some(d) = switch_drill {
+            self.play_sfx(SfxCue::UiTab);
+            self.start_campaign_as(d.theater_id(), 0);
+        } else if do_restart {
+            self.play_sfx(SfxCue::UiClick);
+            let tid = self.tactics_drill.drill.theater_id();
+            self.start_campaign_as(tid, 0);
+        } else if do_next {
+            self.play_sfx(SfxCue::UiClick);
+            if let Some(next_d) = self.tactics_drill.drill.next() {
+                self.start_campaign_as(next_d.theater_id(), 0);
+            } else {
+                self.open_start_screen();
+            }
+        } else if do_exit {
+            self.play_sfx(SfxCue::UiClick);
+            self.tactics_drill.dismiss();
+            self.set_toast("Drill card closed. Restart anytime from Settings.", true);
         }
     }
 
@@ -2455,9 +2973,15 @@ impl App {
         self.hud.summary.reset_for_campaign(&self.theater);
         if self.campaign.is_tutorial() && !self.is_observer() {
             self.guided_tutorial = state.guided_tutorial.unwrap_or_else(GuidedTutorial::start_new);
+            self.tactics_drill = TacticsDrillState::inactive();
+            self.tutorial.dismiss();
+        } else if let Some(d) = self.campaign.tactics_drill().filter(|_| !self.is_observer()) {
+            self.guided_tutorial = GuidedTutorial::inactive();
+            self.tactics_drill = state.tactics_drill.unwrap_or_else(|| TacticsDrillState::start(d));
             self.tutorial.dismiss();
         } else {
             self.guided_tutorial = GuidedTutorial::inactive();
+            self.tactics_drill = TacticsDrillState::inactive();
         }
         let seeded = snap.is_some();
         self.snapshot = snap.clone().unwrap_or_default();
@@ -3164,6 +3688,7 @@ impl App {
         self.theater = theater.to_string();
         self.campaign = Campaign::new_observer(&self.world, self.era, theater);
         self.guided_tutorial = GuidedTutorial::inactive();
+        self.tactics_drill = TacticsDrillState::inactive();
         self.player_idx = 0;
         self.speed = 2.0;
         self.paused = self.campaign.awaiting_capital;
@@ -3252,12 +3777,20 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         let is_tut = theater == TUTORIAL_THEATER && !self.is_mp();
-        if is_tut && std::env::var("NF_ERA").is_err() {
+        let drill = TacticsDrill::from_theater(theater).filter(|_| !self.is_mp());
+        let is_any_tut = is_tut || drill.is_some();
+        if is_any_tut && std::env::var("NF_ERA").is_err() {
             self.era = Era::Napoleonic;
             self.start_menu.era = Era::Napoleonic;
         }
-        self.campaign = Campaign::new_for_player(&self.world, self.era, theater, if is_tut { 0 } else { player_idx });
-        self.campaign.difficulty = if is_tut { Difficulty::Relaxed } else { self.start_menu.difficulty };
+        self.campaign = Campaign::new_for_player(&self.world, self.era, theater, if is_any_tut { 0 } else { player_idx });
+        self.campaign.difficulty = if is_tut {
+            Difficulty::Relaxed
+        } else if drill.is_some() {
+            Difficulty::Standard
+        } else {
+            self.start_menu.difficulty
+        };
         self.player_idx = self.campaign.player_id();
         self.paused = true;
         self.prev_paused = true;
@@ -3277,7 +3810,7 @@ impl App {
         self.sources_dirty = true;
         self.ribbons_dirty = true;
         let me = self.player();
-        if is_tut {
+        if is_any_tut {
             let cam = natural_frontiers::campaign::scenario_info(theater).camera;
             self.camera.lat = cam.0.to_radians().clamp(-1.48, 1.48);
             self.camera.lon = cam.1.to_radians();
@@ -3296,6 +3829,8 @@ impl App {
             self.set_toast("Click any land on the globe to found your capital.", true);
         } else if is_tut {
             self.set_toast("Welcome to the Interactive Tutorial! Follow the guide on the left at your own pace.", true);
+        } else if let Some(d) = drill {
+            self.set_toast(format!("Drill: {} — press Space when ready to command.", d.spec().title), true);
         } else {
             let nation = self.campaign.player().map_or("your realm", |p| p.name.as_str());
             self.set_toast(format!("Leading {nation} in {theater}. Press Space to begin."), true);
@@ -3307,9 +3842,15 @@ impl App {
         let force_tut = std::env::var("NF_TUTORIAL").is_ok_and(|v| !v.is_empty() && v != "0");
         if is_tut {
             self.guided_tutorial = GuidedTutorial::start_new();
+            self.tactics_drill = TacticsDrillState::inactive();
+            self.tutorial = TutorialState::for_new_campaign(true);
+        } else if let Some(d) = drill {
+            self.guided_tutorial = GuidedTutorial::inactive();
+            self.tactics_drill = TacticsDrillState::start(d);
             self.tutorial = TutorialState::for_new_campaign(true);
         } else {
             self.guided_tutorial = GuidedTutorial::inactive();
+            self.tactics_drill = TacticsDrillState::inactive();
             self.tutorial = TutorialState::for_new_campaign(
                 !force_tut && (self.settings.tutorial_completed || platform::is_automated_run() || self.is_mp()),
             );
@@ -3334,11 +3875,30 @@ impl App {
         self.start_menu.era = self.era;
         self.start_menu.observer = self.campaign.is_observer();
         self.start_menu.load_open = false;
-        if let Some(idx) = self.start_menu.scenarios.iter().position(|s| s.id == self.theater) {
+        if let Some(d) = TacticsDrill::from_theater(&self.theater) {
+            if let Some(idx) = self.start_menu.scenarios.iter().position(|s| s.is_tutorial) {
+                self.start_menu.scenario_idx = idx;
+                self.start_menu.tutorial_lesson = TutorialLesson::Tactics(d);
+            }
+        } else if let Some(idx) = self.start_menu.scenarios.iter().position(|s| s.id == self.theater) {
             self.start_menu.scenario_idx = idx;
+            if self.start_menu.scenarios[idx].is_tutorial {
+                self.start_menu.tutorial_lesson = TutorialLesson::Fundamentals;
+            }
         }
-        let max_n = self.start_menu.current_scenario().nations.len();
+        let max_n = self.start_menu.active_scenario_info().nations.len();
         self.start_menu.nation_idx = if max_n == 0 { 0 } else { self.player_idx.min(max_n - 1) };
+        self.rebuild_start_preview(true);
+    }
+
+    fn select_tutorial_lesson(&mut self, lesson: TutorialLesson) {
+        if self.start_menu.tutorial_lesson == lesson {
+            return;
+        }
+        self.start_menu.tutorial_lesson = lesson;
+        self.start_menu.nation_idx = 0;
+        self.start_menu.era = Era::Napoleonic;
+        self.start_menu.observer = false;
         self.rebuild_start_preview(true);
     }
 
@@ -3380,7 +3940,7 @@ impl App {
     }
 
     fn rebuild_start_preview(&mut self, focus_overview: bool) {
-        let info = self.start_menu.current_scenario().clone();
+        let info = self.start_menu.active_scenario_info();
         let era = self.start_menu.era;
         self.era = era;
         self.campaign = Campaign::new_for_player(&self.world, era, info.id, self.start_menu.nation_idx);
@@ -3394,12 +3954,13 @@ impl App {
     }
 
     fn begin_selected_campaign(&mut self) {
-        let info = self.start_menu.current_scenario().clone();
+        let info = self.start_menu.active_scenario_info();
+        let is_tut = self.start_menu.current_scenario().is_tutorial;
         self.era = self.start_menu.era;
-        if self.start_menu.observer {
+        if self.start_menu.observer && !is_tut {
             self.start_observer_campaign(info.id);
         } else {
-            let pidx = if info.is_custom { 0 } else { self.start_menu.nation_idx };
+            let pidx = if info.is_custom || is_tut { 0 } else { self.start_menu.nation_idx };
             self.start_campaign_as(info.id, pidx);
         }
     }
@@ -7482,6 +8043,11 @@ impl App {
                              Cross at a friendly city or over a Stone Highway / Railway to avoid exposure.",
                         );
                     }
+                    if a.in_combat && a.flanked {
+                        chip(ui, "Flanked", BAD).on_hover_text(
+                            "Attacked from widely separated angles (≥100°): +25% damage taken and +35% morale shock.",
+                        );
+                    }
                     if a.in_combat && a.combat_river_rank > 0 && !a.is_fording() && !a.is_routing() {
                         let bonus = natural_frontiers::continuum::river_defense_bonus(a.combat_river_rank)
                             * if a.vel_km_per_day <= 1.0 { 1.0 } else { 0.5 };
@@ -10431,8 +10997,8 @@ impl App {
 
     /// Hit-test a nation on the Start Screen globe preview (capitals first, then territory wash, then nearby cities).
     fn pick_start_nation_on_globe(&self, screen_pos: Pos2, latlon: Option<(f32, f32)>, rect: Rect) -> Option<usize> {
-        let scen = self.start_menu.current_scenario();
-        if scen.is_custom || scen.nations.is_empty() {
+        let scen = self.start_menu.active_scenario_info();
+        if scen.is_custom || scen.nations.is_empty() || self.start_menu.current_scenario().is_tutorial {
             return None;
         }
         // 1. Capital marker screen-space pick.
@@ -10541,6 +11107,7 @@ impl App {
         let _s = bench::scope("ui: panels");
         if panels && !self.hud.summary.open {
             self.guided_tutorial_panel(ctx);
+            self.tactics_drill_panel(ctx);
             self.supremacy_banner(ctx);
             self.outliner_panel(ctx);
             self.inspector_card(ctx);

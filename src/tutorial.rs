@@ -1,4 +1,4 @@
-//! Onboarding guides:
+//! Onboarding guides & tactical training:
 //!
 //! 1. [`TutorialState`]: lightweight non-blocking 5-step Field Guide shown on a
 //!    player's first regular campaign (and replayable from Settings).
@@ -6,6 +6,9 @@
 //!    `"Tutorial"` scenario (3-power Western Europe map), covering every action
 //!    and simulation mechanic in Natural Frontiers with live objective tracking,
 //!    camera beacons, UI spotlight cues, and save/load persistence.
+//! 3. [`TacticsDrillState`]: standalone pre-staged warfighting drills (flanking,
+//!    river crossings, fortress sieges, amphibious landings, defensive lines)
+//!    selectable under the Start Screen's Tutorial tile.
 
 use serde::{Deserialize, Serialize};
 
@@ -788,6 +791,426 @@ impl GuidedTutorial {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 3. Standalone Warfighting Tactics Drills (Tutorial Sub-Picker)
+// ---------------------------------------------------------------------------
+
+/// High-level course grouping inside the Start Screen's Tutorial tile.
+/// Designed so additional training tracks can be added cleanly over time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TutorialTopic {
+    Fundamentals,
+    WarfightingTactics,
+}
+
+/// Selectable entry inside the Tutorial tile's sub-picker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TutorialLesson {
+    #[default]
+    Fundamentals,
+    Tactics(TacticsDrill),
+}
+
+impl TutorialLesson {
+    pub const fn topic(self) -> TutorialTopic {
+        match self {
+            Self::Fundamentals => TutorialTopic::Fundamentals,
+            Self::Tactics(_) => TutorialTopic::WarfightingTactics,
+        }
+    }
+
+    pub const fn theater_id(self) -> &'static str {
+        match self {
+            Self::Fundamentals => crate::campaign::TUTORIAL_THEATER,
+            Self::Tactics(d) => d.theater_id(),
+        }
+    }
+}
+
+/// Standalone pre-staged warfighting drills focusing on core combat mechanics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TacticsDrill {
+    #[default]
+    FlankAndPocket = 0,
+    RiverCrossing = 1,
+    FortressSiege = 2,
+    AmphibiousAssault = 3,
+    DefensiveLine = 4,
+}
+
+impl TacticsDrill {
+    pub const ALL: [Self; 5] = [
+        Self::FlankAndPocket,
+        Self::RiverCrossing,
+        Self::FortressSiege,
+        Self::AmphibiousAssault,
+        Self::DefensiveLine,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+
+    pub const fn theater_id(self) -> &'static str {
+        TACTICS_DRILLS[self as usize].theater_id
+    }
+
+    pub fn from_theater(theater: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.theater_id() == theater)
+    }
+
+    pub fn from_slug_or_num(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        if let Ok(n) = low.parse::<usize>() {
+            return (1..=Self::ALL.len()).contains(&n).then(|| Self::ALL[n - 1]);
+        }
+        match low.as_str() {
+            "flank" | "flanking" | "pocket" => Some(Self::FlankAndPocket),
+            "river" | "rivers" | "crossing" => Some(Self::RiverCrossing),
+            "siege" | "sieges" | "fortress" => Some(Self::FortressSiege),
+            "amphib" | "amphibious" | "landing" | "beach" => Some(Self::AmphibiousAssault),
+            "defense" | "defensive" | "ambush" | "line" => Some(Self::DefensiveLine),
+            _ => Self::from_theater(s.trim()),
+        }
+    }
+
+    pub const fn spec(self) -> &'static TacticsDrillSpec {
+        &TACTICS_DRILLS[self as usize]
+    }
+
+    pub const fn next(self) -> Option<Self> {
+        let i = self as usize + 1;
+        if i < Self::ALL.len() {
+            Some(Self::ALL[i])
+        } else {
+            None
+        }
+    }
+
+    pub const fn prev(self) -> Option<Self> {
+        let i = self as usize;
+        if i > 0 {
+            Some(Self::ALL[i - 1])
+        } else {
+            None
+        }
+    }
+}
+
+/// Live-verified tactical milestones tracked during a [`TacticsDrill`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TacticsEvent {
+    FlankedEnemy = 0,
+    BrokeEnemy = 1,
+    CapturedObjective = 2,
+    CrossedRiverSafely = 3,
+    DefeatedReliefForce = 4,
+    BesiegedFortress = 5,
+    GarrisonedCapture = 6,
+    WonSeaControl = 7,
+    EstablishedBeachhead = 8,
+    CapturedPort = 9,
+    SpottedEnemyAdvance = 10,
+    DugInDefensiveLine = 11,
+    RepelledInvasion = 12,
+}
+
+impl TacticsEvent {
+    #[inline]
+    pub const fn bit(self) -> u64 {
+        1u64 << (self as u8)
+    }
+}
+
+/// Where to place the golden compass beacon for a tactics drill objective.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrillBeacon {
+    Coords {
+        lat_deg: f32,
+        lon_deg: f32,
+        dist: f32,
+        label: &'static str,
+    },
+    EnemyArmy,
+    EnemyFleet,
+    EnemyCity(&'static str),
+    OwnCity(&'static str),
+    OwnScout,
+    OwnArmy,
+}
+
+/// One live-checked objective inside a [`TacticsDrill`].
+#[derive(Clone, Copy, Debug)]
+pub struct DrillObjectiveSpec {
+    pub event: TacticsEvent,
+    pub label: &'static str,
+    pub beacon: Option<DrillBeacon>,
+}
+
+/// Static specification for one standalone Warfighting Tactics drill.
+#[derive(Clone, Copy, Debug)]
+pub struct TacticsDrillSpec {
+    pub drill: TacticsDrill,
+    pub theater_id: &'static str,
+    pub title: &'static str,
+    pub short_title: &'static str,
+    pub tag: &'static str,
+    pub summary: &'static str,
+    pub briefing: &'static str,
+    pub tip: &'static str,
+    pub objectives: &'static [DrillObjectiveSpec],
+    pub default_beacon: Option<DrillBeacon>,
+}
+
+pub const TACTICS_DRILLS: [TacticsDrillSpec; 5] = [
+    // 1. Flank & Pocket
+    TacticsDrillSpec {
+        drill: TacticsDrill::FlankAndPocket,
+        theater_id: "Drill: Flank & Pocket",
+        title: "Flank & Pocket",
+        short_title: "Flank & Pocket",
+        tag: "Flanking",
+        summary: "Pin a dug-in enemy corps on open plains, swing a second corps wide to flank, and shatter their morale.",
+        briefing: "An entrenched enemy corps blocks the road to Lodz. Attacking head-on grinds both armies down—instead, pin their front with one corps and swing your second corps wide (≥100° apart) to trigger Flanking (+25% damage, +35% morale shock).",
+        tip: "When morale drops below 25%, a supplied army routs for 8 days (1.4× losses, 0.3× fire—right-click them to pursue!). If you cut off their friendly fluid before they break, they surrender outright.",
+        objectives: &[
+            DrillObjectiveSpec {
+                event: TacticsEvent::FlankedEnemy,
+                label: "Engage the enemy corps from two widely separated angles (≥100°) to flank them",
+                beacon: Some(DrillBeacon::EnemyArmy),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::BrokeEnemy,
+                label: "Break the enemy corps into a rout or force their surrender",
+                beacon: Some(DrillBeacon::EnemyArmy),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::CapturedObjective,
+                label: "Capture Lodz to complete the drill",
+                beacon: Some(DrillBeacon::EnemyCity("Lodz")),
+            },
+        ],
+        default_beacon: Some(DrillBeacon::EnemyArmy),
+    },
+    // 2. River Crossing
+    TacticsDrillSpec {
+        drill: TacticsDrill::RiverCrossing,
+        theater_id: "Drill: River Crossing",
+        title: "River Crossing",
+        short_title: "River Crossing",
+        tag: "Rivers",
+        summary: "Outmaneuver a dug-in river defense without getting caught fording under fire.",
+        briefing: "An entrenched Austrian corps guards the far bank of the Rhine. Forcing an unbridged crossing under fire cuts speed to 30%, wipes trenches, and inflicts 1.5× damage taken and 0.65× fire—plus you cannot besiege a city from the opposite bank.",
+        tip: "Friendly cities (within 35 km) and roads bridge rivers with zero fording penalty. Cross via your bridged flank at Basel or an unopposed bend, establish on the east bank, then roll up their line and take Stuttgart.",
+        objectives: &[
+            DrillObjectiveSpec {
+                event: TacticsEvent::CrossedRiverSafely,
+                label: "Get a corps onto the east bank of the Rhine without fording under fire",
+                beacon: Some(DrillBeacon::OwnCity("Basel")),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::BrokeEnemy,
+                label: "Rout or destroy the Austrian corps defending the Rhine",
+                beacon: Some(DrillBeacon::EnemyArmy),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::CapturedObjective,
+                label: "Besiege and capture Stuttgart from the east bank",
+                beacon: Some(DrillBeacon::EnemyCity("Stuttgart")),
+            },
+        ],
+        default_beacon: Some(DrillBeacon::OwnCity("Basel")),
+    },
+    // 3. Fortress Siege
+    TacticsDrillSpec {
+        drill: TacticsDrill::FortressSiege,
+        theater_id: "Drill: Fortress Siege",
+        title: "Fortress Siege & Relief",
+        short_title: "Fortress Siege",
+        tag: "Sieges",
+        summary: "Clear a field relief army, besiege a fortified stronghold from the right river bank, and quell unrest.",
+        briefing: "Fortified Milan holds the north bank of the Po with a Fortress (2× siege time and heavy garrison attrition), while an Austrian relief corps stands ready to lift any siege. Armies south of the Po cannot besiege Milan at all.",
+        tip: "Defeat or screen the relief army first so it cannot stall your siege timer. Push your fluid above the defender's to triple siege speed (3×), and keep a garrison within 115 km after capture so restless Milan does not revolt after 30 days.",
+        objectives: &[
+            DrillObjectiveSpec {
+                event: TacticsEvent::DefeatedReliefForce,
+                label: "Engage and break or destroy the Austrian relief army east of Milan",
+                beacon: Some(DrillBeacon::EnemyArmy),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::BesiegedFortress,
+                label: "Begin an uncontested siege of fortified Milan from the north bank of the Po",
+                beacon: Some(DrillBeacon::EnemyCity("Milan")),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::GarrisonedCapture,
+                label: "Capture Milan and hold a friendly corps nearby to garrison occupation unrest",
+                beacon: Some(DrillBeacon::EnemyCity("Milan")),
+            },
+        ],
+        default_beacon: Some(DrillBeacon::EnemyCity("Milan")),
+    },
+    // 4. Amphibious Assault
+    TacticsDrillSpec {
+        drill: TacticsDrill::AmphibiousAssault,
+        theater_id: "Drill: Amphibious Assault",
+        title: "Amphibious Assault",
+        short_title: "Amphibious Assault",
+        tag: "Landings",
+        summary: "Clear the sea lane, land on an unopposed beach under fleet cover, and seize a port for reinforcements.",
+        briefing: "Britain's Channel Patrol hunts unescorted troop convoys, and their Home Army is dug in around Portsmouth. Storming directly onto a defended beach leaves troops Exposed (1.45× damage taken, 0.65× fire, heavy morale shock).",
+        tip: "Send your fleets to clear the Channel first, then right-click an unopposed stretch of British coast to land safely. Keep a fleet offshore (within 380 km) for over-the-beach sea supply, and seize Portsmouth or Plymouth to unlock reinforcements.",
+        objectives: &[
+            DrillObjectiveSpec {
+                event: TacticsEvent::WonSeaControl,
+                label: "Drive off or sink Britain's Channel Patrol with your fleets",
+                beacon: Some(DrillBeacon::EnemyFleet),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::EstablishedBeachhead,
+                label: "Land an army in Britain sustained by offshore fleet cover (Supplied by sea)",
+                beacon: Some(DrillBeacon::Coords {
+                    lat_deg: 50.65,
+                    lon_deg: -3.40,
+                    dist: 1.45,
+                    label: "Unopposed beach (Devon)",
+                }),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::CapturedPort,
+                label: "Capture Plymouth or Portsmouth to secure a permanent supply port",
+                beacon: Some(DrillBeacon::EnemyCity("Plymouth")),
+            },
+        ],
+        default_beacon: Some(DrillBeacon::EnemyFleet),
+    },
+    // 5. Defensive Line
+    TacticsDrillSpec {
+        drill: TacticsDrill::DefensiveLine,
+        theater_id: "Drill: Defensive Line",
+        title: "Defensive Line & Ambush",
+        short_title: "Defensive Line",
+        tag: "Defense",
+        summary: "Use scouts, high ground, Hold posture, and trenches to break an outnumbered enemy offensive.",
+        briefing: "A stronger French invasion is marching south toward Zaragoza through Military Fog. Do not rush out to meet them on open ground—use your Scout to spot their approach, hold rugged high ground in Hold posture [P] so trenches dig in, and spring your reserve on their flank.",
+        tip: "Stationary supplied corps dig trenches over 15 days; marching wipes them to zero. High ground boosts both defense (+25% above 1,000 m plus ruggedness) and scout sightlines—let the attacker bleed against your line, then counter-flank.",
+        objectives: &[
+            DrillObjectiveSpec {
+                event: TacticsEvent::SpottedEnemyAdvance,
+                label: "Send your Scout forward to spot the advancing French column through the fog",
+                beacon: Some(DrillBeacon::OwnScout),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::DugInDefensiveLine,
+                label: "Hold ground in Hold posture [P] until a corps digs in (≥50% trenches)",
+                beacon: Some(DrillBeacon::OwnArmy),
+            },
+            DrillObjectiveSpec {
+                event: TacticsEvent::RepelledInvasion,
+                label: "Break or destroy the invading French spearhead while holding Zaragoza",
+                beacon: Some(DrillBeacon::EnemyArmy),
+            },
+        ],
+        default_beacon: Some(DrillBeacon::OwnScout),
+    },
+];
+
+/// Serializable live progress for an active [`TacticsDrill`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TacticsDrillState {
+    pub active: bool,
+    pub drill: TacticsDrill,
+    #[serde(default)]
+    pub done_mask: u16,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub achieved_events: u64,
+}
+
+impl TacticsDrillState {
+    pub fn start(drill: TacticsDrill) -> Self {
+        Self {
+            active: true,
+            drill,
+            done_mask: 0,
+            collapsed: false,
+            completed: false,
+            achieved_events: 0,
+        }
+    }
+
+    pub fn inactive() -> Self {
+        Self::default()
+    }
+
+    pub fn spec(&self) -> Option<&'static TacticsDrillSpec> {
+        self.active.then(|| self.drill.spec())
+    }
+
+    pub fn objective_done(&self, idx: usize) -> bool {
+        (self.done_mask & (1u16 << idx)) != 0
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let Some(sp) = self.spec() else { return (0, 0) };
+        let total = sp.objectives.len();
+        let done = (0..total).filter(|&i| self.objective_done(i)).count();
+        (done, total)
+    }
+
+    pub fn all_done(&self) -> bool {
+        let (done, total) = self.counts();
+        total > 0 && done >= total
+    }
+
+    pub fn active_beacon(&self) -> Option<DrillBeacon> {
+        let sp = self.spec()?;
+        sp.objectives
+            .iter()
+            .enumerate()
+            .find(|(i, _)| !self.objective_done(*i))
+            .map(|(_, obj)| obj.beacon.or(sp.default_beacon))
+            .flatten()
+    }
+
+    /// Record a live tactical milestone. Returns `true` when an objective newly flips on.
+    pub fn record(&mut self, ev: TacticsEvent) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.achieved_events |= ev.bit();
+        let Some(sp) = self.spec() else { return false };
+        let prev = self.done_mask;
+        for (i, obj) in sp.objectives.iter().enumerate() {
+            if (self.achieved_events & obj.event.bit()) != 0 {
+                self.done_mask |= 1u16 << i;
+            }
+        }
+        let changed = self.done_mask != prev;
+        if self.all_done() {
+            self.completed = true;
+        }
+        changed
+    }
+
+    pub fn restart(&mut self) {
+        *self = Self::start(self.drill);
+    }
+
+    pub fn dismiss(&mut self) {
+        self.active = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,5 +1341,40 @@ mod tests {
         let json = serde_json::to_string(&g).unwrap();
         let back: GuidedTutorial = serde_json::from_str(&json).unwrap();
         assert_eq!(g, back);
+    }
+
+    #[test]
+    fn tactics_drill_catalog_state_and_serde() {
+        assert_eq!(TacticsDrill::ALL.len(), 5);
+        for (i, d) in TacticsDrill::ALL.iter().enumerate() {
+            assert_eq!(d.index(), i);
+            assert_eq!(TacticsDrill::from_theater(d.theater_id()), Some(*d));
+            assert!(!d.spec().objectives.is_empty());
+        }
+        assert_eq!(TacticsDrill::from_slug_or_num("1"), Some(TacticsDrill::FlankAndPocket));
+        assert_eq!(TacticsDrill::from_slug_or_num("amphib"), Some(TacticsDrill::AmphibiousAssault));
+        assert_eq!(TacticsDrill::from_slug_or_num("defense"), Some(TacticsDrill::DefensiveLine));
+        assert_eq!(TacticsDrill::FlankAndPocket.prev(), None);
+        assert_eq!(TacticsDrill::FlankAndPocket.next(), Some(TacticsDrill::RiverCrossing));
+        assert_eq!(TacticsDrill::DefensiveLine.next(), None);
+
+        let mut st = TacticsDrillState::start(TacticsDrill::AmphibiousAssault);
+        assert!(st.active);
+        assert_eq!(st.counts(), (0, 3));
+        assert_eq!(st.active_beacon(), Some(DrillBeacon::EnemyFleet));
+        assert!(st.record(TacticsEvent::WonSeaControl));
+        assert!(!st.record(TacticsEvent::WonSeaControl));
+        assert!(matches!(st.active_beacon(), Some(DrillBeacon::Coords { .. })));
+        assert!(st.record(TacticsEvent::EstablishedBeachhead));
+        assert_eq!(st.active_beacon(), Some(DrillBeacon::EnemyCity("Plymouth")));
+        assert!(!st.all_done());
+        assert!(st.record(TacticsEvent::CapturedPort));
+        assert!(st.all_done());
+        assert!(st.completed);
+        assert_eq!(st.active_beacon(), None);
+
+        let json = serde_json::to_string(&st).unwrap();
+        let back: TacticsDrillState = serde_json::from_str(&json).unwrap();
+        assert_eq!(st, back);
     }
 }

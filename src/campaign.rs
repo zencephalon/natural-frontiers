@@ -349,6 +349,11 @@ pub const AI_ESCORT_MIN_NET: f32 = 0.45;
 pub const AI_CALM_DAYS: f32 = 30.0;
 
 pub const TUTORIAL_THEATER: &str = "Tutorial";
+pub const DRILL_FLANK_THEATER: &str = "Drill: Flank & Pocket";
+pub const DRILL_RIVER_THEATER: &str = "Drill: River Crossing";
+pub const DRILL_SIEGE_THEATER: &str = "Drill: Fortress Siege";
+pub const DRILL_AMPHIB_THEATER: &str = "Drill: Amphibious Assault";
+pub const DRILL_DEFENSE_THEATER: &str = "Drill: Defensive Line";
 
 pub const THEATERS: [&str; 8] = [
     "Europe & Med",
@@ -459,6 +464,46 @@ pub fn scenario_info(theater: &str) -> ScenarioInfo {
             (45.0, -0.5, 1.72),
             false,
             TUTORIAL,
+        ),
+        DRILL_FLANK_THEATER => (
+            DRILL_FLANK_THEATER,
+            "Warfighting Drill · Flanking",
+            "Pin an entrenched enemy corps on open plains, swing a second corps wide to flank, and shatter their morale.",
+            (52.4, 18.2, 1.50),
+            false,
+            DRILL_FLANK,
+        ),
+        DRILL_RIVER_THEATER => (
+            DRILL_RIVER_THEATER,
+            "Warfighting Drill · Rivers",
+            "Outmaneuver an entrenched Rhine river line using a bridged crossing instead of fording under fire.",
+            (48.6, 8.0, 1.48),
+            false,
+            DRILL_RIVER,
+        ),
+        DRILL_SIEGE_THEATER => (
+            DRILL_SIEGE_THEATER,
+            "Warfighting Drill · Sieges",
+            "Defeat a field relief corps, besiege fortified Milan from the north bank of the Po, and garrison unrest.",
+            (45.3, 9.3, 1.48),
+            false,
+            DRILL_SIEGE,
+        ),
+        DRILL_AMPHIB_THEATER => (
+            DRILL_AMPHIB_THEATER,
+            "Warfighting Drill · Landings",
+            "Win control of the Channel, land on an unopposed beach under fleet cover, and capture a supply port.",
+            (49.8, -1.5, 1.52),
+            false,
+            DRILL_AMPHIB,
+        ),
+        DRILL_DEFENSE_THEATER => (
+            DRILL_DEFENSE_THEATER,
+            "Warfighting Drill · Defense",
+            "Use scouts, high ground, Hold posture, and trenches to break a stronger invading force.",
+            (42.5, -0.5, 1.52),
+            false,
+            DRILL_DEFENSE,
         ),
         _ => (
             "Europe & Med",
@@ -1129,6 +1174,9 @@ pub struct Army {
     #[serde(default, skip_serializing_if = "is_false")]
     pub sea_supplied: bool,
     pub in_combat: bool,
+    /// Engaged by two or more enemy corps from widely separated directions (`>=100 deg`).
+    #[serde(skip)]
+    pub flanked: bool,
     pub landing_penalty_days: f32,
     /// Remaining sim-days struggling across an unbridged river (`0` = clear ground).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -2169,6 +2217,103 @@ const TUTORIAL: &[PolitySeed] = &[
     },
 ];
 
+// Standalone Warfighting Tactics Drills (2-power confined scenarios, opened at War).
+
+const DRILL_FLANK: &[PolitySeed] = &[
+    PolitySeed {
+        name: "Prussia",
+        color: C_BLUE,
+        cities: &[("Berlin", 52.52, 13.40), ("Poznan", 52.41, 16.93)],
+        ports: &[],
+        armies: &[("I Corps", 52.75, 17.50), ("II Corps", 51.90, 17.60)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Poland",
+        color: C_RED,
+        cities: &[("Warsaw", 52.23, 21.01), ("Lodz", 51.76, 19.46)],
+        ports: &[],
+        armies: &[("Vistula Corps", 52.15, 19.85)],
+        fleets: &[],
+    },
+];
+
+const DRILL_RIVER: &[PolitySeed] = &[
+    PolitySeed {
+        name: "France",
+        color: C_BLUE,
+        cities: &[("Strasbourg", 48.57, 7.45), ("Metz", 49.12, 6.18), ("Basel", 47.62, 7.62)],
+        ports: &[],
+        armies: &[("Armée du Rhin", 48.65, 6.25), ("Flank Corps", 47.62, 7.15)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Austria",
+        color: C_GOLD,
+        cities: &[("Stuttgart", 48.78, 9.18), ("Munich", 48.14, 11.58)],
+        ports: &[],
+        armies: &[("Rhine Guard", 48.65, 8.45)],
+        fleets: &[],
+    },
+];
+
+const DRILL_SIEGE: &[PolitySeed] = &[
+    PolitySeed {
+        name: "France",
+        color: C_BLUE,
+        cities: &[("Turin", 45.07, 7.69), ("Genoa", 44.41, 8.93)],
+        ports: &[],
+        armies: &[("Armée d'Italie", 45.40, 7.95), ("Reserve Corps", 45.10, 7.65)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Austria",
+        color: C_GOLD,
+        cities: &[("Milan", 45.46, 9.19), ("Venice", 45.44, 12.32)],
+        ports: &[],
+        armies: &[("Army of Lombardy", 45.55, 10.35)],
+        fleets: &[],
+    },
+];
+
+const DRILL_AMPHIB: &[PolitySeed] = &[
+    PolitySeed {
+        name: "France",
+        color: C_BLUE,
+        cities: &[("Paris", 48.86, 2.35)],
+        ports: &[("Le Havre", 49.49, 0.11), ("Brest", 48.39, -4.49)],
+        armies: &[("Expeditionary Corps", 49.30, -0.15), ("Second Wave", 48.45, -3.50)],
+        fleets: &[("Channel Squadron", 49.68, 0.55), ("Brest Escort", 48.75, -4.75)],
+    },
+    PolitySeed {
+        name: "Britain",
+        color: C_RED,
+        cities: &[("London", 51.51, -0.13)],
+        ports: &[("Portsmouth", 50.80, -1.09), ("Plymouth", 50.37, -4.14)],
+        armies: &[("Home Guard", 50.90, -1.15)],
+        fleets: &[("Channel Patrol", 50.55, -2.05)],
+    },
+];
+
+const DRILL_DEFENSE: &[PolitySeed] = &[
+    PolitySeed {
+        name: "Spain",
+        color: C_ORANGE,
+        cities: &[("Zaragoza", 41.65, -0.89), ("Madrid", 40.42, -3.70)],
+        ports: &[],
+        armies: &[("Pyrenees Line", 42.62, 0.12), ("Ebro Reserve", 41.65, -1.25)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "France",
+        color: C_BLUE,
+        cities: &[("Bordeaux", 44.84, -0.58), ("Tours", 47.39, 0.69)],
+        ports: &[],
+        armies: &[("I Invasion Corps", 47.25, 1.15), ("II Invasion Corps", 47.35, -0.35)],
+        fleets: &[],
+    },
+];
+
 const EUROPE: &[PolitySeed] = &[
     PolitySeed {
         name: "France",
@@ -3193,6 +3338,11 @@ impl Campaign {
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
             TUTORIAL_THEATER => TUTORIAL,
+            DRILL_FLANK_THEATER => DRILL_FLANK,
+            DRILL_RIVER_THEATER => DRILL_RIVER,
+            DRILL_SIEGE_THEATER => DRILL_SIEGE,
+            DRILL_AMPHIB_THEATER => DRILL_AMPHIB,
+            DRILL_DEFENSE_THEATER => DRILL_DEFENSE,
             "Global 64" => {
                 c.awaiting_capital = true;
                 c.push_log(
@@ -3248,6 +3398,8 @@ impl Campaign {
                 Some(chosen),
                 format!("Tutorial: you lead {player} on a 3-power Western Europe map. Follow the stage guide at your own pace."),
             );
+        } else if let Some(drill) = crate::tutorial::TacticsDrill::from_theater(theater) {
+            c.configure_tactics_drill(world, drill, chosen);
         } else {
             let player = &c.polities[chosen].name;
             c.push_log(
@@ -3263,6 +3415,159 @@ impl Campaign {
     /// Whether this campaign is the dedicated interactive Tutorial scenario.
     pub fn is_tutorial(&self) -> bool {
         self.theater == TUTORIAL_THEATER
+    }
+
+    /// Whether this campaign is a standalone Warfighting Tactics drill.
+    pub fn is_tactics_drill(&self) -> bool {
+        crate::tutorial::TacticsDrill::from_theater(&self.theater).is_some()
+    }
+
+    /// Which Warfighting Tactics drill this campaign is running, if any.
+    pub fn tactics_drill(&self) -> Option<crate::tutorial::TacticsDrill> {
+        crate::tutorial::TacticsDrill::from_theater(&self.theater)
+    }
+
+    /// Pre-stage starting war state, entrenchment, forts, scouts, and initial orders
+    /// for a standalone Warfighting Tactics drill. Uses normal regional AI.
+    fn configure_tactics_drill(&mut self, world: &ContinuumWorld, drill: crate::tutorial::TacticsDrill, chosen: usize) {
+        use crate::tutorial::TacticsDrill;
+        if self.polities.len() >= 2 {
+            self.set_relation_state(0, 1, DipState::War, 0.0);
+        }
+        // Keep treasuries focused on the tactical engagement (enough to pay upkeep & refit,
+        // without prompting the AI to wander off building unrelated villages on day 1).
+        if let Some(p) = self.polities.get_mut(0) {
+            p.treasury = 90.0;
+        }
+        if let Some(p) = self.polities.get_mut(1) {
+            p.treasury = 25.0;
+        }
+        match drill {
+            TacticsDrill::FlankAndPocket => {
+                for a in &mut self.armies {
+                    if a.owner == 0 {
+                        a.men_k = 20.0;
+                        a.target_men_k = 20.0;
+                    } else {
+                        a.men_k = 24.0;
+                        a.target_men_k = 24.0;
+                        a.entrenchment = 0.85;
+                        a.posture = UnitPosture::Hold;
+                    }
+                }
+            }
+            TacticsDrill::RiverCrossing => {
+                for a in &mut self.armies {
+                    if a.owner == 0 {
+                        a.men_k = 22.0;
+                        a.target_men_k = 22.0;
+                    } else {
+                        a.men_k = 24.0;
+                        a.target_men_k = 24.0;
+                        a.entrenchment = 0.80;
+                        a.posture = UnitPosture::Hold;
+                    }
+                }
+            }
+            TacticsDrill::FortressSiege => {
+                if let Some(milan) = self.cities.iter_mut().find(|ci| ci.name == "Milan") {
+                    if !milan.has_building(CityBuilding::Fortress) {
+                        milan.buildings.push(CityBuilding::Fortress);
+                    }
+                }
+                for a in &mut self.armies {
+                    if a.owner == 0 {
+                        let men = if a.name.contains("Reserve") { 18.0 } else { 25.0 };
+                        a.men_k = men;
+                        a.target_men_k = men;
+                    } else {
+                        a.men_k = 21.0;
+                        a.target_men_k = 21.0;
+                        a.posture = UnitPosture::Engage;
+                    }
+                }
+            }
+            TacticsDrill::AmphibiousAssault => {
+                if let Some(p) = self.polities.get_mut(0) {
+                    p.treasury = 140.0;
+                }
+                for a in &mut self.armies {
+                    if a.owner == 0 {
+                        let men = if a.name.contains("Second") { 20.0 } else { 25.0 };
+                        a.men_k = men;
+                        a.target_men_k = men;
+                    } else {
+                        a.men_k = 21.0;
+                        a.target_men_k = 21.0;
+                        a.entrenchment = 0.75;
+                        a.posture = UnitPosture::Hold;
+                    }
+                }
+                for f in &mut self.fleets {
+                    if f.owner == 1 {
+                        f.strength = 75.0;
+                    }
+                }
+            }
+            TacticsDrill::DefensiveLine => {
+                // Start past AI_CALM_DAYS so the normal regional AI immediately presses its offensive.
+                self.sim_days = AI_CALM_DAYS as f64;
+                for a in &mut self.armies {
+                    if a.owner == 0 {
+                        let men = if a.name.contains("Reserve") { 12.0 } else { 18.0 };
+                        a.men_k = men;
+                        a.target_men_k = men;
+                        a.posture = UnitPosture::Hold;
+                        if a.name.contains("Pyrenees") {
+                            a.entrenchment = 0.25;
+                        }
+                    } else {
+                        let men = if a.name.contains("II ") { 16.0 } else { 22.0 };
+                        a.men_k = men;
+                        a.target_men_k = men;
+                        a.posture = UnitPosture::Engage;
+                    }
+                }
+                // Seed a forward Spanish scout detachment to spot the incoming column through fog.
+                self.seed_scout(world, 0, "Pyrenees Scouts", ll(41.75, -0.85));
+                // Give the invading French corps an initial advance order toward Zaragoza so the
+                // offensive is already underway when the player unpauses.
+                if let Some((zlat, zlon)) = self.cities.iter().find(|ci| ci.name == "Zaragoza").map(|ci| (ci.lat, ci.lon)) {
+                    let invader_ids: Vec<u32> = self.armies.iter().filter(|a| a.owner == 1).map(|a| a.id).collect();
+                    for id in invader_ids {
+                        let _ = self.order_army_overland(world, id, zlat, zlon);
+                    }
+                }
+            }
+        }
+        let sp = drill.spec();
+        self.push_log(
+            Some(chosen),
+            format!("Tactics Drill — {}: {}", sp.title, sp.summary),
+        );
+    }
+
+    fn seed_scout(&mut self, world: &ContinuumWorld, owner: usize, name: &str, at: (f32, f32)) {
+        let Some((lat, lon)) = world.nearest_land_near(at.0, at.1, self.era, 4) else { return };
+        let id = self.next_id();
+        self.scouts.push(Scout {
+            id,
+            owner,
+            name: name.to_string(),
+            lat,
+            lon,
+            embarked: false,
+            waypoints: Vec::new(),
+            health: 100.0,
+            pursue: None,
+            pursue_overland: false,
+            pursue_repath_cd: 0.0,
+            harried: false,
+            order_cooldown: 0.0,
+            order_editable_day: default_editable_day(),
+            vel_km_per_day: 0.0,
+            vel_bearing: 0.0,
+        });
     }
 
     /// Enable or lift the Tutorial's peaceful opening guard.
@@ -3305,6 +3610,11 @@ impl Campaign {
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
             TUTORIAL_THEATER => TUTORIAL,
+            DRILL_FLANK_THEATER => DRILL_FLANK,
+            DRILL_RIVER_THEATER => DRILL_RIVER,
+            DRILL_SIEGE_THEATER => DRILL_SIEGE,
+            DRILL_AMPHIB_THEATER => DRILL_AMPHIB,
+            DRILL_DEFENSE_THEATER => DRILL_DEFENSE,
             "Global 64" => {
                 c.awaiting_capital = true;
                 let (anchor_lat, anchor_lon) = ll(41.9, 12.5);
@@ -13976,6 +14286,7 @@ impl Campaign {
         let mut army_inv = vec![0.0f32; na];
         for (i, a) in self.armies.iter_mut().enumerate() {
             a.in_combat = army_fight[i];
+            a.flanked = flanked[i];
             a.combat_river_rank = army_combat_river[i];
             let dmg = army_dmg[i];
             if dmg <= 0.0 && (a.is_mustering() || a.men_k > ARMY_DISSOLVE_K) {
@@ -22302,6 +22613,125 @@ pub(crate) mod tests {
             "AI fleet destination should be off Alexandria beachhead, got {:.0} km away",
             great_circle_km(dest.0, dest.1, alex_water.0, alex_water.1)
         );
+    }
+
+    #[test]
+    fn tactics_drills_geography_and_setup_sanity() {
+        let w = world();
+        for drill in crate::tutorial::TacticsDrill::ALL {
+            let mut c = Campaign::new_for_player(w, Era::Napoleonic, drill.theater_id(), 0);
+            assert!(c.is_tactics_drill());
+            assert_eq!(c.tactics_drill(), Some(drill));
+            assert_eq!(c.polities.len(), 2, "{:?} must have 2 polities", drill);
+            assert!(c.are_at_war(0, 1), "{:?} must start at war", drill);
+            assert!(!c.armies.iter().filter(|a| a.owner == 0).collect::<Vec<_>>().is_empty());
+            assert!(!c.armies.iter().filter(|a| a.owner == 1).collect::<Vec<_>>().is_empty());
+
+            // Check no two opposing armies start already inside combat range (player must be able to plan while paused).
+            for a in c.armies.iter().filter(|x| x.owner == 0) {
+                for b in c.armies.iter().filter(|x| x.owner == 1) {
+                    let d = great_circle_km(a.lat, a.lon, b.lat, b.lon);
+                    assert!(
+                        d > ARMY_ENGAGE_KM,
+                        "{:?}: {} and {} start too close ({d:.0} km <= {ARMY_ENGAGE_KM})",
+                        drill,
+                        a.name,
+                        b.name
+                    );
+                }
+            }
+            for a in c.fleets.iter().filter(|x| x.owner == 0) {
+                for b in c.fleets.iter().filter(|x| x.owner == 1) {
+                    let d = great_circle_km(a.lat, a.lon, b.lat, b.lon);
+                    assert!(
+                        d > FLEET_ENGAGE_KM,
+                        "{:?}: fleet {} and {} start too close ({d:.0} km <= {FLEET_ENGAGE_KM})",
+                        drill,
+                        a.name,
+                        b.name
+                    );
+                }
+            }
+
+            // Specific geographic checks per drill:
+            match drill {
+                crate::tutorial::TacticsDrill::FlankAndPocket => {
+                    let enemy = c.armies.iter().find(|a| a.owner == 1).unwrap();
+                    assert!(enemy.entrenchment >= 0.8);
+                    for a in c.armies.iter().filter(|a| a.owner == 0) {
+                        assert_eq!(
+                            w.river_crossing_rank((a.lat, a.lon), (enemy.lat, enemy.lon)),
+                            0,
+                            "Flank drill should stay on open plains without intervening river"
+                        );
+                    }
+                }
+                crate::tutorial::TacticsDrill::RiverCrossing => {
+                    let rhin = c.armies.iter().find(|a| a.name == "Armée du Rhin").unwrap();
+                    let guard = c.armies.iter().find(|a| a.owner == 1).unwrap();
+                    let basel = city(&c, "Basel");
+                    let stuttgart = city(&c, "Stuttgart");
+                    assert!(w.river_crossing_rank((rhin.lat, rhin.lon), (guard.lat, guard.lon)) >= 4);
+                    assert_eq!(w.river_crossing_rank((guard.lat, guard.lon), (stuttgart.lat, stuttgart.lon)), 0);
+                    let basel_east = ll(47.65, 8.15);
+                    if let Some((rk, cl, co)) = w.river_crossing((basel.lat, basel.lon), basel_east) {
+                        let d_bridge = great_circle_km(basel.lat, basel.lon, cl, co);
+                        eprintln!("  Basel bridge check: rank={rk}, dist={d_bridge:.1} km (limit {CITY_BRIDGE_KM} km)");
+                    }
+                }
+                crate::tutorial::TacticsDrill::FortressSiege => {
+                    let milan = city(&c, "Milan");
+                    assert_eq!(milan.fort_level(), 1);
+                    let italie = c.armies.iter().find(|a| a.name == "Armée d'Italie").unwrap();
+                    let relief = c.armies.iter().find(|a| a.owner == 1).unwrap();
+                    assert_eq!(w.river_crossing_rank((italie.lat, italie.lon), (milan.lat, milan.lon)), 0);
+                    assert_eq!(w.river_crossing_rank((relief.lat, relief.lon), (milan.lat, milan.lon)), 0);
+                    assert!(
+                        great_circle_km(italie.lat, italie.lon, milan.lat, milan.lon) > CAPTURE_KM,
+                        "Armée d'Italie should start outside Milan's siege radius"
+                    );
+                }
+                crate::tutorial::TacticsDrill::AmphibiousAssault => {
+                    for name in ["Le Havre", "Brest", "Portsmouth", "Plymouth"] {
+                        let ci = city(&c, name);
+                        assert!(ci.is_port(), "{name} must be a port");
+                    }
+                    let hg = c.armies.iter().find(|a| a.owner == 1).unwrap();
+                    let devon = ll(50.65, -3.40);
+                    assert!(w.nearest_land_near(devon.0, devon.1, Era::Napoleonic, 3).is_some());
+                    assert!(w.nearest_water_near(devon.0, devon.1, Era::Napoleonic, 5).is_some());
+                    assert!(great_circle_km(devon.0, devon.1, hg.lat, hg.lon) > ARMY_ENGAGE_KM);
+                }
+                crate::tutorial::TacticsDrill::DefensiveLine => {
+                    let line = c.armies.iter().find(|a| a.name == "Pyrenees Line").unwrap();
+                    assert!(w.elev_at(line.lat, line.lon) > 1000.0, "Pyrenees Line must hold >1000m high ground");
+                    assert!(!c.scouts.is_empty(), "Defensive drill must seed a player scout");
+                    let hidden_count = c
+                        .armies
+                        .iter()
+                        .filter(|a| a.owner == 1 && !c.target_visible(PursuitTarget::Army(a.id)))
+                        .count();
+                    assert_eq!(hidden_count, 2, "Both invading corps should begin hidden in fog");
+                }
+            }
+
+            // Simulate 15 days with normal AI and report where enemy armies end up.
+            let snap = fake_snapshot(&c);
+            for _ in 0..30 {
+                c.tick(0.5, w, &snap);
+            }
+            for b in c.armies.iter().filter(|x| x.owner == 1) {
+                eprintln!(
+                    "  [After 15d] Enemy {} at ({:.2},{:.2}) men={:.1}k ent={:.2} wp={}",
+                    b.name,
+                    b.lat.to_degrees(),
+                    b.lon.to_degrees(),
+                    b.men_k,
+                    b.entrenchment,
+                    b.waypoints.len()
+                );
+            }
+        }
     }
 
 }

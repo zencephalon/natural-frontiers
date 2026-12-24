@@ -780,6 +780,7 @@ fn main() {
             last_substeps: 0,
             player_slots: Vec::new(),
             guided_tutorial: None,
+            tactics_drill: None,
             campaign: c,
         };
         match telemetry::save_game(&out, &state, Some(&snap)) {

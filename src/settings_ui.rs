@@ -223,9 +223,18 @@ impl App {
                     draft.reset_typography();
                     changed = true;
                 }
-                let tut_lbl = if self.campaign.is_tutorial() { "Restart tutorial" } else { "Replay field guide" };
+                let is_drill = self.campaign.is_tactics_drill();
+                let tut_lbl = if self.campaign.is_tutorial() {
+                    "Restart tutorial"
+                } else if is_drill {
+                    "Restart drill"
+                } else {
+                    "Replay field guide"
+                };
                 let tut_tip = if self.campaign.is_tutorial() {
                     "Restart the 10-stage interactive tutorial from Stage 1"
+                } else if is_drill {
+                    "Reset this warfighting tactics drill to its starting positions"
                 } else {
                     "Show the 5-step onboarding guide again"
                 };
@@ -233,6 +242,10 @@ impl App {
                     if self.campaign.is_tutorial() {
                         self.guided_tutorial.restart();
                         self.campaign.set_tutorial_peace_guard(true);
+                    } else if let Some(d) = self.campaign.tactics_drill() {
+                        self.hud.settings_open = false;
+                        self.start_campaign_as(d.theater_id(), 0);
+                        return;
                     } else {
                         draft.tutorial_completed = false;
                         self.tutorial.restart();

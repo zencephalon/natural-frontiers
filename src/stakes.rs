@@ -161,6 +161,7 @@ impl Army {
             supply: SupplyStatus::Supplied(1.0),
             sea_supplied: false,
             in_combat: false,
+            flanked: false,
             landing_penalty_days: 0.0,
             fording_days: 0.0,
             fording_rank: 0,

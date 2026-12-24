@@ -67,7 +67,7 @@ fn era_blurb(era: Era) -> &'static str {
 
 fn powers_text(scen: &ScenarioInfo) -> String {
     if scen.is_tutorial {
-        "10 stages".to_string()
+        format!("{} lessons", 1 + TACTICS_DRILLS.len())
     } else if scen.id == "Global 64" {
         "64 powers".to_string()
     } else if scen.is_custom {
@@ -75,6 +75,70 @@ fn powers_text(scen: &ScenarioInfo) -> String {
     } else {
         format!("{} powers", scen.nations.len())
     }
+}
+
+fn drill_icon(drill: TacticsDrill) -> &'static str {
+    match drill {
+        TacticsDrill::FlankAndPocket => icon::SWORD,
+        TacticsDrill::RiverCrossing => icon::WAVES,
+        TacticsDrill::FortressSiege => icon::CASTLE_TURRET,
+        TacticsDrill::AmphibiousAssault => icon::ANCHOR,
+        TacticsDrill::DefensiveLine => icon::SHIELD,
+    }
+}
+
+/// Clickable row inside the Tutorial tile's sub-picker.
+fn tutorial_lesson_row(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    title: &str,
+    tag: &str,
+    hover: &str,
+    selected: bool,
+    done: bool,
+) -> bool {
+    let s = scale_of(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0 * s), egui::Sense::click());
+    paint_row_bg(ui.painter(), rect, resp.hovered(), selected);
+    let cy = rect.center().y;
+    let icon_col = if done {
+        GOOD
+    } else if selected {
+        BRASS_BRIGHT
+    } else {
+        TEXT_DIM
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0 * s, cy),
+        Align2::CENTER_CENTER,
+        if done { icon::CHECK_CIRCLE } else { glyph },
+        font_icon(12.5 * s),
+        icon_col,
+    );
+    let right_col = if done {
+        GOOD
+    } else if selected {
+        BRASS_BRIGHT
+    } else {
+        TEXT_DIM
+    };
+    let right = ui.painter().text(
+        Pos2::new(rect.right() - 9.0, cy),
+        Align2::RIGHT_CENTER,
+        tag,
+        font(10.0 * s),
+        right_col,
+    );
+    let f = if selected { font_bold(12.0 * s) } else { font(12.0 * s) };
+    let label = fit_text(ui, title, f.clone(), (right.left() - rect.left() - 34.0 * s).max(40.0));
+    ui.painter().text(
+        Pos2::new(rect.left() + 27.0 * s, cy),
+        Align2::LEFT_CENTER,
+        label,
+        f,
+        if selected { TEXT_HEAD } else { TEXT_BODY },
+    );
+    resp.on_hover_text(hover).clicked()
 }
 
 fn forces_text(n: &NationPreview) -> String {
@@ -200,6 +264,7 @@ impl App {
         let mut pick_scenario = None;
         let mut pick_nation = None;
         let mut pick_era = None;
+        let mut pick_lesson: Option<TutorialLesson> = None;
         let mut begin = false;
         let foot_h = 40.0 * s + 34.0 * s;
         let scroll_h = (ui.available_height() - foot_h).max(140.0);
@@ -217,7 +282,7 @@ impl App {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     ui.label(RichText::new("First time here?").bold().color(TEXT_HEAD));
-                                    ui.label(RichText::new("Learn every mechanic in 10 calm stages.").small().color(TEXT_DIM));
+                                    ui.label(RichText::new("Learn controls & warfighting tactics.").small().color(TEXT_DIM));
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.add(tinted_button("Tutorial", BRASS)).clicked() {
@@ -273,32 +338,92 @@ impl App {
             }
             ui.add_space(1.0);
             let scen = self.start_menu.current_scenario().clone();
-            if roomy {
+            if roomy && !scen.is_tutorial {
                 ui.label(RichText::new(scen.description).small().color(TEXT_DIM));
             }
 
-            // Era, mode & realm (the Tutorial presets Napoleonic + Relaxed + France so a new player can jump straight in)
+            // Era, mode & realm — or the extensible Tutorial sub-picker (Fundamentals + Warfighting Tactics drills)
             if scen.is_tutorial {
-                ui.add_space(8.0);
-                ui.label(eyebrow("What you will learn"));
+                let active_lesson = self.start_menu.tutorial_lesson;
+                ui.add_space(6.0);
+                ui.label(eyebrow("Fundamentals"));
                 ui.add_space(2.0);
-                well_frame(egui::Margin::symmetric(11.0, 9.0)).show(ui, |ui| {
+                if tutorial_lesson_row(
+                    ui,
+                    icon::GRADUATION_CAP,
+                    "Interactive Campaign",
+                    "10 stages",
+                    "Learn fluid influence, supply, maneuvers, cities, sea lanes, tech, fog of war, alliances, sieges, and peace terms.",
+                    active_lesson == TutorialLesson::Fundamentals,
+                    self.settings.tutorial_completed,
+                ) {
+                    pick_lesson = Some(TutorialLesson::Fundamentals);
+                }
+
+                ui.add_space(7.0);
+                let done_count = TacticsDrill::ALL
+                    .iter()
+                    .filter(|d| (self.settings.completed_drills & d.bit()) != 0)
+                    .count();
+                ui.horizontal(|ui| {
+                    ui.label(eyebrow("Warfighting tactics"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let col = if done_count == TacticsDrill::ALL.len() { GOOD } else { TEXT_DIM };
+                        ui.label(RichText::new(format!("{done_count}/{}", TacticsDrill::ALL.len())).small().color(col));
+                    });
+                });
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for spec in &TACTICS_DRILLS {
+                    let lesson = TutorialLesson::Tactics(spec.drill);
+                    let done = (self.settings.completed_drills & spec.drill.bit()) != 0;
+                    if tutorial_lesson_row(
+                        ui,
+                        drill_icon(spec.drill),
+                        spec.title,
+                        spec.tag,
+                        spec.summary,
+                        active_lesson == lesson,
+                        done,
+                    ) {
+                        pick_lesson = Some(lesson);
+                    }
+                }
+
+                ui.add_space(6.0);
+                well_frame(egui::Margin::symmetric(11.0, 8.0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Lead France on a compact 3-power Western Europe map alongside friendly Britain and rival Spain.").color(TEXT_HEAD));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Ten guided stages walk through fluid influence, supply & rivers, army maneuvers, cities & roads, ports & sea lanes, research & economy, scouts & fog of war, alliances, sieges & unrest, and peace treaties. Neighbours stay peaceful until you are ready for war.",
-                        )
-                        .small()
-                        .color(TEXT_BODY),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Napoleonic era · Relaxed AI · Pause anytime with Space")
-                            .small()
-                            .color(BRASS_BRIGHT),
-                    );
+                    match active_lesson {
+                        TutorialLesson::Fundamentals => {
+                            ui.label(RichText::new("Western Europe · 3 powers (France, Britain, Spain)").bold().color(TEXT_HEAD));
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "Ten guided stages cover controls, supply & rivers, army maneuvers, cities & roads, ports & sea lanes, research, scouts, alliances, sieges, and treaties. Neighbours stay peaceful until Stage 9.",
+                                )
+                                .small()
+                                .color(TEXT_BODY),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new("Napoleonic era · Relaxed AI · Pause anytime with Space")
+                                    .small()
+                                    .color(BRASS_BRIGHT),
+                            );
+                        }
+                        TutorialLesson::Tactics(drill) => {
+                            let sp = drill.spec();
+                            ui.label(RichText::new(sp.title).bold().color(TEXT_HEAD));
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(sp.summary).small().color(TEXT_BODY));
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new("Standalone combat drill · Opens at war · Normal AI")
+                                    .small()
+                                    .color(BRASS_BRIGHT),
+                            );
+                        }
+                    }
                 });
             } else {
                 // Era
@@ -367,7 +492,10 @@ impl App {
         ui.add_space(6.0);
         let scen = self.start_menu.current_scenario();
         let label = if scen.is_tutorial {
-            "Begin Interactive Tutorial".to_string()
+            match self.start_menu.tutorial_lesson {
+                TutorialLesson::Fundamentals => "Begin Interactive Tutorial".to_string(),
+                TutorialLesson::Tactics(d) => format!("Begin Drill: {}", d.spec().short_title),
+            }
         } else if self.start_menu.observer {
             "Watch the world unfold".to_string()
         } else if let Some(n) = self.start_menu.current_nation() {
@@ -383,6 +511,9 @@ impl App {
 
         if let Some(idx) = pick_scenario {
             self.select_start_scenario(idx);
+        }
+        if let Some(lesson) = pick_lesson {
+            self.select_tutorial_lesson(lesson);
         }
         if let Some(era) = pick_era {
             self.select_start_era(era);
@@ -498,7 +629,8 @@ impl App {
     }
 
     fn start_hint(&self, ctx: &egui::Context) {
-        let pick = !self.start_menu.observer && !self.start_menu.current_scenario().is_custom;
+        let scen = self.start_menu.current_scenario();
+        let pick = !self.start_menu.observer && !scen.is_custom && !scen.is_tutorial;
         let hint = if pick { "Drag to turn the globe, scroll to zoom, click a realm to lead it" } else { "Drag to turn the globe, scroll to zoom" };
         let x = side_panel_w(ctx, self.settings.ui_font_scale) * 0.5;
         let area = egui::Area::new(egui::Id::new("start_globe_hint")).anchor(Align2::CENTER_BOTTOM, [x, -14.0]);
@@ -582,7 +714,7 @@ impl App {
                 if let Err(e) = res {
                     self.set_toast(e, false);
                 }
-            } else {
+            } else if !self.start_menu.current_scenario().is_tutorial {
                 self.select_start_nation(nidx);
             }
         }
@@ -590,7 +722,7 @@ impl App {
 
     /// Capitals and name plates over the start-screen globe.
     fn paint_start_preview_markers(&self, painter: &egui::Painter, rect: Rect, hover_pos: Option<Pos2>, hovered_nation: Option<usize>) {
-        let scen = self.start_menu.current_scenario();
+        let scen = self.start_menu.active_scenario_info();
         if scen.is_custom {
             return;
         }
