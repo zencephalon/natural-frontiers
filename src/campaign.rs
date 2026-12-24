@@ -4819,7 +4819,7 @@ impl Campaign {
         if self.game_over.is_some() || self.awaiting_capital {
             return;
         }
-        if self.observer || !self.is_multiplayer() {
+        if !self.is_multiplayer() {
             self.resign();
             return;
         }
@@ -4907,6 +4907,16 @@ impl Campaign {
             p.is_player = false;
             p.controller = Controller::Ai;
         }
+        self.alerts.clear();
+        self.alert_watch = AlertWatch::default();
+        self.vision_base.fill(0.0);
+        self.refresh_vision();
+    }
+
+    /// Enable full observer visibility for a spectator host while keeping remote
+    /// human/agent polities under their assigned `Controller::Human` seats.
+    pub fn set_observer_view(&mut self) {
+        self.observer = true;
         self.alerts.clear();
         self.alert_watch = AlertWatch::default();
         self.vision_base.fill(0.0);
@@ -7263,9 +7273,9 @@ impl Campaign {
         self.polities.iter().position(|p| p.is_player && p.alive)
     }
 
-    /// Fog applies: enabled and a living player realm to see for.
+    /// Fog applies: enabled and a living player realm to see for (never in observer view).
     pub fn fog_active(&self) -> bool {
-        self.fog_enabled && self.live_player().is_some()
+        !self.observer && self.fog_enabled && self.live_player().is_some()
     }
 
     /// Player's live visibility (0..1) at `(lat, lon)`, bilinear on the
@@ -7890,6 +7900,10 @@ impl Campaign {
         }
         if self.vision_base.len() != VISION_CELLS {
             self.vision_base = vec![0.0; VISION_CELLS];
+        }
+        if self.observer {
+            self.vision.fill(1.0);
+            return;
         }
         let Some(me) = self.live_player() else {
             self.vision.fill(1.0);

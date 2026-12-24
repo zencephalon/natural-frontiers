@@ -470,6 +470,10 @@ struct MpUiState {
     host_cached_saves: Vec<PathBuf>,
     pending_host_save: Option<(SaveState, Option<FieldSnapshot>)>,
     history_requested: bool,
+    arena_expected_players: Option<usize>,
+    arena_pulse_days: Option<f64>,
+    arena_next_pulse_day: f64,
+    arena_needs_initial_sync: bool,
 }
 
 impl Default for MpUiState {
@@ -503,6 +507,10 @@ impl Default for MpUiState {
             host_cached_saves: Vec::new(),
             pending_host_save: None,
             history_requested: false,
+            arena_expected_players: None,
+            arena_pulse_days: None,
+            arena_next_pulse_day: 0.0,
+            arena_needs_initial_sync: false,
         }
     }
 }
@@ -1239,6 +1247,19 @@ impl App {
                 app.ribbons_dirty = true;
             }
 
+            if let Ok(arena_bind) = std::env::var("NF_ARENA_BIND") {
+                let bind = arena_bind.trim();
+                if !bind.is_empty() {
+                    let expected = std::env::var("NF_ARENA_PLAYERS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok());
+                    let pulse_days = std::env::var("NF_ARENA_PULSE_DAYS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|&d| d > 0.0);
+                    app.start_arena_spectator_host(bind, expected, pulse_days, env_speed.unwrap_or(2.0));
+                }
+            }
             if let Some(path) = load {
                 if let Err(e) = app.load_from(&path) {
                     eprintln!("--load {}: {e}", path.display());
@@ -3414,7 +3435,11 @@ impl App {
     /// Speeds on offer in this session.
     fn speed_steps(&self) -> &'static [f32] {
         if self.is_mp() {
-            &[0.5, 1.0, 2.0]
+            if matches!(&self.net, NetSession::Host(h) if h.spectator_host) {
+                &[0.5, 1.0, 2.0, 4.0, 8.0]
+            } else {
+                &[0.5, 1.0, 2.0]
+            }
         } else if self.is_observer() {
             &SPEEDS_OBSERVER
         } else {
@@ -3443,6 +3468,65 @@ impl App {
     fn host_multiplayer_table(&mut self) {
         self.mp.pending_host_save = None;
         self.host_multiplayer_table_inner(None);
+    }
+
+    fn start_arena_spectator_host(
+        &mut self,
+        bind_addr: &str,
+        expected_players: Option<usize>,
+        pulse_days: Option<f64>,
+        initial_speed: f32,
+    ) {
+        let endpoint = match HostEndpoint::bind_direct(bind_addr) {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("NF_ARENA_BIND failed ({bind_addr}): {e}");
+                self.set_toast(format!("Arena bind failed: {e}"), false);
+                return;
+            }
+        };
+        let theater = self.theater.clone();
+        let era = self.era;
+        let rules = LobbyRules {
+            theater: theater.clone(),
+            era,
+            fog_enabled: true,
+            max_speed: 8.0,
+            speed_rule: SpeedRule::HostLocked,
+            pause_quorum: PauseQuorumMode::Unanimous,
+            ai_backfill: true,
+        };
+        let mut host = HostSession::new(endpoint, "Spectator".into(), rules, Vec::new());
+        host.enable_spectator_host();
+        host.local_request_speed(initial_speed.clamp(0.5, 8.0));
+
+        self.campaign = Campaign::new_observer(&self.world, era, &theater);
+        self.snapshot = FieldSnapshot::new();
+        self.pending_seed = None;
+        let s_info = natural_frontiers::campaign::scenario_info(&theater);
+        self.camera.lat = s_info.camera.0.to_radians().clamp(-1.48, 1.48);
+        self.camera.lon = s_info.camera.1.to_radians();
+        self.camera.distance = s_info.camera.2;
+        self.needs_warmup = true;
+        self.ribbons_dirty = true;
+
+        let addr_str = host.join_info().to_string();
+        self.net = NetSession::Host(host);
+        self.screen = Screen::Lobby;
+        self.paused = true;
+        self.prev_paused = true;
+        self.speed = initial_speed.clamp(0.5, 8.0);
+        self.mp.since_net_tick = 0.0;
+        self.mp.chat_open = true;
+        self.mp.roster_open = true;
+        self.mp.chat_unread = 0;
+        self.mp.chat_channel = ChatChannel::Table;
+        self.mp.arena_expected_players = expected_players;
+        self.mp.arena_pulse_days = pulse_days;
+        self.mp.arena_next_pulse_day = pulse_days.unwrap_or(0.0);
+        self.mp.arena_needs_initial_sync = false;
+        eprintln!("Arena spectator host listening on {addr_str} (theater={theater}, era={era:?}, expected={expected_players:?}, pulse_days={pulse_days:?})");
+        self.set_toast(format!("Arena Spectator Host: {addr_str}"), true);
     }
 
     fn host_multiplayer_table_from_save(&mut self, path: &Path) {
@@ -3904,6 +3988,38 @@ impl App {
                         self.player_idx = pid;
                     }
                 }
+                if h.lobby.phase == SessionPhase::Lobby {
+                    if let Some(expected) = self.mp.arena_expected_players {
+                        if expected > 0 && h.ready_remote_count() >= expected {
+                            let theater = h.lobby.rules.theater.clone();
+                            let era = h.lobby.rules.era;
+                            self.era = era;
+                            self.theater = theater.clone();
+                            self.campaign = Campaign::new(&self.world, era, &theater);
+                            self.snapshot = FieldSnapshot::new();
+                            self.pending_seed = None;
+                            self.sim_clock.reset();
+                            self.alert_tracker.reset();
+                            match h.start_match(&mut self.campaign, &self.world, &self.snapshot) {
+                                Ok(SessionPhase::Playing) => {
+                                    h.force_pause_for_pulse("Day 0 — awaiting opening orders".into());
+                                    self.screen = Screen::Playing;
+                                    self.paused = true;
+                                    self.speed = h.lobby.active_speed;
+                                    self.needs_warmup = true;
+                                    self.ribbons_dirty = true;
+                                    self.mp.arena_needs_initial_sync = true;
+                                    if let Some(pd) = self.mp.arena_pulse_days {
+                                        self.mp.arena_next_pulse_day = self.campaign.sim_days + pd;
+                                    }
+                                    net_toasts.push(("Arena match started! Warming influence field...".into(), true));
+                                }
+                                Ok(_) => {}
+                                Err(e) => net_toasts.push((format!("Arena auto-start failed: {e}"), false)),
+                            }
+                        }
+                    }
+                }
                 if h.lobby.phase == SessionPhase::Playing {
                     self.paused = h.pause.paused;
                     self.speed = h.lobby.active_speed;
@@ -4034,6 +4150,12 @@ impl App {
             self.sources_dirty = false;
             self.ribbons_dirty = true;
             self.vision_dirty = true;
+            if self.bloom_left == 0 && self.mp.arena_needs_initial_sync {
+                self.mp.arena_needs_initial_sync = false;
+                if let NetSession::Host(h) = &mut self.net {
+                    h.broadcast_full_sync_all(&self.campaign, &self.snapshot);
+                }
+            }
         } else if self.bloom_left > 0 {
             let n = self.bloom_left.min(BLOOM_SUBSTEPS_PER_FRAME);
             let params = self.campaign.gpu_sim_params(WARMUP_DT);
@@ -4047,6 +4169,12 @@ impl App {
                 self.vision_dirty = true;
                 self.lanes_ribbon_dirty = true;
                 self.roads_ribbon_dirty = true;
+                if self.mp.arena_needs_initial_sync {
+                    self.mp.arena_needs_initial_sync = false;
+                    if let NetSession::Host(h) = &mut self.net {
+                        h.broadcast_full_sync_all(&self.campaign, &self.snapshot);
+                    }
+                }
             } else {
                 if gpu.sim.poll_readback(gl, &mut self.snapshot) {
                     self.campaign.on_snapshot(&self.snapshot);
@@ -4174,11 +4302,37 @@ impl App {
                     self.roads_ribbon_dirty = true;
                 }
             }
+            let mut hit_pulse_pause = false;
+            if let Some(pd) = self.mp.arena_pulse_days {
+                if self.campaign.game_over.is_some() || self.campaign.sim_days >= self.mp.arena_next_pulse_day {
+                    hit_pulse_pause = true;
+                    while self.mp.arena_next_pulse_day <= self.campaign.sim_days + 1e-3 {
+                        self.mp.arena_next_pulse_day += pd;
+                    }
+                    gpu.sim.readback_snapshot(gl, &mut self.snapshot);
+                    self.campaign.on_snapshot(&self.snapshot);
+                    self.since_readback = 0.0;
+                    got_fresh_snapshot = true;
+                    self.paused = true;
+                    self.sim_clock.reset_remainder();
+                }
+            }
             if let NetSession::Host(h) = &mut self.net {
-                self.mp.since_net_tick += real_dt;
-                if self.mp.since_net_tick >= 0.10 || got_fresh_snapshot {
+                if hit_pulse_pause {
+                    let msg = if self.campaign.game_over.is_some() {
+                        "Campaign concluded".into()
+                    } else {
+                        format!("Day {:.0} — awaiting orders", self.campaign.sim_days)
+                    };
+                    h.force_pause_for_pulse(msg);
                     self.mp.since_net_tick = 0.0;
-                    h.broadcast_tick(&self.campaign, &self.snapshot, got_fresh_snapshot);
+                    h.broadcast_tick(&self.campaign, &self.snapshot, true);
+                } else {
+                    self.mp.since_net_tick += real_dt;
+                    if self.mp.since_net_tick >= 0.10 || got_fresh_snapshot {
+                        self.mp.since_net_tick = 0.0;
+                        h.broadcast_tick(&self.campaign, &self.snapshot, got_fresh_snapshot);
+                    }
                 }
             }
         } else {

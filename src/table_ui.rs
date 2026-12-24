@@ -323,9 +323,9 @@ impl App {
             return;
         }
         type Pid = natural_frontiers::campaign::PlayerId;
-        let (me, lobby, messages, pings): (Option<Pid>, _, Vec<ChatMessage>, Vec<(MapPing, f32)>) = match &self.net {
-            NetSession::Host(h) => (Some(HOST_PLAYER_ID), Some(h.lobby.clone()), h.chat_log.clone(), h.active_pings.clone()),
-            NetSession::Client(cl) => (cl.my_player_id, cl.lobby.clone(), cl.chat_log.clone(), cl.active_pings.clone()),
+        let (me, lobby, messages, pings, spectator_all): (Option<Pid>, _, Vec<ChatMessage>, Vec<(MapPing, f32)>, bool) = match &self.net {
+            NetSession::Host(h) => (Some(HOST_PLAYER_ID), Some(h.lobby.clone()), h.chat_log.clone(), h.active_pings.clone(), h.spectator_host),
+            NetSession::Client(cl) => (cl.my_player_id, cl.lobby.clone(), cl.chat_log.clone(), cl.active_pings.clone(), false),
             NetSession::Offline => return,
         };
         let s = self.settings.ui_font_scale;
@@ -343,10 +343,10 @@ impl App {
             (Align2::LEFT_BOTTOM, self.hud.inspector_right + 10.0)
         };
         side_card("mp_chat").anchor(corner, [x, -14.0]).show(ctx, |ui| {
-            ui.set_width(330.0 * s);
-            close = card_title(ui, icon::CHAT_CIRCLE_TEXT, "Chat");
+            ui.set_width((if spectator_all { 420.0 } else { 330.0 }) * s);
+            close = card_title(ui, icon::CHAT_CIRCLE_TEXT, if spectator_all { "Diplomacy Feed (All + DMs)" } else { "Chat" });
             ui.horizontal_wrapped(|ui| {
-                if ui.add(option_button("Everyone", !private)).clicked() {
+                if ui.add(option_button(if spectator_all { "All + DMs" } else { "Everyone" }, !private)).clicked() {
                     new_channel = Some(ChatChannel::Table);
                 }
                 let (Some(me), Some(lobby)) = (me, &lobby) else { return };
@@ -389,14 +389,30 @@ impl App {
             }
             ui.add_space(4.0);
             well_frame(egui::Margin::same(8.0)).show(ui, |ui| {
-                let feed = egui::ScrollArea::vertical().id_source("mp_chat_feed").max_height(170.0 * s).min_scrolled_height(170.0 * s);
+                let h = if spectator_all { 260.0 } else { 170.0 };
+                let feed = egui::ScrollArea::vertical().id_source("mp_chat_feed").max_height(h * s).min_scrolled_height(h * s);
                 feed.auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                     let mut empty = true;
-                    for m in messages.iter().filter(|m| m.channel == self.mp.chat_channel) {
+                    let show_all = spectator_all && !private;
+                    for m in messages.iter().filter(|m| show_all || m.channel == self.mp.chat_channel) {
                         empty = false;
                         let col =
                             m.from_polity.and_then(|pid| self.campaign.polities.get(pid)).map_or(TEXT_HEAD, |p| c32(lighten(p.color, 0.35), 1.0));
                         ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("D{:.0}", m.sim_day)).small().color(TEXT_DIM));
+                            if let ChatChannel::Private(members) = &m.channel {
+                                let names: Vec<&str> = members
+                                    .iter()
+                                    .filter(|&&id| id != m.from)
+                                    .filter_map(|&id| lobby.as_ref().and_then(|l| l.players.iter().find(|p| p.player_id == id)).map(|p| p.name.as_str()))
+                                    .collect();
+                                let tag = if names.is_empty() {
+                                    "[DM]".to_string()
+                                } else {
+                                    format!("[DM -> {}]", names.join(", "))
+                                };
+                                ui.label(RichText::new(tag).small().color(WHISPER));
+                            }
                             ui.label(RichText::new(&m.from_name).bold().color(col)).on_hover_text(format!("Day {:.0}", m.sim_day));
                             ui.label(RichText::new(&m.text).color(TEXT_BODY));
                         });

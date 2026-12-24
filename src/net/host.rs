@@ -43,6 +43,8 @@ pub struct HostSession {
     endpoint: HostEndpoint,
     pub lobby: LobbySnapshot,
     pub pause: PauseVoteState,
+    pub spectator_host: bool,
+    pub resume_countdown_secs: f32,
     peers: Vec<PeerRecord>,
     peer_to_player: HashMap<PeerId, PlayerId>,
     next_player_num: u32,
@@ -86,6 +88,8 @@ impl HostSession {
             endpoint,
             lobby,
             pause,
+            spectator_host: false,
+            resume_countdown_secs: crate::net::protocol::RESUME_COUNTDOWN_SECS,
             peers: Vec::new(),
             peer_to_player: HashMap::new(),
             next_player_num: 2,
@@ -123,11 +127,49 @@ impl HostSession {
             .collect()
     }
 
+    /// Configure this host as a pure spectator (no claimed polity, excluded
+    /// from agent ready-quorum, omniscient chat log, short resume countdown).
+    pub fn enable_spectator_host(&mut self) {
+        self.spectator_host = true;
+        self.resume_countdown_secs = 0.25;
+        if let Some(host_pl) = self.lobby.players.iter_mut().find(|p| p.player_id == HOST_PLAYER_ID) {
+            host_pl.claimed_polity = None;
+            host_pl.ready = true;
+        }
+        self.broadcast_lobby();
+    }
+
+    /// Number of connected remote players who have claimed a polity and marked ready.
+    pub fn ready_remote_count(&self) -> usize {
+        self.lobby
+            .players
+            .iter()
+            .filter(|p| p.player_id != HOST_PLAYER_ID && p.connected && p.claimed_polity.is_some() && p.ready)
+            .count()
+    }
+
+    /// Force-pause the table at a simulation pulse boundary and clear ready votes.
+    pub fn force_pause_for_pulse(&mut self, reason: String) {
+        self.pause.paused = true;
+        self.pause.pause_votes.clear();
+        self.pause.resume_votes.clear();
+        self.pause.resume_countdown_secs = None;
+        self.pause.reason = Some(reason);
+        self.broadcast_pause();
+    }
+
+    /// Send a fresh `FullSync` (including current fog-masked field snapshot) to all connected peers.
+    pub fn broadcast_full_sync_all(&mut self, campaign: &Campaign, snap: &FieldSnapshot) {
+        for idx in 0..self.peers.len() {
+            self.send_full_sync_to(idx, campaign, snap);
+        }
+    }
+
     pub fn active_human_ids(&self) -> Vec<PlayerId> {
         self.lobby
             .players
             .iter()
-            .filter(|p| p.connected && !p.ai_caretaker)
+            .filter(|p| p.connected && !p.ai_caretaker && !(self.spectator_host && p.player_id == HOST_PLAYER_ID))
             .map(|p| p.player_id)
             .collect()
     }
@@ -158,6 +200,23 @@ impl HostSession {
     }
 
     pub fn local_toggle_pause(&mut self) -> PauseTransition {
+        if self.spectator_host {
+            self.pause.paused = !self.pause.paused;
+            self.pause.pause_votes.clear();
+            self.pause.resume_votes.clear();
+            self.pause.resume_countdown_secs = None;
+            self.pause.reason = if self.pause.paused {
+                Some("Paused by spectator".into())
+            } else {
+                None
+            };
+            self.broadcast_pause();
+            return if self.pause.paused {
+                PauseTransition::PausedByQuorum
+            } else {
+                PauseTransition::ResumedByQuorum
+            };
+        }
         let active = self.active_human_ids();
         let tr = self.pause.toggle_vote(HOST_PLAYER_ID, &active);
         self.broadcast_pause();
@@ -251,6 +310,10 @@ impl HostSession {
             .filter_map(|p| p.claimed_polity.filter(|&i| i < n && campaign.polities[i].alive))
             .collect();
         for pl in &mut self.lobby.players {
+            if self.spectator_host && pl.player_id == HOST_PLAYER_ID {
+                pl.claimed_polity = None;
+                continue;
+            }
             if pl.claimed_polity.is_none() || pl.claimed_polity.is_some_and(|i| i >= n || !campaign.polities[i].alive) {
                 if let Some(free) = (0..n).find(|i| campaign.polities[*i].alive && !taken.contains(i)) {
                     pl.claimed_polity = Some(free);
@@ -268,7 +331,11 @@ impl HostSession {
                 }
             }
         }
-        campaign.refresh_vision();
+        if self.spectator_host {
+            campaign.set_observer_view();
+        } else {
+            campaign.refresh_vision();
+        }
 
         self.enter_playing(campaign, snap);
         let _ = world;
@@ -570,7 +637,9 @@ impl HostSession {
                 let Some(&player_id) = self.peer_to_player.get(&peer_id) else { return };
                 let active = self.active_human_ids();
                 let tr = self.pause.set_vote(player_id, v, &active);
-                if tr == PauseTransition::PausedByQuorum {
+                if tr == PauseTransition::CountdownStarted {
+                    self.pause.resume_countdown_secs = Some(self.resume_countdown_secs);
+                } else if tr == PauseTransition::PausedByQuorum {
                     out.toasts.push(("Table paused by quorum".into(), true));
                 }
                 self.broadcast_pause();
@@ -580,7 +649,9 @@ impl HostSession {
                 let Some(&player_id) = self.peer_to_player.get(&peer_id) else { return };
                 let active = self.active_human_ids();
                 let tr = self.pause.toggle_vote(player_id, &active);
-                if tr == PauseTransition::PausedByQuorum {
+                if tr == PauseTransition::CountdownStarted {
+                    self.pause.resume_countdown_secs = Some(self.resume_countdown_secs);
+                } else if tr == PauseTransition::PausedByQuorum {
                     out.toasts.push(("Table paused by quorum".into(), true));
                 }
                 self.broadcast_pause();
@@ -668,10 +739,12 @@ impl HostSession {
             channel: channel.clone(),
             text: clean,
         };
-        if channel.includes(HOST_PLAYER_ID) {
+        let host_visible = self.spectator_host || channel.includes(HOST_PLAYER_ID);
+        if host_visible {
             self.chat_log.push(msg.clone());
-            if self.chat_log.len() > 250 {
-                let drop = self.chat_log.len() - 250;
+            let cap = if self.spectator_host { 500 } else { 250 };
+            if self.chat_log.len() > cap {
+                let drop = self.chat_log.len() - cap;
                 self.chat_log.drain(0..drop);
             }
         }
@@ -683,7 +756,7 @@ impl HostSession {
                 }
             }
         }
-        channel.includes(HOST_PLAYER_ID)
+        host_visible
     }
 
     fn route_ping(
@@ -727,7 +800,8 @@ impl HostSession {
             lon,
             label: clean,
         };
-        if channel.includes(HOST_PLAYER_ID) {
+        let host_visible = self.spectator_host || channel.includes(HOST_PLAYER_ID);
+        if host_visible {
             self.active_pings.push((ping.clone(), 0.0));
         }
         let wire = ServerMsg::Ping(ping);
@@ -738,7 +812,7 @@ impl HostSession {
                 }
             }
         }
-        channel.includes(HOST_PLAYER_ID)
+        host_visible
     }
 
     /// Broadcast fog-filtered `TickDelta` (and optional fog-masked `FieldDelta`)
@@ -1321,6 +1395,105 @@ mod tests {
                     && cls[0].0.view.is_some()
                     && cls[0].1.sim_days >= 9.5
             },
+        );
+    }
+
+    #[test]
+    fn spectator_host_preserves_observer_and_captures_private_dms() {
+        let world = load_world();
+        let mut host_c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        let snap = FieldSnapshot::new();
+
+        let host_ep = HostEndpoint::bind_direct("127.0.0.1:0").expect("bind host");
+        let addr = host_ep.join_info.clone();
+        let rules = LobbyRules {
+            pause_quorum: PauseQuorumMode::Unanimous,
+            ..LobbyRules::default()
+        };
+        let mut host = HostSession::new(host_ep, "Spectator".into(), rules, Vec::new());
+        host.enable_spectator_host();
+
+        let mut france = ClientSession::connect(&addr, "France".into(), None).expect("france");
+        let mut britain = ClientSession::connect(&addr, "Britain".into(), None).expect("britain");
+        let mut austria = ClientSession::connect(&addr, "Austria".into(), None).expect("austria");
+        let mut fc = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        let mut bc = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        let mut ac = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut france, &mut fc), (&mut britain, &mut bc), (&mut austria, &mut ac)],
+            &world,
+            &snap,
+            |_, cls| cls.iter().all(|(c, _)| c.my_player_id.is_some()),
+        );
+        france.claim_polity(Some(0)).unwrap();
+        france.set_ready(true).unwrap();
+        britain.claim_polity(Some(1)).unwrap();
+        britain.set_ready(true).unwrap();
+        austria.claim_polity(Some(2)).unwrap();
+        austria.set_ready(true).unwrap();
+
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut france, &mut fc), (&mut britain, &mut bc), (&mut austria, &mut ac)],
+            &world,
+            &snap,
+            |h, _| h.ready_remote_count() == 3,
+        );
+
+        assert_eq!(host.start_match(&mut host_c, &world, &snap).unwrap(), SessionPhase::Playing);
+        // Host stays pure observer with no polity, while France/Britain/Austria are Human-controlled.
+        assert_eq!(host.local_polity(), None);
+        assert!(host_c.is_observer());
+        assert!(!host_c.fog_active());
+        assert!(host_c.polities[0].is_human());
+        assert!(host_c.polities[1].is_human());
+        assert!(host_c.polities[2].is_human());
+        assert!(!host_c.polities[3].is_human());
+
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut france, &mut fc), (&mut britain, &mut bc), (&mut austria, &mut ac)],
+            &world,
+            &snap,
+            |_, cls| cls.iter().all(|(c, _)| c.view.is_some()),
+        );
+
+        // Private DM between France and Britain is visible to Spectator host, NOT to Austria.
+        let fr_id = france.my_player_id.unwrap();
+        let br_id = britain.my_player_id.unwrap();
+        france
+            .send_chat(ChatChannel::private_with(vec![fr_id, br_id]), "Partition Austria?".into())
+            .unwrap();
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut france, &mut fc), (&mut britain, &mut bc), (&mut austria, &mut ac)],
+            &world,
+            &snap,
+            |h, cls| {
+                h.chat_log.iter().any(|m| m.text.contains("Partition Austria"))
+                    && cls[1].0.chat_log.iter().any(|m| m.text.contains("Partition Austria"))
+            },
+        );
+        assert!(austria.chat_log.iter().all(|m| !m.text.contains("Partition Austria")));
+
+        // Unanimous resume excludes spectator host: 3 remote ready votes unpause after short countdown.
+        assert!(host.pause.paused);
+        france.toggle_pause_vote().unwrap();
+        britain.toggle_pause_vote().unwrap();
+        austria.toggle_pause_vote().unwrap();
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut france, &mut fc), (&mut britain, &mut bc), (&mut austria, &mut ac)],
+            &world,
+            &snap,
+            |h, _| !h.pause.paused,
         );
     }
 }
