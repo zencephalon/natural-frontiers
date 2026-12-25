@@ -18,6 +18,7 @@
 //! * [`tutorial`]: non-blocking guided field guide for first-time campaigns.
 
 pub mod alerts;
+pub mod brain;
 pub mod campaign;
 pub mod command;
 pub mod continuum;

@@ -342,6 +342,9 @@ class RealtimeArenaHarness:
         self.global_strat_backoff_until: float = 0.0
         self.inflight_lock = threading.Lock()
 
+        self.nations_filter: Optional[set] = None
+        if getattr(args, "nations", None):
+            self.nations_filter = {x.strip().lower() for x in args.nations.split(",") if x.strip()}
         self.exec_pool = concurrent.futures.ThreadPoolExecutor(max_workers=7, thread_name_prefix="exec")
         self.strat_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="strat")
         self.gen_pool = concurrent.futures.ThreadPoolExecutor(max_workers=7, thread_name_prefix="gen")
@@ -399,6 +402,8 @@ class RealtimeArenaHarness:
             due: List[str] = []
             for seat in status.get("seats", []):
                 if not seat.get("alive") or seat.get("disconnected"):
+                    continue
+                if self.nations_filter and seat["name"].lower() not in self.nations_filter:
                     continue
                 if not self.args.generals_include_all and seat.get("generals_assigned", 0) == 0 and not seat.get("has_doctrine"):
                     continue
@@ -731,12 +736,16 @@ class RealtimeArenaHarness:
                 pass
             time.sleep(0.5)
 
-        # Day 0 Opening Setup (all alive seats in parallel, then unpause continuously!)
+        # Day 0 Opening Setup (all managed alive seats in parallel, then unpause continuously!)
         ev = http_json(f"{self.arena_url}/events", timeout=5.0)
-        if ev.get("paused") and any(s.get("needs_opening") for s in ev.get("seats", [])):
-            print(f"[realtime] Running Day {ev['sim_days']:.1f} opening setup across all seats in parallel...", flush=True)
+        managed_seats = [
+            s for s in ev.get("seats", [])
+            if not self.nations_filter or s["name"].lower() in self.nations_filter
+        ]
+        if ev.get("paused") and any(s.get("needs_opening") for s in managed_seats):
+            print(f"[realtime] Running Day {ev['sim_days']:.1f} opening setup across {len(managed_seats)} seats in parallel...", flush=True)
             opening_futs = []
-            for s in ev.get("seats", []):
+            for s in managed_seats:
                 if s.get("alive") and not s.get("disconnected"):
                     with self.inflight_lock:
                         self.exec_inflight[s["name"]] = True
@@ -748,11 +757,14 @@ class RealtimeArenaHarness:
                     f.result()
                 except Exception:
                     pass
-            try:
-                http_json(f"{self.arena_url}/ready_all", payload={}, timeout=8.0)
-                print("[realtime] All seats ready — simulation UNPAUSED and running live!", flush=True)
-            except Exception as e:
-                print(f"[realtime] ready_all warning: {e}", file=sys.stderr, flush=True)
+            if not self.nations_filter:
+                try:
+                    http_json(f"{self.arena_url}/ready_all", payload={}, timeout=8.0)
+                    print("[realtime] All seats ready — simulation UNPAUSED and running live!", flush=True)
+                except Exception as e:
+                    print(f"[realtime] ready_all warning: {e}", file=sys.stderr, flush=True)
+            else:
+                print("[realtime] Managed seats voted ready (waiting on peer harnesses if any).", flush=True)
 
         # Launch Tier 1 Field Generals thread.
         t1_thread = threading.Thread(target=self.generals_loop, name="tier1-generals", daemon=True)
@@ -795,6 +807,8 @@ class RealtimeArenaHarness:
 
                 for seat in ev.get("seats", []):
                     if not seat.get("alive") or seat.get("disconnected"):
+                        continue
+                    if self.nations_filter and seat["name"].lower() not in self.nations_filter:
                         continue
                     name = seat["name"]
                     slug = seat["slug"]
@@ -875,6 +889,7 @@ def run_smoke_test(args: argparse.Namespace, api_key: str) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="3-Tier Real-Time Unpaused Arena Harness for Natural Frontiers")
     ap.add_argument("--arena", default="http://127.0.0.1:7880", help="nf-arena control URL")
+    ap.add_argument("--nations", default=None, help="Comma-separated subset of nations to manage (default: all)")
     ap.add_argument("--out-dir", default="runs/arena_realtime", help="Output directory for memory & timeline")
     ap.add_argument("--api-key-env-file", default=None, help="Optional .env file with GEMINI_API_KEY")
     ap.add_argument("--roster-json", default=None, help="Optional per-nation model roster JSON")

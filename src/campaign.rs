@@ -2131,6 +2131,9 @@ pub struct Campaign {
     /// Derived city-catchment outlook cache for AI expansion sweeps (never cloned/saved).
     #[serde(skip)]
     outlook_cache: Transient<CityOutlookCache>,
+    /// Embedded sandboxed WASM AI brains per polity (never cloned/saved).
+    #[serde(skip)]
+    brains: Transient<crate::brain::BrainManager>,
 }
 
 /// Wrapper for derived scratch/cache state that resets to `Default` on `Clone`
@@ -3458,6 +3461,7 @@ impl Campaign {
             urban_levy_cache: Transient::default(),
             regrow_mult_cache: Transient::default(),
             outlook_cache: Transient::default(),
+            brains: Transient::default(),
         }
     }
 
@@ -15902,12 +15906,157 @@ impl Campaign {
             }
             self.polities[pid].ai_cooldown = (2.5 + 1.5 * self.rand()) * self.difficulty.ai_cooldown_mult();
             self.ai_turn_rr = (pid + 1) % n;
-            let sight_cache = self.ai_act_with_ctx(world, snap, pid);
-            self.ai_scouting(world, snap, pid, sight_cache.as_ref());
+            if self.brains.0.has_brain(pid) {
+                self.step_wasm_brain(world, snap, pid);
+            } else {
+                let sight_cache = self.ai_act_with_ctx(world, snap, pid);
+                self.ai_scouting(world, snap, pid, sight_cache.as_ref());
+            }
             acted += 1;
             if acted >= ai_slots {
                 break;
             }
+        }
+    }
+
+    /// Hot-swap a compiled WASM brain into polity `pid` (runs a live fog-honest dry-run tick first).
+    pub fn load_wasm_brain(
+        &mut self,
+        pid: usize,
+        wasm_bytes: Vec<u8>,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+    ) -> Result<crate::brain::SwapReport, String> {
+        let mut bm = std::mem::take(&mut self.brains.0);
+        let res = bm.swap_brain(pid, wasm_bytes, self, world, snap);
+        self.brains.0 = bm;
+        if let Ok(ref rep) = res {
+            let nm = self.polity_name(pid).to_string();
+            self.push_log(
+                Some(pid),
+                format!("{nm} loads WASM brain '{}' ({} bytes).", rep.brain_name, rep.wasm_bytes_len),
+            );
+        }
+        res
+    }
+
+    /// Load a `.wasm` personality file from disk into polity `pid`.
+    pub fn load_wasm_brain_file(
+        &mut self,
+        pid: usize,
+        path: &std::path::Path,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+    ) -> Result<crate::brain::SwapReport, String> {
+        let mut bm = std::mem::take(&mut self.brains.0);
+        let res = bm.load_brain_file(pid, path, self, world, snap);
+        self.brains.0 = bm;
+        if let Ok(ref rep) = res {
+            let nm = self.polity_name(pid).to_string();
+            self.push_log(
+                Some(pid),
+                format!("{nm} loads WASM brain '{}' ({} bytes).", rep.brain_name, rep.wasm_bytes_len),
+            );
+        }
+        res
+    }
+
+    /// True if polity `pid` is controlled by an embedded WASM brain.
+    pub fn has_wasm_brain(&self, pid: usize) -> bool {
+        self.brains.0.has_brain(pid)
+    }
+
+    /// Active WASM brain name for polity `pid`, if any.
+    pub fn wasm_brain_name(&self, pid: usize) -> Option<&str> {
+        self.brains.0.brain_info(pid).map(|b| b.name.as_str())
+    }
+
+    /// Remove any embedded WASM brain from polity `pid` (restoring the built-in Rust AI).
+    pub fn remove_wasm_brain(&mut self, pid: usize) {
+        self.brains.0.remove_brain(pid);
+    }
+
+    /// Parse a comma-separated brain spec like `"Russia:bismarck,Britain:nelson,Austria:napoleon"`
+    /// (or `"all:bismarck"` for every non-player AI polity) and load matching `.wasm` brains.
+    pub fn apply_wasm_brains_from_spec(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        spec: &str,
+    ) -> Vec<String> {
+        let mut msgs = Vec::new();
+        for entry in spec.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((who, brain_ref)) = entry.split_once(':') else {
+                msgs.push(format!("NF_AI_BRAINS: ignoring invalid entry {entry:?} (expected Nation:brain)"));
+                continue;
+            };
+            let who = who.trim();
+            let brain_ref = brain_ref.trim();
+            let Some(path) = crate::brain::find_brain_wasm(brain_ref) else {
+                msgs.push(format!("NF_AI_BRAINS: brain {brain_ref:?} not found for {who}"));
+                continue;
+            };
+            let targets: Vec<usize> = if who.eq_ignore_ascii_case("all") || who == "*" {
+                self.polities
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive && !p.is_player)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else if let Some(pid) = self
+                .polities
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(who))
+            {
+                vec![pid]
+            } else {
+                msgs.push(format!("NF_AI_BRAINS: unknown polity {who:?}"));
+                continue;
+            };
+            for pid in targets {
+                if self.polities[pid].is_player {
+                    continue;
+                }
+                match self.load_wasm_brain_file(pid, &path, world, snap) {
+                    Ok(rep) => msgs.push(format!(
+                        "NF_AI_BRAINS: {} -> '{}' ({} B, {} dry-run cmds)",
+                        self.polity_name(pid),
+                        rep.brain_name,
+                        rep.wasm_bytes_len,
+                        rep.dry_run_cmds
+                    )),
+                    Err(e) => msgs.push(format!(
+                        "NF_AI_BRAINS: failed loading {brain_ref:?} for {}: {e}",
+                        self.polity_name(pid)
+                    )),
+                }
+            }
+        }
+        msgs
+    }
+
+    /// Execute one fog-honest tick of polity `pid`'s embedded WASM brain and apply its commands.
+    pub(crate) fn step_wasm_brain(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
+        let mut bm = std::mem::take(&mut self.brains.0);
+        let res = bm.step_brain(pid, self, world, snap);
+        self.brains.0 = bm;
+        match res {
+            Some(Ok(report)) => {
+                for (k, cmd) in report.commands.into_iter().enumerate() {
+                    if let Some(action) = cmd.into_command_action() {
+                        let _ = self.apply_command(world, snap, crate::command::PlayerCommand::new(pid, k as u32, action));
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                let nm = self.polity_name(pid).to_string();
+                self.push_log(Some(pid), format!("{nm} WASM brain error: {err}"));
+            }
+            None => {}
         }
     }
 
@@ -16028,7 +16177,7 @@ impl Campaign {
 
         // 0. Alliance strain: endgame balance-of-power breaks & graduated subsidy demands.
         for a in 0..n {
-            if self.polities[a].is_player || !self.polities[a].alive {
+            if self.polities[a].is_player || !self.polities[a].alive || self.has_wasm_brain(a) {
                 continue;
             }
             for b in 0..n {
@@ -16120,7 +16269,7 @@ impl Campaign {
                 .filter(|&p| p != h && self.polities[p].alive && !self.are_allied(p, h))
                 .collect();
             for &a in &candidates {
-                if self.polities[a].is_player {
+                if self.polities[a].is_player || self.has_wasm_brain(a) {
                     continue;
                 }
                 for &b in &candidates {
@@ -16177,7 +16326,7 @@ impl Campaign {
                 .collect();
             for pl in living_humans {
                 for &a in &candidates {
-                    if a == pl || self.polities[a].is_player || self.dip_state(a, pl) != DipState::Peace {
+                    if a == pl || self.polities[a].is_player || self.has_wasm_brain(a) || self.dip_state(a, pl) != DipState::Peace {
                         continue;
                     }
                     if !has_prop(&self.proposals, a, pl)
@@ -16207,7 +16356,7 @@ impl Campaign {
         } else {
             // Normal bilateral alliances: peaceful realms with low friction / shared enemies bond.
             for a in 0..n {
-                if self.polities[a].is_player || !self.polities[a].alive || !self.allies_of(a).is_empty() {
+                if self.polities[a].is_player || !self.polities[a].alive || self.has_wasm_brain(a) || !self.allies_of(a).is_empty() {
                     continue;
                 }
                 for b in 0..n {
@@ -16262,7 +16411,7 @@ impl Campaign {
 
         // 2. Organic war declarations driven by border friction & frontier ambition.
         for a in 0..n {
-            if self.polities[a].is_player || !self.polities[a].alive {
+            if self.polities[a].is_player || !self.polities[a].alive || self.has_wasm_brain(a) {
                 continue;
             }
             let cur_wars = self.enemies_of(a).len();
@@ -16345,7 +16494,7 @@ impl Campaign {
 
         // 3. Peace treaties: exhausted realms sue for peace, clear winners dictate terms.
         for a in 0..n {
-            if self.polities[a].is_player || !self.polities[a].alive {
+            if self.polities[a].is_player || !self.polities[a].alive || self.has_wasm_brain(a) {
                 continue;
             }
             let exhausted = self.polities[a].manpower_health() < 0.42

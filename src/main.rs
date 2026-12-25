@@ -3862,6 +3862,11 @@ impl App {
             self.start_menu.era = Era::Napoleonic;
         }
         self.campaign = Campaign::new_for_player(&self.world, self.era, theater, if is_any_tut { 0 } else { player_idx });
+        if let Ok(spec) = std::env::var("NF_AI_BRAINS") {
+            for msg in self.campaign.apply_wasm_brains_from_spec(&self.world, &self.snapshot, &spec) {
+                eprintln!("{msg}");
+            }
+        }
         self.campaign.difficulty = if is_tut {
             Difficulty::Relaxed
         } else if drill.is_some() {
@@ -4105,6 +4110,11 @@ impl App {
                             self.alert_tracker.reset();
                             match h.start_match(&mut self.campaign, &self.world, &self.snapshot) {
                                 Ok(SessionPhase::Playing) => {
+                                    if let Ok(spec) = std::env::var("NF_AI_BRAINS") {
+                                        for msg in self.campaign.apply_wasm_brains_from_spec(&self.world, &self.snapshot, &spec) {
+                                            eprintln!("{msg}");
+                                        }
+                                    }
                                     let pause_msg = if resumed {
                                         format!("Day {:.0} — resumed, awaiting orders", self.campaign.sim_days)
                                     } else {

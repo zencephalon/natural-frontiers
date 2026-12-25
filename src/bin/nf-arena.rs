@@ -6,6 +6,9 @@
 //! per-nation fog-filtered briefings + 2D tactical PNG maps and submits
 //! structured orders, diplomatic chat/DMs, and ready votes.
 
+use natural_frontiers::brain::{
+    build_observation, compile_rust_brain, default_sdk_path, find_brain_wasm, BrainManager,
+};
 use natural_frontiers::campaign::stakes::{
     SUPREMACY_DAYS, SUPREMACY_MIN_DAY, SUPREMACY_RATIO, TRADE_HEGEMONY_DAYS,
     TRADE_HEGEMONY_MIN_WORLD_GOLD, TRADE_HEGEMONY_RATIO,
@@ -155,6 +158,13 @@ struct AgentSeat {
     general_dispatches: Vec<GeneralDispatch>,
     last_seen_dispatch_idx: usize,
     last_briefing_day: f64,
+    brain_mgr: BrainManager,
+    brain_cadence_days: f64,
+    last_brain_tick_day: f64,
+    brain_source: Option<String>,
+    brain_rev: u32,
+    brain_pending_seqs: Vec<(u32, String)>,
+    brain_recent_results: Vec<String>,
 }
 
 struct ArenaState {
@@ -254,6 +264,13 @@ fn main() {
             general_dispatches: Vec::new(),
             last_seen_dispatch_idx: 0,
             last_briefing_day: -1.0,
+            brain_mgr: BrainManager::default(),
+            brain_cadence_days: 2.5,
+            last_brain_tick_day: -10.0,
+            brain_source: None,
+            brain_rev: 0,
+            brain_pending_seqs: Vec::new(),
+            brain_recent_results: Vec::new(),
         });
     }
 
@@ -285,6 +302,71 @@ fn main() {
                 let res = seat.client.poll(&mut seat.campaign, world, 0.025);
                 for (seq, r) in res.command_results {
                     seat.cmd_results.insert(seq, r);
+                }
+                // Drain acks/rejects for commands emitted by this seat's active WASM brain.
+                if !seat.brain_pending_seqs.is_empty() {
+                    let sim_d = seat.campaign.sim_days;
+                    let mut still_pending = Vec::new();
+                    for (seq, label) in seat.brain_pending_seqs.drain(..) {
+                        if let Some(res) = seat.cmd_results.remove(&seq) {
+                            let line = match res {
+                                Ok(ack) => format!("D{sim_d:.1} [OK] {label}: {}", ack.message),
+                                Err(e) => format!("D{sim_d:.1} [ERR] {label}: {e}"),
+                            };
+                            seat.brain_recent_results.push(line);
+                            if seat.brain_recent_results.len() > 20 {
+                                let drop_n = seat.brain_recent_results.len() - 20;
+                                seat.brain_recent_results.drain(0..drop_n);
+                            }
+                        } else {
+                            still_pending.push((seq, label));
+                        }
+                    }
+                    seat.brain_pending_seqs = still_pending;
+                }
+                // Tick live WASM brain while unpaused (at seat.brain_cadence_days interval).
+                let seat_alive = seat
+                    .campaign
+                    .polities
+                    .get(seat.polity_idx)
+                    .is_some_and(|p| p.alive);
+                if seat_alive
+                    && seat.client.phase() == SessionPhase::Playing
+                    && !seat.client.pause.paused
+                    && seat.campaign.game_over.is_none()
+                    && seat.brain_mgr.has_brain(seat.polity_idx)
+                    && seat.campaign.sim_days - seat.last_brain_tick_day >= seat.brain_cadence_days
+                {
+                    seat.last_brain_tick_day = seat.campaign.sim_days;
+                    match seat.brain_mgr.step_brain(
+                        seat.polity_idx,
+                        &seat.campaign,
+                        world,
+                        &seat.client.host_snapshot,
+                    ) {
+                        Some(Ok(rep)) => {
+                            for cmd in rep.commands {
+                                let label = format!("{cmd:?}");
+                                let short: String = label.chars().take(60).collect();
+                                if let Some(action) = cmd.into_command_action() {
+                                    if let Ok(seq) = seat.client.send_command(action) {
+                                        seat.brain_pending_seqs.push((seq, short));
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let sim_d = seat.campaign.sim_days;
+                            eprintln!("[nf-arena] {} WASM brain trap on D{sim_d:.1}: {e}", seat.name);
+                            seat.brain_recent_results
+                                .push(format!("D{sim_d:.1} [TRAP] {e}"));
+                            if seat.brain_recent_results.len() > 20 {
+                                let drop_n = seat.brain_recent_results.len() - 20;
+                                seat.brain_recent_results.drain(0..drop_n);
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 if !seat.claimed_sent && seat.client.my_player_id.is_some() {
                     if seat.client.claim_polity(Some(seat.polity_idx)).is_ok()
@@ -402,6 +484,14 @@ fn route_request(
         ("GET", p) if p.starts_with("/briefing/") => {
             let nation = &p["/briefing/".len()..];
             handle_briefing(nation, query, state)
+        }
+        ("GET", p) if p.starts_with("/state/") => {
+            let nation = &p["/state/".len()..];
+            handle_state(nation, state)
+        }
+        ("POST", p) if p.starts_with("/brain/") => {
+            let nation = &p["/brain/".len()..];
+            handle_brain(nation, body, state)
         }
         ("POST", "/dump_pulse") => {
             #[derive(Deserialize, Default)]
@@ -640,6 +730,14 @@ fn build_status_json(st: &ArenaState) -> Value {
                 "unread_chat": unread_chat,
                 "has_view": s.client.view.is_some(),
                 "disconnected": s.client.disconnected,
+                "brain": s.brain_mgr.brain_info(s.polity_idx).map(|b| json!({
+                    "name": b.name,
+                    "rev": s.brain_rev,
+                    "ticks": b.ticks,
+                    "total_cmds": b.total_cmds,
+                    "last_fuel_used": b.last_fuel_used,
+                    "last_error": b.last_error,
+                })),
             })
         })
         .collect();
@@ -806,6 +904,10 @@ fn build_events_json(st: &ArenaState) -> Value {
                 "generals_assigned": s.generals.len(),
                 "has_doctrine": s.default_doctrine.is_some(),
                 "new_dispatches": new_dispatches,
+                "brain_name": s.brain_mgr.brain_info(me).map(|b| b.name.clone()),
+                "brain_rev": s.brain_rev,
+                "brain_ticks": s.brain_mgr.brain_info(me).map_or(0, |b| b.ticks),
+                "brain_error": s.brain_mgr.brain_info(me).and_then(|b| b.last_error.clone()),
             })
         })
         .collect();
@@ -822,6 +924,231 @@ fn build_events_json(st: &ArenaState) -> Value {
         "nuclear_programs": nuclear_json,
         "seats": seats_json,
     })
+}
+
+fn handle_state(nation_key: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+    let st = state.lock().unwrap();
+    let Some(seat) = st
+        .seats
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(nation_key) || s.slug.eq_ignore_ascii_case(nation_key))
+    else {
+        return (404, json!({ "error": format!("unknown nation {nation_key:?}") }));
+    };
+    let obs = build_observation(
+        &seat.campaign,
+        &st.world,
+        &seat.client.host_snapshot,
+        seat.polity_idx,
+    );
+    let brain_info = seat.brain_mgr.brain_info(seat.polity_idx).map(|b| {
+        json!({
+            "active": true,
+            "name": b.name,
+            "rev": seat.brain_rev,
+            "wasm_bytes": b.wasm_bytes,
+            "ticks": b.ticks,
+            "total_cmds": b.total_cmds,
+            "last_fuel_used": b.last_fuel_used,
+            "cadence_days": seat.brain_cadence_days,
+            "last_logs": b.last_logs,
+            "last_error": b.last_error,
+            "recent_results": seat.brain_recent_results,
+            "has_source": seat.brain_source.is_some(),
+        })
+    });
+    (
+        200,
+        json!({
+            "nation": seat.name,
+            "slug": seat.slug,
+            "polity": seat.polity_idx,
+            "sim_days": (seat.campaign.sim_days * 10.0).round() / 10.0,
+            "paused": seat.client.pause.paused,
+            "game_over": seat.campaign.game_over,
+            "brain": brain_info.unwrap_or_else(|| json!({ "active": false, "rev": seat.brain_rev })),
+            "observation": obs,
+        }),
+    )
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn handle_brain(nation_key: &str, body: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct BrainSwapReq {
+        #[serde(default)]
+        disable: bool,
+        #[serde(default)]
+        personality: Option<String>,
+        #[serde(default)]
+        rust_source: Option<String>,
+        #[serde(default)]
+        wasm_base64: Option<String>,
+        #[serde(default)]
+        cadence_days: Option<f64>,
+    }
+
+    let req: BrainSwapReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return (400, json!({ "ok": false, "stage": "parse", "error": format!("bad json: {e}") })),
+    };
+
+    // Quick nation existence check before spending time compiling.
+    let seat_idx = {
+        let st = state.lock().unwrap();
+        match st
+            .seats
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(nation_key) || s.slug.eq_ignore_ascii_case(nation_key))
+        {
+            Some(i) => i,
+            None => return (404, json!({ "ok": false, "error": format!("unknown nation {nation_key:?}") })),
+        }
+    };
+
+    if req.disable {
+        let mut st = state.lock().unwrap();
+        let seat = &mut st.seats[seat_idx];
+        seat.brain_mgr.remove_brain(seat.polity_idx);
+        seat.brain_source = None;
+        eprintln!("[nf-arena] {} disabled WASM brain", seat.name);
+        return (200, json!({ "ok": true, "disabled": true, "nation": seat.name }));
+    }
+
+    // Compile or load WASM bytes OUTSIDE the mutex so `rustc` never stalls the polling loop.
+    let (wasm_bytes, saved_source): (Vec<u8>, Option<String>) = if let Some(src) = req.rust_source {
+        let sdk = default_sdk_path();
+        match compile_rust_brain(&src, &sdk) {
+            Ok(bytes) => (bytes, Some(src)),
+            Err(e) => {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "stage": "compile",
+                        "error": e,
+                    }),
+                );
+            }
+        }
+    } else if let Some(b64) = req.wasm_base64 {
+        match decode_base64(&b64) {
+            Ok(bytes) => (bytes, None),
+            Err(e) => {
+                return (
+                    400,
+                    json!({ "ok": false, "stage": "decode", "error": e }),
+                );
+            }
+        }
+    } else if let Some(pers) = req.personality {
+        let Some(path) = find_brain_wasm(&pers) else {
+            return (
+                404,
+                json!({
+                    "ok": false,
+                    "stage": "load",
+                    "error": format!("unknown personality {pers:?} (expected napoleon, nelson, bismarck, or .wasm path)")
+                }),
+            );
+        };
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    500,
+                    json!({ "ok": false, "stage": "load", "error": format!("read {}: {e}", path.display()) }),
+                );
+            }
+        };
+        // Also attach matching brains/<stem>.rs source if present so coder agents can inspect/evolve it.
+        let stem = pers.trim().trim_end_matches(".wasm");
+        let rs_src = [
+            PathBuf::from(format!("brains/{stem}.rs")),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("brains/{stem}.rs")),
+        ]
+        .into_iter()
+        .find_map(|p| fs::read_to_string(p).ok());
+        (bytes, rs_src)
+    } else {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "stage": "parse",
+                "error": "specify one of 'rust_source', 'wasm_base64', 'personality', or 'disable': true"
+            }),
+        );
+    };
+
+    // Dry-run validate against live fog-honest state and atomically hot-swap.
+    let mut st = state.lock().unwrap();
+    let ArenaState { world, seats, .. } = &mut *st;
+    let seat = &mut seats[seat_idx];
+    match seat.brain_mgr.swap_brain(
+        seat.polity_idx,
+        wasm_bytes,
+        &seat.campaign,
+        world,
+        &seat.client.host_snapshot,
+    ) {
+        Ok(rep) => {
+            seat.brain_rev += 1;
+            seat.brain_source = saved_source;
+            if let Some(cad) = req.cadence_days {
+                seat.brain_cadence_days = cad.clamp(1.0, 15.0);
+            }
+            // Schedule an immediate first tick once unpaused.
+            seat.last_brain_tick_day = seat.campaign.sim_days - seat.brain_cadence_days;
+            eprintln!(
+                "[nf-arena] {} hot-swapped brain rev {} '{}' ({} B, {} fuel, {} dry-run cmds)",
+                seat.name, seat.brain_rev, rep.brain_name, rep.wasm_bytes_len, rep.dry_run_fuel, rep.dry_run_cmds
+            );
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "nation": seat.name,
+                    "rev": seat.brain_rev,
+                    "cadence_days": seat.brain_cadence_days,
+                    "report": rep,
+                }),
+            )
+        }
+        Err(e) => (
+            400,
+            json!({
+                "ok": false,
+                "stage": "dry_run",
+                "error": e,
+            }),
+        ),
+    }
 }
 
 fn handle_briefing(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
