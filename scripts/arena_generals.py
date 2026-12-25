@@ -85,7 +85,8 @@ def build_decision_request(
         "- Strictly obey each General's Commander's Intent and Autonomy mode (active = may pursue, flank, or seize war targets; reactive = defensive/opportunistic only).",
         "- Prefer `keep_order` unless immediate battlefield geometry, flanking, relief, pursuit of a weaker/broken enemy, or saving an endangered corps clearly warrants changing orders right now.",
         "- Avoid pointless oscillation or abandoning strong entrenchment (>60%) unless threatened, flanking, relieving a siege, or explicitly directed by the Ruler's Intent.",
-        "- Flanking an enemy already pinned in combat deals heavy bonus damage; retreating beaten/cut-off armies saves them from annihilation.",
+        "- Flanking an enemy already pinned in combat deals heavy bonus damage (1.45x-1.68x); retreating beaten/cut-off armies saves them from annihilation.",
+        "- Against a garrisoned Fortress/Bastion or across a RIVER CROSSING, prefer `envelop_*` (2-leg curved flank onto the clear river bank for FLANKED + encircled siege speed) or `stage_*` (wait for a trailing friendly corps) over sending one lone corps headlong into `seize_*`!",
     ]
     if with_map and tactical.get("map_path"):
         lines.append(

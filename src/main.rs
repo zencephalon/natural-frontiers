@@ -8064,6 +8064,38 @@ impl App {
         if c.game_over.is_some() {
             return;
         }
+        let mut active_clocks: Vec<(f32, String)> = Vec::new();
+        if let Some(cl) = c.supremacy.filter(|cl| cl.polity < c.polities.len()) {
+            active_clocks.push((cl.days_left(), format!("{} Supremacy", c.polity_name(cl.polity))));
+        }
+        if let Some(cl) = c.trade_hegemony.filter(|cl| cl.polity < c.polities.len()) {
+            active_clocks.push((cl.days_left(), format!("{} Trade", c.polity_name(cl.polity))));
+        }
+        for (pid, frac) in c.nuclear_programs() {
+            let rem_rp = (TechId::NuclearWeapons.cost_rp() * (1.0 - frac)).max(0.0);
+            let (rb, ru, rf) = c.polity_research_rate(pid);
+            let eta = rem_rp / (rb + ru + rf).max(0.1);
+            active_clocks.push((eta, format!("{} Nuclear", c.polity_name(pid))));
+        }
+        if active_clocks.len() >= 2 {
+            active_clocks.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let delta = (active_clocks[1].0 - active_clocks[0].0).max(0.0);
+            let area = egui::Area::new(egui::Id::new("victory_race_banner"))
+                .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    card_frame(CARD_BG, BRASS_BRIGHT, egui::Margin::symmetric(14.0, 5.0)).show(ui, |ui| {
+                        let s = scale_of(ui);
+                        let line = format!(
+                            "Victory Race: {} (~{:.0}d) leads {} (~{:.0}d) by ~{:.0}d",
+                            active_clocks[0].1, active_clocks[0].0, active_clocks[1].1, active_clocks[1].0, delta
+                        );
+                        ui.label(RichText::new(line).font(font_bold(11.5 * s)).color(BRASS_BRIGHT));
+                    });
+                });
+            self.hud.top_stack_y = area.response.rect.bottom() + 6.0;
+        }
+
         if let Some(claim) = c.supremacy.filter(|cl| cl.polity < c.polities.len()) {
             let mine = !self.is_observer() && claim.polity == self.player();
             let share = c.polity_power_shares().get(claim.polity).copied().unwrap_or(0.0) * 100.0;

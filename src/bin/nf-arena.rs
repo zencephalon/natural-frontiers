@@ -1393,26 +1393,74 @@ fn offset_latlon(lat: f32, lon: f32, bearing_rad: f32, dist_km: f32) -> (f32, f3
     (lat2, lon2)
 }
 
-fn find_flank_land_point(
+/// Compute a genuine 2-leg curved flanking / siege-envelopment route onto the clear river bank
+/// inside firing & capture range (`22..=29 km`) at `115..=160 deg` from the pinning axis.
+/// Returns `(optional_outer_swing_pt, final_attack_pt)`.
+fn find_curved_flank_route(
     world: &ContinuumWorld,
     era: Era,
-    from_lat: f32,
-    from_lon: f32,
+    army_lcomp: u32,
+    pin_lat: f32,
+    pin_lon: f32,
     tgt_lat: f32,
     tgt_lon: f32,
+    engage_km: f32,
     sign: f32,
-) -> Option<(f32, f32)> {
-    let brg_to_tgt = bearing_deg(from_lat, from_lon, tgt_lat, tgt_lon).to_radians();
-    // Place waypoint ~95-120km off to the left (-1) or right (+1) flank of the target
-    // relative to our approach axis so our corps swings in from a >=100 deg angle.
-    for &(angle_deg, dist_km) in &[(62.0f32, 105.0f32), (80.0, 115.0), (45.0, 90.0), (95.0, 95.0)] {
-        let flank_brg = brg_to_tgt + sign * angle_deg.to_radians() + std::f32::consts::PI;
-        let (la, lo) = offset_latlon(tgt_lat, tgt_lon, flank_brg, dist_km);
-        if world.is_land(la, lo, era) {
-            return Some((la, lo));
+) -> Option<(Option<(f32, f32)>, (f32, f32))> {
+    let pin_brg = bearing_deg(tgt_lat, tgt_lon, pin_lat, pin_lon).to_radians();
+    let attack_dist = (engage_km * 0.70).clamp(22.0, 29.0);
+    let same_lc = |la: f32, lo: f32| -> bool {
+        if !world.is_land(la, lo, era) {
+            return false;
+        }
+        if army_lcomp == 0 {
+            return true;
+        }
+        let (x, y) = world.latlon_to_px(la, lo);
+        let tc = world.land_component(x, y, era);
+        tc != 0 && tc == army_lcomp
+    };
+
+    // Pass 1: strictly require clear river bank (`!has_river_crossing_at_least`) so we avoid
+    // fording penalties and count toward siege encirclement. Pass 2: fallback without river filter.
+    let mut final_pt: Option<(f32, f32)> = None;
+    for require_clear_bank in [true, false] {
+        for &(angle_deg, dist_km) in &[
+            (150.0f32, attack_dist),
+            (130.0, attack_dist),
+            (165.0, attack_dist),
+            (112.0, attack_dist),
+            (140.0, 22.0),
+        ] {
+            let att_brg = pin_brg + sign * angle_deg.to_radians();
+            let (la, lo) = offset_latlon(tgt_lat, tgt_lon, att_brg, dist_km);
+            if !same_lc(la, lo) {
+                continue;
+            }
+            if require_clear_bank && world.has_river_crossing_at_least((la, lo), (tgt_lat, tgt_lon), 1) {
+                continue;
+            }
+            final_pt = Some((la, lo));
+            break;
+        }
+        if final_pt.is_some() {
+            break;
         }
     }
-    None
+    let att_pt = final_pt?;
+
+    // Outer swing point (~80km off-axis) so the flanking corps curves wide outside enemy fire
+    // before closing in on Leg 2 (`append: true`).
+    let mut swing_pt: Option<(f32, f32)> = None;
+    for &(angle_deg, dist_km) in &[(82.0f32, 82.0f32), (95.0, 78.0), (68.0, 75.0)] {
+        let sw_brg = pin_brg + sign * angle_deg.to_radians();
+        let (sla, slo) = offset_latlon(tgt_lat, tgt_lon, sw_brg, dist_km);
+        if same_lc(sla, slo) {
+            swing_pt = Some((sla, slo));
+            break;
+        }
+    }
+    Some((swing_pt, att_pt))
 }
 
 fn query_has_flag(query: &str, key: &str) -> bool {
@@ -1815,66 +1863,222 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
             }
         }
 
-        // 6. Flank maneuver around closest hostile army within 320km (active autonomy only)
+        // 6. Curved 2-leg pincer flank around closest hostile army within 450km (active autonomy only)
+        let engage_km = c.polity_effects(me).army_engage_km;
         if is_active {
-            if let Some((e, _d, _)) = hostile_armies.iter().find(|(e, d, _)| !e.embarked && *d >= 55.0 && *d <= 320.0 && same_land(e.lat, e.lon)) {
-                if let Some((fla, flo)) = find_flank_land_point(&st.world, c.era, a.lat, a.lon, e.lat, e.lon, -1.0) {
-                    push_cand(
-                        format!("flank_left_a{}", e.id),
-                        format!(
-                            "Maneuver overland to left flank of hostile A#{} [{}] at ({:.1}N,{:.1}E) to envelop",
-                            e.id,
-                            c.polity_name(e.owner),
-                            fla.to_degrees(),
-                            flo.to_degrees()
-                        ),
-                        vec![
-                            json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
-                            json!({
+            if let Some((e, _d, _)) = hostile_armies.iter().find(|(e, d, _)| !e.embarked && *d >= 45.0 && *d <= 450.0 && same_land(e.lat, e.lon)) {
+                // Anchor the flank angle off the closest friendly corps already engaging/approaching `e`,
+                // so our corps closes from >=115 deg opposite them for guaranteed FLANKED bonus.
+                let (pin_lat, pin_lon) = friendly_armies
+                    .iter()
+                    .filter(|(f, _, _)| great_circle_km(f.lat, f.lon, e.lat, e.lon) <= 180.0)
+                    .min_by(|x, y| {
+                        great_circle_km(x.0.lat, x.0.lon, e.lat, e.lon)
+                            .total_cmp(&great_circle_km(y.0.lat, y.0.lon, e.lat, e.lon))
+                    })
+                    .map_or((a.lat, a.lon), |(f, _, _)| (f.lat, f.lon));
+                for &(sign, side) in &[(-1.0f32, "left"), (1.0f32, "right")] {
+                    if let Some((swing_opt, (ala, alo))) = find_curved_flank_route(
+                        &st.world,
+                        c.era,
+                        army_lcomp,
+                        pin_lat,
+                        pin_lon,
+                        e.lat,
+                        e.lon,
+                        engage_km,
+                        sign,
+                    ) {
+                        let mut cmds = vec![json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"})];
+                        if let Some((sla, slo)) = swing_opt {
+                            cmds.push(json!({
                                 "cmd": "order_army",
                                 "army_id": a.id,
-                                "lat": (fla.to_degrees() * 100.0).round() / 100.0,
-                                "lon": (flo.to_degrees() * 100.0).round() / 100.0,
-                                "overland": true
-                            }),
-                        ],
-                    );
-                } else if let Some((fla, flo)) = find_flank_land_point(&st.world, c.era, a.lat, a.lon, e.lat, e.lon, 1.0) {
-                    push_cand(
-                        format!("flank_right_a{}", e.id),
-                        format!(
-                            "Maneuver overland to right flank of hostile A#{} [{}] at ({:.1}N,{:.1}E) to envelop",
-                            e.id,
-                            c.polity_name(e.owner),
-                            fla.to_degrees(),
-                            flo.to_degrees()
-                        ),
-                        vec![
-                            json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"}),
-                            json!({
+                                "lat": (sla.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (slo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true,
+                                "append": false
+                            }));
+                            cmds.push(json!({
                                 "cmd": "order_army",
                                 "army_id": a.id,
-                                "lat": (fla.to_degrees() * 100.0).round() / 100.0,
-                                "lon": (flo.to_degrees() * 100.0).round() / 100.0,
+                                "lat": (ala.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (alo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true,
+                                "append": true
+                            }));
+                        } else {
+                            cmds.push(json!({
+                                "cmd": "order_army",
+                                "army_id": a.id,
+                                "lat": (ala.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (alo.to_degrees() * 100.0).round() / 100.0,
                                 "overland": true
-                            }),
-                        ],
-                    );
+                            }));
+                        }
+                        push_cand(
+                            format!("flank_{side}_a{}", e.id),
+                            format!(
+                                "2-leg curved {side} pincer into firing range ({:.1}N,{:.1}E, clear bank) behind hostile A#{} [{}] to trigger FLANKED",
+                                ala.to_degrees(),
+                                alo.to_degrees(),
+                                e.id,
+                                c.polity_name(e.owner),
+                            ),
+                            cmds,
+                        );
+                        break;
+                    }
                 }
             }
         }
 
-        // 7. Seize closest enemy city on the same landmass (active autonomy & strictly at_war_polities)
+        // 7. Siege warfare against closest enemy cities on the same landmass:
+        //    provide clear-bank curved envelopment, staging rally against defended forts, and direct assault.
         if is_active {
             for (ci, d, dir) in enemy_cities.iter().filter(|(ci, _, _)| same_land(ci.lat, ci.lon)).take(2) {
-                if *d < 30.0 || *d > 550.0 {
+                if *d < 28.0 || *d > 550.0 {
                     continue;
                 }
                 let cslug = slugify(&ci.name);
+                let garrison_k: f32 = hostile_armies
+                    .iter()
+                    .filter(|(e, _, _)| !e.embarked && great_circle_km(e.lat, e.lon, ci.lat, ci.lon) <= 65.0)
+                    .map(|(e, _, _)| e.men_k)
+                    .sum();
+                let fort_lbl = match ci.fort_level() {
+                    2 => "Bastion",
+                    1 => "Fort",
+                    _ => "",
+                };
+                let river_warn = st.world.has_river_crossing_at_least((a.lat, a.lon), (ci.lat, ci.lon), 1);
+                let mut tags: Vec<String> = Vec::new();
+                if garrison_k > 1.0 {
+                    tags.push(format!("~{:.0}k garrison", garrison_k));
+                }
+                if !fort_lbl.is_empty() {
+                    tags.push(fort_lbl.to_string());
+                }
+                if river_warn {
+                    tags.push("RIVER CROSSING".to_string());
+                }
+                let intel = if tags.is_empty() {
+                    "UNDEFENDED".to_string()
+                } else {
+                    tags.join(", ")
+                };
+
+                // Offer curved clear-bank siege envelopment when the city is defended, fortified,
+                // across a river, or already being approached by another friendly corps.
+                let ally_near_city = friendly_armies
+                    .iter()
+                    .filter(|(f, _, _)| great_circle_km(f.lat, f.lon, ci.lat, ci.lon) <= 220.0)
+                    .min_by(|x, y| {
+                        great_circle_km(x.0.lat, x.0.lon, ci.lat, ci.lon)
+                            .total_cmp(&great_circle_km(y.0.lat, y.0.lon, ci.lat, ci.lon))
+                    });
+                if garrison_k > 1.0 || ci.fort_level() > 0 || river_warn || ally_near_city.is_some() {
+                    let (pin_lat, pin_lon) = ally_near_city.map_or((a.lat, a.lon), |(f, _, _)| (f.lat, f.lon));
+                    if let Some((swing_opt, (ala, alo))) = find_curved_flank_route(
+                        &st.world,
+                        c.era,
+                        army_lcomp,
+                        pin_lat,
+                        pin_lon,
+                        ci.lat,
+                        ci.lon,
+                        engage_km,
+                        1.0,
+                    )
+                    .or_else(|| {
+                        find_curved_flank_route(
+                            &st.world,
+                            c.era,
+                            army_lcomp,
+                            pin_lat,
+                            pin_lon,
+                            ci.lat,
+                            ci.lon,
+                            engage_km,
+                            -1.0,
+                        )
+                    }) {
+                        let mut cmds = vec![json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"})];
+                        if let Some((sla, slo)) = swing_opt {
+                            cmds.push(json!({
+                                "cmd": "order_army",
+                                "army_id": a.id,
+                                "lat": (sla.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (slo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true,
+                                "append": false
+                            }));
+                            cmds.push(json!({
+                                "cmd": "order_army",
+                                "army_id": a.id,
+                                "lat": (ala.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (alo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true,
+                                "append": true
+                            }));
+                        } else {
+                            cmds.push(json!({
+                                "cmd": "order_army",
+                                "army_id": a.id,
+                                "lat": (ala.to_degrees() * 100.0).round() / 100.0,
+                                "lon": (alo.to_degrees() * 100.0).round() / 100.0,
+                                "overland": true
+                            }));
+                        }
+                        push_cand(
+                            format!("envelop_{cslug}"),
+                            format!(
+                                "2-leg curved siege envelopment of {} [{} | {intel}] onto clear river bank ({:.1}N,{:.1}E) for FLANKED & +35% encircled siege",
+                                ci.name,
+                                c.polity_name(ci.owner),
+                                ala.to_degrees(),
+                                alo.to_degrees(),
+                            ),
+                            cmds,
+                        );
+                    }
+                }
+
+                // Offer staging rally outside firing range when facing a strong defended city
+                // and a friendly corps is marching up behind us (avoid piecemeal feeding!).
+                let trailing_ally = friendly_armies.iter().any(|(f, df, _)| {
+                    *df >= 55.0
+                        && *df <= 300.0
+                        && great_circle_km(f.lat, f.lon, ci.lat, ci.lon) > *d + 25.0
+                });
+                if (garrison_k >= a.men_k * 0.65 || ci.fort_level() >= 1) && *d <= 160.0 && *d >= 50.0 && trailing_ally {
+                    let brg_back = bearing_deg(ci.lat, ci.lon, a.lat, a.lon).to_radians();
+                    let (rla, rlo) = offset_latlon(ci.lat, ci.lon, brg_back, 75.0);
+                    if same_land(rla, rlo) {
+                        push_cand(
+                            format!("stage_{cslug}"),
+                            format!(
+                                "Hold & stage 75km outside {} [{intel}] to await trailing friendly corps before joint assault",
+                                ci.name
+                            ),
+                            vec![
+                                json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "hold"}),
+                                json!({
+                                    "cmd": "order_army",
+                                    "army_id": a.id,
+                                    "lat": (rla.to_degrees() * 100.0).round() / 100.0,
+                                    "lon": (rlo.to_degrees() * 100.0).round() / 100.0,
+                                    "overland": true
+                                }),
+                            ],
+                        );
+                    }
+                }
+
                 push_cand(
                     format!("seize_{cslug}"),
                     format!(
-                        "Advance overland {d:.0}km {dir} to seize enemy city {} [{}]",
+                        "Advance directly overland {d:.0}km {dir} to seize {} [{} | {intel}]",
                         ci.name,
                         c.polity_name(ci.owner)
                     ),
@@ -1887,23 +2091,32 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
         }
 
         // 8. Tactical withdrawal to nearest safe own city on the same landmass
-        if let Some((ci, d, dir, _)) = own_cities
-            .iter()
-            .find(|(ci, d, _, thr)| *d > 65.0 && !*thr && same_land(ci.lat, ci.lon))
-            .or_else(|| own_cities.iter().find(|(ci, d, _, _)| *d > 65.0 && same_land(ci.lat, ci.lon)))
-        {
-            let cslug = slugify(&ci.name);
-            push_cand(
-                format!("retreat_{cslug}"),
-                format!(
-                    "Withdraw overland {d:.0}km {dir} toward friendly {} to recover supply & morale (Hold)",
-                    ci.name
-                ),
-                vec![
-                    json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "hold"}),
-                    json!({"cmd": "order_army", "army_id": a.id, "target": ci.name, "overland": true}),
-                ],
-            );
+        //    (skip if already retreating toward a friendly city to prevent Prague/Vienna oscillation).
+        let already_retreating_home = a.posture == UnitPosture::Hold
+            && a.waypoints.last().is_some_and(|&(wla, wlo, _)| {
+                own_cities
+                    .iter()
+                    .any(|(ci, _, _, _)| great_circle_km(wla, wlo, ci.lat, ci.lon) < 60.0)
+            });
+        if !already_retreating_home {
+            if let Some((ci, d, dir, _)) = own_cities
+                .iter()
+                .find(|(ci, d, _, thr)| *d > 65.0 && !*thr && same_land(ci.lat, ci.lon))
+                .or_else(|| own_cities.iter().find(|(ci, d, _, _)| *d > 65.0 && same_land(ci.lat, ci.lon)))
+            {
+                let cslug = slugify(&ci.name);
+                push_cand(
+                    format!("retreat_{cslug}"),
+                    format!(
+                        "Withdraw overland {d:.0}km {dir} toward friendly {} to recover supply & morale (Hold)",
+                        ci.name
+                    ),
+                    vec![
+                        json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "hold"}),
+                        json!({"cmd": "order_army", "army_id": a.id, "target": ci.name, "overland": true}),
+                    ],
+                );
+            }
         }
 
         let sup_str = match a.supply {
@@ -2692,23 +2905,28 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
     if let Some(go) = &c.game_over {
         let _ = writeln!(out, "\n**CAMPAIGN CONCLUDED:** {go}");
     }
+    let mut race_entries: Vec<(f32, String)> = Vec::new();
     if let Some(sup) = &c.supremacy {
         let holder = c.polity_name(sup.polity);
-        let _ = writeln!(
-            out,
-            "\n**POWER SUPREMACY CLAIM:** {holder} holds supremacy ({:.1} / {SUPREMACY_DAYS:.0} days held — {:.0}d left)!",
-            sup.progress_days,
-            sup.days_left()
-        );
+        let left = sup.days_left();
+        race_entries.push((
+            left,
+            format!(
+                "**{holder}** — Power Supremacy: **{left:.0}d left** ({:.1}/{SUPREMACY_DAYS:.0}d held)",
+                sup.progress_days
+            ),
+        ));
     }
     if let Some(tr) = &c.trade_hegemony {
         let holder = c.polity_name(tr.polity);
-        let _ = writeln!(
-            out,
-            "\n**TRADE HEGEMONY CLAIM:** {holder} holds trade hegemony ({:.1} / {TRADE_HEGEMONY_DAYS:.0} days held — {:.0}d left)!",
-            tr.progress_days,
-            tr.days_left()
-        );
+        let left = tr.days_left();
+        race_entries.push((
+            left,
+            format!(
+                "**{holder}** — Trade Hegemony: **{left:.0}d left** ({:.1}/{TRADE_HEGEMONY_DAYS:.0}d held)",
+                tr.progress_days
+            ),
+        ));
     }
     let nukes = c.nuclear_programs();
     for &(pid, frac) in &nukes {
@@ -2716,12 +2934,25 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         let rem_rp = (TechId::NuclearWeapons.cost_rp() * (1.0 - frac)).max(0.0);
         let (rb, ru, rf) = c.polity_research_rate(pid);
         let rate = (rb + ru + rf).max(0.1);
-        let _ = writeln!(
-            out,
-            "\n**NUCLEAR WEAPONS ALERT:** {holder} is researching Nuclear Weapons ({:.0}% complete, ~{:.0}d left at {rate:.1} RP/d)!",
-            frac * 100.0,
-            rem_rp / rate
-        );
+        let left = rem_rp / rate;
+        race_entries.push((
+            left,
+            format!(
+                "**{holder}** — Nuclear Weapons: **~{left:.0}d left** ({:.0}% complete at {rate:.1} RP/d)",
+                frac * 100.0
+            ),
+        ));
+    }
+    if !race_entries.is_empty() {
+        race_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let _ = writeln!(out, "\n## VICTORY RACE (Projected Days to Win — Soonest First)");
+        for (rank, (_, line)) in race_entries.iter().enumerate() {
+            let _ = writeln!(out, "- #{} {line}", rank + 1);
+        }
+        if race_entries.len() >= 2 {
+            let delta = (race_entries[1].0 - race_entries[0].0).max(0.0);
+            let _ = writeln!(out, "- *Margin between #1 and #2: ~{delta:.0} days!*");
+        }
     }
 
     // 0. Victory Conditions & Global Power/Trade Standings

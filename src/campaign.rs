@@ -926,11 +926,14 @@ impl City {
 
     /// Daily research points earned by a University here (`0` if unbuilt).
     pub fn university_rp(&self, base_uni_rp: f32) -> f32 {
-        if self.has_building(CityBuilding::University) {
-            base_uni_rp * self.civic_scale()
-        } else {
-            0.0
+        if !self.has_building(CityBuilding::University) || self.is_under_construction() || self.siege > 0.01 {
+            return 0.0;
         }
+        let blockade_mult = self
+            .harbour
+            .as_ref()
+            .map_or(1.0, |h| (1.0 - 0.50 * h.blockade.clamp(0.0, 1.0)).max(0.50));
+        base_uni_rp * self.civic_scale() * blockade_mult
     }
 
     /// Extra urban levy capacity (k men) provided by a Granary here (`0` if unbuilt).
@@ -15170,7 +15173,8 @@ impl Campaign {
             }
         }
         let cos_capture = (CAPTURE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
-        let mut attackers: Vec<(usize, f32)> = Vec::new();
+        let cos_encircle = (100.0_f32.to_radians()).cos();
+        let mut attackers: Vec<(usize, f32, f32, f32)> = Vec::new();
         let mut besiege = |owner: usize, siege: &mut f32, siege_by: &mut Option<usize>, lat: f32, lon: f32, capture_days: f32| -> Option<usize> {
             let wm = if owner < n { war_mask[owner] } else { 0 };
             if wm == 0 {
@@ -15190,7 +15194,7 @@ impl Campaign {
                 m &= m - 1;
                 for &(au, alat, alon, men) in &land_armies[army_off[ao]..army_off[ao + 1]] {
                     if su.dot(au) > cos_capture && !world.has_river_crossing_at_least((alat, alon), (lat, lon), 1) {
-                        attackers.push((ao, men));
+                        attackers.push((ao, men, alat, alon));
                     }
                 }
             }
@@ -15211,7 +15215,7 @@ impl Campaign {
                 // A friendly/allied garrison only contests besiegers it is actually at war with;
                 // truced or peaceful allies cannot act as an untouchable shield blocking a siege.
                 if defenders_mask != 0 {
-                    attackers.retain(|&(ao, _)| (war_mask[ao] & defenders_mask) == 0);
+                    attackers.retain(|&(ao, ..)| (war_mask[ao] & defenders_mask) == 0);
                 }
             }
             if attackers.is_empty() {
@@ -15231,10 +15235,54 @@ impl Campaign {
                 *siege_by = Some(att);
                 *siege = 0.0;
             }
+            // Multi-corps siege investment & encirclement bonus: surrounding a city from >=100 deg
+            // accelerates capture by +35%, plus +15% per extra besieging corps (up to +30%).
+            let att_fmask = if att < n { friend_mask[att] } else { 1u64 << att };
+            let cos_lat = lat.cos().max(0.15);
+            let mut dirs: Vec<(f32, f32)> = Vec::new();
+            for &(ao, _, alat, alon) in &attackers {
+                if (att_fmask & (1u64 << ao)) != 0 {
+                    let dy = alat - lat;
+                    let mut dx = alon - lon;
+                    if dx > std::f32::consts::PI {
+                        dx -= std::f32::consts::TAU;
+                    } else if dx < -std::f32::consts::PI {
+                        dx += std::f32::consts::TAU;
+                    }
+                    dx *= cos_lat;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 1e-5 {
+                        dirs.push((dx / len, dy / len));
+                    } else {
+                        dirs.push((0.0, 0.0));
+                    }
+                }
+            }
+            let mut encircled = false;
+            for p in 0..dirs.len() {
+                let (ax, ay) = dirs[p];
+                if ax == 0.0 && ay == 0.0 {
+                    continue;
+                }
+                for &(bx, by) in &dirs[p + 1..] {
+                    if bx == 0.0 && by == 0.0 {
+                        continue;
+                    }
+                    if ax * bx + ay * by <= cos_encircle {
+                        encircled = true;
+                        break;
+                    }
+                }
+                if encircled {
+                    break;
+                }
+            }
+            let extra_corps_bonus = ((dirs.len().saturating_sub(1) as f32) * 0.15).min(0.30);
+            let encircle_mult = 1.0 + if encircled { 0.35 } else { 0.0 } + extra_corps_bonus;
             let field = snap.sample_land(lat, lon);
             let rate = if field[att.min(MAX_POLITIES - 1)] > field[owner.min(MAX_POLITIES - 1)] { 3.0 } else { 1.0 };
             let smult = siege_speed.get(att).copied().unwrap_or(1.0);
-            *siege += rate * smult * dt;
+            *siege += rate * smult * encircle_mult * dt;
             (*siege >= capture_days).then_some(att)
         };
         for (i, c) in self.cities.iter_mut().enumerate() {
@@ -23404,6 +23452,58 @@ pub(crate) mod tests {
             c.army(aid).unwrap().supply,
             SupplyStatus::CutOff,
             "Equal/stronger hostile squadron offshore must interdict beachhead supply"
+        );
+    }
+
+    #[test]
+    fn siege_encirclement_speeds_capture_and_blockade_or_siege_disrupts_university_rp() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let fr = c.polities.iter().position(|p| p.name == "France").unwrap();
+        let sp = c.polities.iter().position(|p| p.name == "Spain").unwrap();
+        // Give Spain a University at coastal Barcelona and verify blockade + siege disruption.
+        let barca_idx = c.cities.iter().position(|x| x.name == "Barcelona").unwrap();
+        c.cities[barca_idx].size = 1.6;
+        c.cities[barca_idx].basin_wealth = 1.5;
+        c.cities[barca_idx].buildings.push(CityBuilding::University);
+        let full_rp = c.cities[barca_idx].university_rp(0.65);
+        assert!(full_rp > 0.3, "Uncontested University should generate RP (got {full_rp:.3})");
+
+        c.cities[barca_idx].harbour.as_mut().unwrap().blockade = 1.0;
+        let blockaded_rp = c.cities[barca_idx].university_rp(0.65);
+        assert!(
+            (blockaded_rp - full_rp * 0.5).abs() < 1e-4,
+            "Full port blockade must cut University RP by 50% ({blockaded_rp:.3} vs {:.3})",
+            full_rp * 0.5
+        );
+
+        c.cities[barca_idx].siege = 0.5;
+        assert_eq!(c.cities[barca_idx].university_rp(0.65), 0.0, "Besieged University must produce 0 RP");
+
+        // Compare single-corps siege vs 2-corps encircled siege (>=100 deg separation) on Madrid.
+        let madrid = city(&c, "Madrid");
+        let snap = fake_snapshot(&c);
+        let mut c_single = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c_single.declare_war_all();
+        c_single.armies.clear();
+        let p_east = destination(madrid.lat, madrid.lon, 90.0_f32.to_radians(), 18.0);
+        c_single.seed_army(w, fr, "Single Corps", p_east);
+        c_single.resolve_captures(w, &snap, 1.0);
+        let s_single = c_single.cities.iter().find(|x| x.name == "Madrid").unwrap().siege;
+
+        let mut c_enc = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c_enc.declare_war_all();
+        c_enc.armies.clear();
+        let p_west = destination(madrid.lat, madrid.lon, 270.0_f32.to_radians(), 18.0);
+        c_enc.seed_army(w, fr, "East Corps", p_east);
+        c_enc.seed_army(w, fr, "West Corps", p_west);
+        c_enc.resolve_captures(w, &snap, 1.0);
+        let s_enc = c_enc.cities.iter().find(|x| x.name == "Madrid").unwrap().siege;
+        let _ = sp;
+        assert!(
+            s_enc >= s_single * 1.45,
+            "Encircled 2-corps siege ({s_enc:.2}) should be >=1.5x faster than single-corps ({s_single:.2})"
         );
     }
 

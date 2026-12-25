@@ -58,6 +58,7 @@ REALPOLITIK & WINNING DRIVE:
 - You CANNOT climb from ~15-20% to 45% World Power or 42% Global Trade on a 7-player map merely by turtling peacefully while everyone else also builds. To win, you must actively convert gold into leverage: expand cities/ports, build an army/fleet edge, coordinate 2v1 coalitions or opportunistic strikes against isolated or surging rivals, annex their richest cities/ports, blockade trade leaders, or push hard for Modern era & Nuclear Weapons!
 - NEVER hoard 130g+ idle! Spend surplus gold every wake on Universities, Custom Houses, Grand Markets, Railways, new cities, `Generous`/`Crash` research patronage, or raising armies & fleets for an active campaign.
 - **VICTORY CLOCK EMERGENCY:** If ANY rival (even your ally!) reaches >90/240 days on Power Supremacy or Trade Hegemony, or >40% on Nuclear Weapons, DROP secondary wars immediately (sign peace with third parties), BREAK your alliance with the leader (breaking an alliance with a victory claimant carries ZERO truce — you can declare war immediately!), and coordinate fleets/armies with other powers to blockade their ports and seize their cities BEFORE <60 days remain! Staying allied with a Trade Hegemon actively feeds them allied trade gold!
+- **SIEGE & BLOCKADE WARFARE:** Never feed lone corps piecemeal across a river into a garrisoned Fortress/Bastion! Stage 2-3 corps together, pin the garrison from one side, and instruct a second corps (`autonomy: "active"`) to execute a 2-leg curved flank/envelopment from >110° on the clear river bank (`FLANKED` = 1.45x-1.68x damage; encircled sieges capture up to +65% faster!). Besieging a city zeroes its University RP immediately, and blockading a coastal port cuts its University RP by up to 50% — use fleets to blockade a Nuclear rival's coastal ports!
 
 VICTORY CONDITIONS (real engine rules):
 1. Power Supremacy (after Day 365): Hold >= supremacy bar % of World Power (Cities 35%, Economy 30%, Military 20%, Land 15%, +2%/tech lead) and >= 1.25x runner-up for 240 days. Empty ocean area does NOT count toward power!
@@ -335,6 +336,10 @@ class RealtimeArenaHarness:
         self.memories: Dict[str, NationMemory] = {}
         self.exec_inflight: Dict[str, bool] = {}
         self.strat_inflight: Dict[str, bool] = {}
+        self.exec_backoff_until: Dict[str, float] = {}
+        self.strat_backoff_until: Dict[str, float] = {}
+        self.strat_backoff_secs: Dict[str, float] = {}
+        self.global_strat_backoff_until: float = 0.0
         self.inflight_lock = threading.Lock()
 
         self.exec_pool = concurrent.futures.ThreadPoolExecutor(max_workers=7, thread_name_prefix="exec")
@@ -613,6 +618,11 @@ class RealtimeArenaHarness:
                 f"[D{sim_days:5.1f}] [T2-EXEC] {nation:8s} ({trigger:18s}, {ms:4.0f}ms) "
                 f"cmds={ok_cnt}/{len(act_payload['commands'])} gen={len(act_payload['generals'])}{chat_preview}{err_str}",
             )
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                with self.inflight_lock:
+                    self.exec_backoff_until[nation] = time.monotonic() + 20.0
+            print(f"[T2-EXEC] {nation} ({trigger}) HTTP {e.code}: {e.reason}", file=sys.stderr, flush=True)
         except Exception as e:
             print(f"[T2-EXEC] {nation} ({trigger}) error: {e}", file=sys.stderr, flush=True)
         finally:
@@ -677,7 +687,23 @@ class RealtimeArenaHarness:
                 },
                 f"[D{sim_days:5.1f}] [T3-WAR ] {nation:8s} ({model}, {ms/1000:.1f}s) -> Path: {vp} | Doctrine updated",
             )
+            with self.inflight_lock:
+                self.strat_backoff_secs[nation] = 30.0
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                with self.inflight_lock:
+                    prev_s = self.strat_backoff_secs.get(nation, 30.0)
+                    wait_s = min(300.0, prev_s)
+                    self.strat_backoff_secs[nation] = min(300.0, prev_s * 2.0)
+                    now = time.monotonic()
+                    self.strat_backoff_until[nation] = now + wait_s
+                    self.global_strat_backoff_until = max(self.global_strat_backoff_until, now + min(60.0, wait_s))
+                print(f"[T3-WAR] {nation} HTTP {e.code} — backing off {wait_s:.0f}s", file=sys.stderr, flush=True)
+            else:
+                print(f"[T3-WAR] {nation} HTTP {e.code}: {e.reason}", file=sys.stderr, flush=True)
         except Exception as e:
+            with self.inflight_lock:
+                self.strat_backoff_until[nation] = time.monotonic() + 30.0
             print(f"[T3-WAR] {nation} error: {e}", file=sys.stderr, flush=True)
         finally:
             with self.inflight_lock:
@@ -775,8 +801,9 @@ class RealtimeArenaHarness:
                     mem = self.get_memory(name, slug)
 
                     # Tier 2 reactive trigger
+                    now_mono = time.monotonic()
                     with self.inflight_lock:
-                        busy_exec = self.exec_inflight.get(name, False)
+                        busy_exec = self.exec_inflight.get(name, False) or now_mono < self.exec_backoff_until.get(name, 0.0)
                     if not busy_exec:
                         trig = classify_trigger(
                             seat=seat,
@@ -795,10 +822,14 @@ class RealtimeArenaHarness:
                                 self.exec_inflight[name] = True
                             self.exec_pool.submit(self.run_executive, name, slug, trig, False)
 
-                    # Tier 3 periodic async Grand Strategist
+                    # Tier 3 periodic async Grand Strategist (with 429/503 exponential backoff)
                     if not self.args.no_strategist and sim_days >= 20.0:
                         with self.inflight_lock:
-                            busy_strat = self.strat_inflight.get(name, False)
+                            busy_strat = (
+                                self.strat_inflight.get(name, False)
+                                or now_mono < self.global_strat_backoff_until
+                                or now_mono < self.strat_backoff_until.get(name, 0.0)
+                            )
                         if not busy_strat and (sim_days - mem.last_strategist_day) >= self.args.strategist_interval_days:
                             with self.inflight_lock:
                                 self.strat_inflight[name] = True
