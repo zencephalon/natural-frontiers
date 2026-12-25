@@ -1738,6 +1738,16 @@ mod tests {
         assert!(c.can_declare_war(2, 0).is_ok(), "trade hegemony voids truces");
         assert_eq!(c.ai_hegemon(), Some(0), "trade hegemon is treated as hegemon");
 
+        // Breaking an existing alliance with an active victory claimant imposes NO truce,
+        // so an ally can immediately declare war to stop the countdown.
+        let mut ally_test = c.clone();
+        ally_test.set_relation_state(1, 0, DipState::Alliance, 0.0);
+        ally_test.break_alliance(1, 0).unwrap();
+        assert!(
+            ally_test.can_declare_war(1, 0).is_ok(),
+            "breaking alliance with a Trade Hegemony claimant must not impose a 45d truce"
+        );
+
         let mut broken = c.clone();
         for _ in 0..30 {
             c.step_trade_hegemony(1.0);

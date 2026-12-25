@@ -1718,9 +1718,20 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
             );
         }
 
+        let (ax, ay) = st.world.latlon_to_px(a.lat, a.lon);
+        let army_lcomp = st.world.land_component(ax, ay, c.era);
+        let same_land = |la: f32, lo: f32| -> bool {
+            if a.embarked || army_lcomp == 0 {
+                return true;
+            }
+            let (tx, ty) = st.world.latlon_to_px(la, lo);
+            let tc = st.world.land_component(tx, ty, c.era);
+            tc != 0 && tc == army_lcomp
+        };
+
         // 3. Defend threatened / besieged own city
         for (ci, d, dir, threatened) in &own_cities {
-            if *threatened && *d > 35.0 && *d <= 520.0 {
+            if *threatened && *d > 35.0 && *d <= 520.0 && same_land(ci.lat, ci.lon) {
                 let cslug = slugify(&ci.name);
                 push_cand(
                     format!("defend_{cslug}"),
@@ -1743,7 +1754,7 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
                 || hostile_armies
                     .iter()
                     .any(|(e, _, _)| great_circle_km(f.lat, f.lon, e.lat, e.lon) < 180.0);
-            if needs_help && *d > 45.0 && *d <= 450.0 {
+            if needs_help && *d > 45.0 && *d <= 450.0 && same_land(f.lat, f.lon) {
                 push_cand(
                     format!("reinforce_a{}", f.id),
                     format!(
@@ -1770,7 +1781,7 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
         // 5. Pursue / intercept up to 2 closest visible hostile armies (truce-safe: strictly at_war_polities)
         let mut pursued_count = 0usize;
         for (e, d, dir) in &hostile_armies {
-            if *d > max_pursue_km || e.embarked {
+            if *d > max_pursue_km || e.embarked || !same_land(e.lat, e.lon) {
                 continue;
             }
             if a.pursue == Some(PursuitTarget::Army(e.id)) {
@@ -1806,7 +1817,7 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
 
         // 6. Flank maneuver around closest hostile army within 320km (active autonomy only)
         if is_active {
-            if let Some((e, _d, _)) = hostile_armies.iter().find(|(e, d, _)| !e.embarked && *d >= 55.0 && *d <= 320.0) {
+            if let Some((e, _d, _)) = hostile_armies.iter().find(|(e, d, _)| !e.embarked && *d >= 55.0 && *d <= 320.0 && same_land(e.lat, e.lon)) {
                 if let Some((fla, flo)) = find_flank_land_point(&st.world, c.era, a.lat, a.lon, e.lat, e.lon, -1.0) {
                     push_cand(
                         format!("flank_left_a{}", e.id),
@@ -1853,9 +1864,9 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
             }
         }
 
-        // 7. Seize closest enemy city (active autonomy & strictly at_war_polities)
+        // 7. Seize closest enemy city on the same landmass (active autonomy & strictly at_war_polities)
         if is_active {
-            for (ci, d, dir) in enemy_cities.iter().take(2) {
+            for (ci, d, dir) in enemy_cities.iter().filter(|(ci, _, _)| same_land(ci.lat, ci.lon)).take(2) {
                 if *d < 30.0 || *d > 550.0 {
                     continue;
                 }
@@ -1875,8 +1886,12 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
             }
         }
 
-        // 8. Tactical withdrawal to nearest safe own city (always offered when away from friendly city)
-        if let Some((ci, d, dir, _)) = own_cities.iter().find(|(_, d, _, thr)| *d > 65.0 && !*thr).or_else(|| own_cities.iter().find(|(_, d, _, _)| *d > 65.0)) {
+        // 8. Tactical withdrawal to nearest safe own city on the same landmass
+        if let Some((ci, d, dir, _)) = own_cities
+            .iter()
+            .find(|(ci, d, _, thr)| *d > 65.0 && !*thr && same_land(ci.lat, ci.lon))
+            .or_else(|| own_cities.iter().find(|(ci, d, _, _)| *d > 65.0 && same_land(ci.lat, ci.lon)))
+        {
             let cslug = slugify(&ci.name);
             push_cand(
                 format!("retreat_{cslug}"),
@@ -2699,10 +2714,11 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
     for &(pid, frac) in &nukes {
         let holder = c.polity_name(pid);
         let rem_rp = (TechId::NuclearWeapons.cost_rp() * (1.0 - frac)).max(0.0);
-        let rate = c.polities[pid].tech.rp_per_day.max(0.1);
+        let (rb, ru, rf) = c.polity_research_rate(pid);
+        let rate = (rb + ru + rf).max(0.1);
         let _ = writeln!(
             out,
-            "\n**NUCLEAR WEAPONS ALERT:** {holder} is researching Nuclear Weapons ({:.0}% complete, ~{:.0}d left at current pace)!",
+            "\n**NUCLEAR WEAPONS ALERT:** {holder} is researching Nuclear Weapons ({:.0}% complete, ~{:.0}d left at {rate:.1} RP/d)!",
             frac * 100.0,
             rem_rp / rate
         );
@@ -2799,11 +2815,31 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         .filter(|&t| p.tech.can_research(t))
         .map(|t| format!("{t:?} ({:.0} RP)", t.cost_rp()))
         .collect();
+    let allied_sea_trade: f32 = c
+        .lanes
+        .iter()
+        .filter(|l| l.partner_owner.is_some() && (l.owner == me || l.partner_owner == Some(me)))
+        .map(|l| 0.5 * l.cargo_value)
+        .sum::<f32>()
+        * c.polity_effects(me).trade_mult;
+    let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
+    let (my_rb, my_ru, my_rf) = c.polity_research_rate(me);
+    let my_rp_rate = my_rb + my_ru + my_rf;
     let _ = writeln!(out, "\n## Treasury, Manpower & Research");
     let _ = writeln!(
         out,
-        "- Treasury: **{:.1}g** | Net: **{:+.2}g/d** (gross {:.2}: harvest {:.2}, trade {:.2}; upkeep {:.2}, admin {:.2}, graft {:.2})",
-        p.treasury, p.net_income, p.gross_income, p.harvest_income, p.trade_income, p.upkeep, p.admin_cost, p.graft
+        "- Treasury: **{:.1}g** | Net: **{:+.2}g/d** (gross {:.2}: harvest {:.2}, trade {:.2} [sea {:.2}, allied_sea {:.2}, overland {:.2}]; upkeep {:.2}, admin {:.2}, graft {:.2})",
+        p.treasury,
+        p.net_income,
+        p.gross_income,
+        p.harvest_income,
+        p.trade_income,
+        sea_trade,
+        allied_sea_trade,
+        p.overland_trade_income,
+        p.upkeep,
+        p.admin_cost,
+        p.graft
     );
     let _ = writeln!(
         out,
@@ -2819,8 +2855,8 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
     let my_trade_pct = trade_shares.get(me).copied().unwrap_or(0.0) * 100.0;
     let _ = writeln!(
         out,
-        "- Territory & Standing: {:.0}k km² land | Power Share: **{my_power_pct:.1}%** | Trade Share: **{my_trade_pct:.1}%** ({:.2}g/d) | Active Tech: {} (+{:.2} RP/d, patronage: {:?})",
-        p.land_mass, p.trade_income, active_tech, p.tech.rp_per_day, p.tech.funding
+        "- Territory & Standing: {:.0}k km² land | Power Share: **{my_power_pct:.1}%** | Trade Share: **{my_trade_pct:.1}%** ({:.2}g/d) | Active Tech: {} (+{my_rp_rate:.2} RP/d, patronage: {:?})",
+        p.land_mass, p.trade_income, active_tech, p.tech.funding
     );
     if !researchable.is_empty() {
         let _ = writeln!(out, "- Researchable now: {}", researchable.join(", "));
@@ -2969,9 +3005,34 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         } else {
             String::new()
         };
+        let can_build: Vec<String> = CityBuilding::ALL
+            .iter()
+            .copied()
+            .filter_map(|b| c.can_build_city_upgrade(me, ci.id, b).ok().map(|cost| format!("{b:?}({cost:.0}g)")))
+            .collect();
+        let cb_str = if can_build.is_empty() {
+            String::new()
+        } else {
+            format!(" | can_build=[{}]", can_build.join(", "))
+        };
+        let rails: Vec<&str> = c
+            .roads
+            .iter()
+            .filter(|r| r.tier == RoadTier::Rail)
+            .filter_map(|r| match (r.from, r.to) {
+                (SiteRef::City(a), SiteRef::City(b)) if a == ci.id => c.city(b).map(|x| x.name.as_str()),
+                (SiteRef::City(a), SiteRef::City(b)) if b == ci.id => c.city(a).map(|x| x.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let rail_str = if rails.is_empty() {
+            String::new()
+        } else {
+            format!(" | rails=[{}]", rails.join(", "))
+        };
         let _ = writeln!(
             out,
-            "- C#{:<2} **{}**{cap}{port} ({:.2}N, {:.2}E) | {tier}({:.2}) hold={:.0}% | blds=[{bstr}]{prog}{unrest}{siege}{under_const}",
+            "- C#{:<2} **{}**{cap}{port} ({:.2}N, {:.2}E) | {tier}({:.2}) hold={:.0}% | blds=[{bstr}]{prog}{cb_str}{rail_str}{unrest}{siege}{under_const}",
             ci.id,
             ci.name,
             ci.lat.to_degrees(),

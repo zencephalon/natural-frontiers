@@ -8140,7 +8140,8 @@ impl App {
         if let Some((pid, frac)) = c.nuclear_programs().into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
             let mine = !self.is_observer() && pid == self.player();
             let rem_rp = (TechId::NuclearWeapons.cost_rp() * (1.0 - frac)).max(0.0);
-            let rate = c.polities[pid].tech.rp_per_day.max(0.1);
+            let (rb, ru, rf) = c.polity_research_rate(pid);
+            let rate = (rb + ru + rf).max(0.1);
             let eta_days = (rem_rp / rate).ceil();
             let area = egui::Area::new(egui::Id::new("nuclear_program_banner"))
                 .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])

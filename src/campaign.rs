@@ -6949,7 +6949,7 @@ impl Campaign {
             DipState::Peace => {}
         }
         let rem = self.truce_remaining(a, b);
-        if rem > 0.5 {
+        if rem > 0.5 && !self.is_supremacy_claimant(b) {
             return Err(format!("Truce with {} holds for {:.0} more days", self.polity_name(b), rem.ceil()));
         }
         Ok(())
@@ -7182,7 +7182,13 @@ impl Campaign {
         if !self.are_allied(a, b) {
             return Err(format!("Not allied with {}", self.polity_name(b)));
         }
-        let until = self.sim_days + BREAK_ALLIANCE_TRUCE_DAYS;
+        // Breaking an alliance with a realm actively bidding for victory (Supremacy,
+        // Trade Hegemony, or Nuclear Weapons) never shields them behind a fresh truce.
+        let until = if self.is_supremacy_claimant(b) {
+            0.0
+        } else {
+            self.sim_days + BREAK_ALLIANCE_TRUCE_DAYS
+        };
         self.adjust_goodwill(a, b, BROKEN_PACT_GOODWILL_PEN);
         self.set_relation_state(a, b, DipState::Peace, until);
         let bn = self.polity_name(b).to_string();
@@ -7192,10 +7198,15 @@ impl Campaign {
 
     pub fn break_alliance(&mut self, a: usize, b: usize) -> Result<String, String> {
         let (an, bn) = (self.polity_name(a).to_string(), self.polity_name(b).to_string());
+        let suffix = if self.is_supremacy_claimant(b) {
+            "no truce — victory claimant".to_string()
+        } else {
+            format!("{BREAK_ALLIANCE_TRUCE_DAYS:.0}d truce")
+        };
         self.break_alliance_with_reason(
             a,
             b,
-            format!("{an} dissolves its alliance with {bn} ({BREAK_ALLIANCE_TRUCE_DAYS:.0}d truce)."),
+            format!("{an} dissolves its alliance with {bn} ({suffix})."),
         )
     }
 

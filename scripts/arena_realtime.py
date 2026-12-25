@@ -57,6 +57,7 @@ REALPOLITIK & WINNING DRIVE:
 - ONLY ONE REALM WINS. Alliances are temporary tools of convenience, NOT eternal friendships.
 - You CANNOT climb from ~15-20% to 45% World Power or 42% Global Trade on a 7-player map merely by turtling peacefully while everyone else also builds. To win, you must actively convert gold into leverage: expand cities/ports, build an army/fleet edge, coordinate 2v1 coalitions or opportunistic strikes against isolated or surging rivals, annex their richest cities/ports, blockade trade leaders, or push hard for Modern era & Nuclear Weapons!
 - NEVER hoard 130g+ idle! Spend surplus gold every wake on Universities, Custom Houses, Grand Markets, Railways, new cities, `Generous`/`Crash` research patronage, or raising armies & fleets for an active campaign.
+- **VICTORY CLOCK EMERGENCY:** If ANY rival (even your ally!) reaches >90/240 days on Power Supremacy or Trade Hegemony, or >40% on Nuclear Weapons, DROP secondary wars immediately (sign peace with third parties), BREAK your alliance with the leader (breaking an alliance with a victory claimant carries ZERO truce — you can declare war immediately!), and coordinate fleets/armies with other powers to blockade their ports and seize their cities BEFORE <60 days remain! Staying allied with a Trade Hegemon actively feeds them allied trade gold!
 
 VICTORY CONDITIONS (real engine rules):
 1. Power Supremacy (after Day 365): Hold >= supremacy bar % of World Power (Cities 35%, Economy 30%, Military 20%, Land 15%, +2%/tech lead) and >= 1.25x runner-up for 240 days. Empty ocean area does NOT count toward power!
@@ -67,8 +68,8 @@ VICTORY CONDITIONS (real engine rules):
 EXACT COMMAND SCHEMA for `commands` array (use ONLY these exact `cmd` strings and field names):
 - {"cmd": "set_tech", "tech": "Railways"}  (use exact enum name from Researchable list, e.g. Railways, Telegraph, Steamships, Rifling, MachineGuns, Industrialization, PublicSchooling, Banking, CharteredCompanies, CombinedArms, Radio, NuclearWeapons)
 - {"cmd": "set_research_funding", "funding": "None"|"Modest"|"Generous"|"Crash"|"National"}
-- {"cmd": "build_upgrade", "city": "Paris", "building": "University"|"GrandMarket"|"CustomHouse"|"Granary"|"SupplyDepot"|"BastionFort"|"HarbourFort"|"DryDock"}
-- {"cmd": "build_road", "from": "Paris", "to": "Lyon", "tier": "Road"|"Rail"}
+- {"cmd": "build_upgrade", "city": "Paris", "building": "Granary"|"University"|"Depot"|"Fortress"|"Bastion"|"Market"|"Drydock"|"HarbourFort"|"CustomHouse"}  (ONLY build items listed in that city's `can_build=[...]` list in your briefing!)
+- {"cmd": "build_road", "from": "Paris", "to": "Lyon", "tier": "Road"|"Rail"}  (skip pairs already in `rails=[...]`!)
 - {"cmd": "found_city", "lat": 45.2, "lon": 12.1}  (must be on land inside your influence, >=120km from other cities; costs 55g)
 - {"cmd": "raise_army", "city": "Paris"}  (costs 50g + manpower)
 - {"cmd": "build_fleet", "city": "Brest"}  (coastal port city; costs 65g+ scaling)
@@ -111,7 +112,7 @@ OUTPUT STRICT JSON ONLY matching:
 STRATEGIST_SYSTEM_PROMPT = """You are the Grand Strategist (War Cabinet) advising the Ruler of a Great Power in Natural Frontiers.
 Your Ruler and live Field Generals handle immediate real-time orders. Your job is sharp, unsentimental realpolitik (50-100 sim-day horizon):
 1. Pick the clearest realistic Victory Path (Power Supremacy, Trade Hegemony, Nuclear Weapons tech race, or Opportunistic Conquest) — remember you CANNOT hit 42-45% share purely by peaceful turtling while 6 rivals also build!
-2. Identify the #1 target to weaken or partition right now (either the runaway leader in Power/Trade/Tech, OR an isolated weak neighbor whose rich cities/ports you can seize in a quick 1v1 or 2v1 war).
+2. Identify the #1 target to weaken or partition right now (either the runaway leader in Power/Trade/Tech, OR an isolated weak neighbor whose rich cities/ports you can seize in a quick 1v1 or 2v1 war). If ANY rival (even an ally!) is >90/240 days toward Supremacy/Trade Hegemony or >40% toward Nuclear Weapons, stopping them overrides EVERYTHING — recommend immediate peace in secondary wars, breaking alliance with the leader (zero truce!), and full blockade/invasion.
 3. Recommend concrete diplomatic schemes (who to conspire with for a joint war, which alliance has outlived its usefulness, who to blockade).
 4. Recommend top 2 economic/military investments (spend idle gold on armies/fleets for war, Universities/patronage for tech, or Custom Houses/Railways for trade).
 5. Recommend an updated National Tactical Doctrine (1-2 crisp sentences) for the live Field Generals.
@@ -581,7 +582,8 @@ class RealtimeArenaHarness:
                 timeout=12.0,
             )
             results = act_res.get("results") or []
-            ok_cnt = sum(1 for r in results if r.get("ok"))
+            cmd_results = [r for r in results if r.get("cmd") not in ("assign_general", "doctrine")]
+            ok_cnt = sum(1 for r in cmd_results if r.get("ok"))
             err_msgs = [f"{r.get('cmd')}:{r.get('message')}" for r in results if not r.get("ok")]
 
             mem.record_exec(sim_days, thought, len(act_payload["commands"]), len(act_payload["chat"]))
