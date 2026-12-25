@@ -51,7 +51,12 @@ EXECUTIVE_SYSTEM_PROMPT = """You are the live Ruler and Executive Command of a G
 You have a dedicated live Field General Council (powered by a fast decision model) that maneuvers your armies and fleets every 2 sim-days automatically according to your National Doctrine and per-unit Commander's Intent!
 Therefore:
 - Delegate tactical micro-maneuvering (flanking, pursuit, retreating cut-off corps, intercepting raiders) to your Field Generals by setting clear `doctrine` and per-unit `generals` intents (`autonomy: "active"` for offensive/maneuver corps, `"reactive"` for border garrisons/defensive fleets).
-- Focus YOUR executive decisions on: grand strategy, diplomacy (public statements & private DMs), formal proposals (alliances, peace treaties, coalitions, subsidies), war declarations, economy (founding cities, building Universities/Grand Markets/Custom Houses/Forts/Railways), research (`set_tech`, `set_research_funding`), raising/disbanding armies & fleets, and strategic long-range army/fleet moves!
+- Focus YOUR executive decisions on: grand strategy, realpolitik diplomacy, formal proposals (alliances, peace treaties, coalitions, subsidies), war declarations, economy (founding cities, building Universities/Grand Markets/Custom Houses/Forts/Railways), research (`set_tech`, `set_research_funding`), raising armies & fleets, and strategic offensives!
+
+REALPOLITIK & WINNING DRIVE:
+- ONLY ONE REALM WINS. Alliances are temporary tools of convenience, NOT eternal friendships.
+- You CANNOT climb from ~15-20% to 45% World Power or 42% Global Trade on a 7-player map merely by turtling peacefully while everyone else also builds. To win, you must actively convert gold into leverage: expand cities/ports, build an army/fleet edge, coordinate 2v1 coalitions or opportunistic strikes against isolated or surging rivals, annex their richest cities/ports, blockade trade leaders, or push hard for Modern era & Nuclear Weapons!
+- NEVER hoard 130g+ idle! Spend surplus gold every wake on Universities, Custom Houses, Grand Markets, Railways, new cities, `Generous`/`Crash` research patronage, or raising armies & fleets for an active campaign.
 
 VICTORY CONDITIONS (real engine rules):
 1. Power Supremacy (after Day 365): Hold >= supremacy bar % of World Power (Cities 35%, Economy 30%, Military 20%, Land 15%, +2%/tech lead) and >= 1.25x runner-up for 240 days. Empty ocean area does NOT count toward power!
@@ -85,8 +90,11 @@ EXACT COMMAND SCHEMA for `commands` array (use ONLY these exact `cmd` strings an
 - {"cmd": "accept_proposal", "proposal_id": 42}
 - {"cmd": "decline_proposal", "proposal_id": 42}
 
-CHAT & GENERALS SCHEMA:
-- `chat`: array of `{"to": "all" | "NationName", "text": "concise diplomatic message (1-3 sentences)"}`. Don't spam public chat if nothing diplomatic changed; always answer DMs or proposals!
+STRICT DIPLOMACY & CHAT RULES (CRITICAL):
+- `chat`: array of `{"to": "all" | "NationName", "text": "blunt, specific 1-2 sentence diplomatic dispatch"}`.
+- **DEFAULT TO `chat: []` (EMPTY)!** Most wakes should send ZERO messages.
+- **STRICTLY FORBIDDEN:** greetings, congratulations, thanks, "warmly reciprocates", "steadfast friendship", "bedrock of peace", "enduring concord", or polite acknowledgements. If another ruler sends you empty pleasantries, **DO NOT REPLY (`chat: []`)!**
+- ONLY send a message when making a **concrete diplomatic move**: plotting a joint war or partition against a named rival ("Attack Austria's eastern flank on Day 210 while I take Milan"), issuing a sharp demand/ultimatum, negotiating exact peace/cession terms, warning the room about a runaway leader, or answering a direct concrete proposal/question.
 - `generals`: array of `{"unit_kind": "army"|"fleet", "unit_id": 8, "name": "Marshal Ney", "autonomy": "active"|"reactive"|"off", "intent": "specific tactical mission"}`. Only include when assigning or updating a general's mission.
 - `doctrine`: optional string updating your overall National Tactical Doctrine (for all units).
 
@@ -101,11 +109,11 @@ OUTPUT STRICT JSON ONLY matching:
 """
 
 STRATEGIST_SYSTEM_PROMPT = """You are the Grand Strategist (War Cabinet) advising the Ruler of a Great Power in Natural Frontiers.
-Your Ruler and live Field Generals handle immediate real-time orders. Your job is purely long-term strategic synthesis (50-100 sim-day horizon):
-1. Pick the clearest realistic Victory Path (Power Supremacy, Trade Hegemony, Nuclear Weapons tech race, or Opportunistic Conquest) and explain why.
-2. Identify your 1-2 biggest existential threats (especially anyone surging in Power Share, Trade Share, or Nuclear Weapons).
-3. Recommend concrete diplomatic posture toward key neighbors (who to ally, who to contain/blockade, who to trade with).
-4. Recommend top 2 economic/research investments (Universities, Custom Houses, Railways, tech branch focus).
+Your Ruler and live Field Generals handle immediate real-time orders. Your job is sharp, unsentimental realpolitik (50-100 sim-day horizon):
+1. Pick the clearest realistic Victory Path (Power Supremacy, Trade Hegemony, Nuclear Weapons tech race, or Opportunistic Conquest) — remember you CANNOT hit 42-45% share purely by peaceful turtling while 6 rivals also build!
+2. Identify the #1 target to weaken or partition right now (either the runaway leader in Power/Trade/Tech, OR an isolated weak neighbor whose rich cities/ports you can seize in a quick 1v1 or 2v1 war).
+3. Recommend concrete diplomatic schemes (who to conspire with for a joint war, which alliance has outlived its usefulness, who to blockade).
+4. Recommend top 2 economic/military investments (spend idle gold on armies/fleets for war, Universities/patronage for tech, or Custom Houses/Railways for trade).
 5. Recommend an updated National Tactical Doctrine (1-2 crisp sentences) for the live Field Generals.
 
 OUTPUT STRICT JSON ONLY matching:
@@ -184,6 +192,7 @@ class NationMemory:
         self.last_strategist_day: float = -999.0
         self.last_exec_wall: float = 0.0
         self.last_exec_day: float = -999.0
+        self.last_chat_sent_day: float = -999.0
         self.last_wars: Tuple[str, ...] = ()
         self.last_victory_sig: str = ""
         if self.path.is_file():
@@ -212,6 +221,8 @@ class NationMemory:
         with self.lock:
             self.last_exec_wall = time.monotonic()
             self.last_exec_day = day
+            if chat_count > 0:
+                self.last_chat_sent_day = day
             if thought:
                 self.journal.append({
                     "day": round(day, 1),
@@ -272,7 +283,7 @@ def classify_trigger(
     war_changed = wars != mem.last_wars
     victory_changed = bool(victory_sig) and (victory_sig != mem.last_victory_sig)
 
-    # Urgent crises (short cooldown)
+    # Urgent crises (short cooldown) — real military/diplomatic state changes only (NO DM ping-pong!)
     if wall_since >= urgent_cooldown_s:
         if war_changed:
             return f"war_change({','.join(wars) or 'peace'})"
@@ -280,8 +291,6 @@ def classify_trigger(
             return f"victory_alert({victory_sig})"
         if seat.get("incoming_proposals", 0) > 0:
             return f"proposal({seat['incoming_proposals']})"
-        if seat.get("unread_dms", 0) > 0:
-            return f"dm({seat['unread_dms']})"
         if seat.get("cities_under_siege", 0) > 0 and day_since >= 4.0:
             return f"siege({seat['cities_under_siege']})"
         if seat.get("armies_routing", 0) > 0 and day_since >= 5.0:
@@ -291,10 +300,14 @@ def classify_trigger(
     if wall_since >= routine_cooldown_s:
         if seat.get("tech_idle") and day_since >= 3.0:
             return "tech_idle"
-        if seat.get("unread_public", 0) > 0 and day_since >= 6.0:
+        if seat.get("unread_dms", 0) > 0 and (sim_days - mem.last_chat_sent_day) >= 12.0 and day_since >= 8.0:
+            return f"dm({seat['unread_dms']})"
+        if seat.get("unread_public", 0) > 0 and day_since >= 10.0:
             return f"public_chat({seat['unread_public']})"
-        if seat.get("treasury", 0.0) >= 85.0 and seat.get("idle_cities", 0) > 0 and day_since >= 8.0:
+        if seat.get("treasury", 0.0) >= 120.0 and day_since >= 8.0:
             return f"surplus({seat['treasury']:.0f}g)"
+        if seat.get("treasury", 0.0) >= 85.0 and seat.get("idle_cities", 0) > 0 and day_since >= 8.0:
+            return f"invest({seat['treasury']:.0f}g)"
         target_cadence = war_cadence_days if wars else cadence_days
         if day_since >= target_cadence:
             return f"cadence({day_since:.0f}d)"
