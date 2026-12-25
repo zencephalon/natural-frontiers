@@ -557,7 +557,7 @@ class RealtimeArenaHarness:
                 "commands": commands if isinstance(commands, list) else [],
                 "chat": chat if isinstance(chat, list) else [],
                 "generals": generals if isinstance(generals, list) else [],
-                "ready": bool(opening),
+                "ready": False,
             }
             if isinstance(doctrine, str) and doctrine.strip():
                 act_payload["doctrine"] = doctrine.strip()
