@@ -3658,6 +3658,7 @@ fn theater_bounds_deg(theater: &str) -> (f32, f32, f32, f32) {
     match theater {
         "Europe & Med" => (24.0, 63.0, -11.0, 44.0),
         "Ancient Med" => (24.0, 52.0, -10.0, 46.0),
+        "Warring States" => (22.0, 45.0, 100.0, 128.0),
         "Eurasia" => (8.0, 66.0, 18.0, 145.0),
         "Americas" => (-56.0, 62.0, -135.0, -32.0),
         _ => (-55.0, 72.0, -180.0, 180.0),

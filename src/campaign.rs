@@ -365,11 +365,12 @@ pub const DRILL_SIEGE_THEATER: &str = "Drill: Fortress Siege";
 pub const DRILL_AMPHIB_THEATER: &str = "Drill: Amphibious Assault";
 pub const DRILL_DEFENSE_THEATER: &str = "Drill: Defensive Line";
 
-pub const THEATERS: [&str; 8] = [
+pub const THEATERS: [&str; 9] = [
     "Europe & Med",
     "Eurasia",
     "Americas",
     "Ancient Med",
+    "Warring States",
     "World Powers",
     "Global 64",
     "Custom Start",
@@ -442,6 +443,14 @@ pub fn scenario_info(theater: &str) -> ScenarioInfo {
             (38.0, 14.0, 2.00),
             false,
             ANCIENT_MED,
+        ),
+        "Warring States" => (
+            "Warring States",
+            "Seven Kingdoms of Ancient China",
+            "Qin, Chu, Qi, Yan, Zhao, Wei, and Han clash over the Yellow and Yangtze basins, mountain passes, and Bohai sea lanes.",
+            (34.8, 114.2, 1.62),
+            false,
+            WARRING_STATES,
         ),
         "World Powers" => (
             "World Powers",
@@ -2598,6 +2607,100 @@ const ANCIENT_MED: &[PolitySeed] = &[
     },
 ];
 
+const WARRING_STATES: &[PolitySeed] = &[
+    PolitySeed {
+        name: "Qin",
+        color: C_PURPLE,
+        cities: &[
+            ("Xianyang", 34.33, 108.71),
+            ("Longxi", 34.58, 105.72),
+            ("Hanzhong", 33.07, 107.03),
+            ("Chengdu", 30.57, 104.07),
+            ("Jiangzhou", 29.56, 106.55),
+        ],
+        ports: &[],
+        armies: &[("Guanzhong Host", 34.45, 109.75), ("Shu-Ba Corps", 31.20, 106.20)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Chu",
+        color: C_RED,
+        cities: &[
+            ("Ying", 30.35, 112.19),
+            ("Changsha", 28.23, 112.94),
+            ("Shouchun", 32.58, 116.78),
+        ],
+        ports: &[
+            ("Guangling", 32.35, 120.75),
+            ("Kuaiji", 29.95, 121.55),
+            ("Dong'ou", 28.00, 120.70),
+        ],
+        armies: &[("Yangtze Host", 31.30, 113.20), ("Huai Army", 32.20, 116.20)],
+        fleets: &[("Wu-Yue Fleet", 30.30, 122.40), ("Donghai Squadron", 27.70, 121.50)],
+    },
+    PolitySeed {
+        name: "Qi",
+        color: C_BLUE,
+        cities: &[("Linzi", 36.82, 118.35), ("Qufu", 35.59, 116.99), ("Pingyuan", 37.16, 116.43)],
+        ports: &[
+            ("Penglai", 37.81, 120.76),
+            ("Chengshan", 37.38, 122.55),
+            ("Langya", 35.68, 119.90),
+            ("Haizhou", 34.60, 119.22),
+        ],
+        armies: &[("Linzi Guards", 36.70, 117.50)],
+        fleets: &[("Langya Fleet", 35.40, 120.60)],
+    },
+    PolitySeed {
+        name: "Yan",
+        color: C_ORANGE,
+        cities: &[("Ji", 39.90, 116.40), ("Youbeiping", 40.80, 119.10), ("Xiangping", 41.27, 123.17)],
+        ports: &[("Wuji", 39.00, 117.70), ("Jieshi", 39.93, 119.60), ("Liaodong", 38.91, 121.61)],
+        armies: &[("Northern Host", 39.10, 116.20)],
+        fleets: &[("Bohai Flotilla", 39.10, 119.60), ("Liaodong Squadron", 38.60, 121.80)],
+    },
+    PolitySeed {
+        name: "Zhao",
+        color: C_GREEN,
+        cities: &[
+            ("Handan", 36.61, 114.49),
+            ("Jinyang", 37.87, 112.55),
+            ("Zhongshan", 38.30, 114.40),
+            ("Dai", 40.08, 113.30),
+            ("Jiuyuan", 40.66, 109.84),
+        ],
+        ports: &[],
+        armies: &[("Handan Cavalry", 36.90, 114.90)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Wei",
+        color: C_TEAL,
+        cities: &[
+            ("Daliang", 34.80, 114.31),
+            ("Dingtao", 35.07, 115.57),
+            ("Pengcheng", 34.26, 117.18),
+            ("Chen", 33.73, 114.88),
+        ],
+        ports: &[],
+        armies: &[("Daliang Wuzu", 34.95, 114.60)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Han",
+        color: C_GOLD,
+        cities: &[
+            ("Yiyang", 34.51, 112.18),
+            ("Nanyang", 32.99, 112.53),
+            ("Pingyang", 36.09, 111.52),
+            ("Shangdang", 36.19, 113.12),
+        ],
+        ports: &[],
+        armies: &[("Yiyang Crossbows", 34.45, 112.55)],
+        fleets: &[],
+    },
+];
+
 const WORLD_POWERS: &[PolitySeed] = &[
     PolitySeed {
         name: "Britain",
@@ -3373,6 +3476,7 @@ impl Campaign {
             "Eurasia" => EURASIA,
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
+            "Warring States" => WARRING_STATES,
             "World Powers" => WORLD_POWERS,
             TUTORIAL_THEATER => TUTORIAL,
             DRILL_FLANK_THEATER => DRILL_FLANK,
@@ -3658,6 +3762,7 @@ impl Campaign {
             "Eurasia" => EURASIA,
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
+            "Warring States" => WARRING_STATES,
             "World Powers" => WORLD_POWERS,
             TUTORIAL_THEATER => TUTORIAL,
             DRILL_FLANK_THEATER => DRILL_FLANK,
@@ -18981,6 +19086,44 @@ pub(crate) mod tests {
         let fallback = Campaign::new_for_player(w, Era::Ancient, "Ancient Med", 99);
         assert_eq!(fallback.player_id(), 0);
         assert_eq!(fallback.player().unwrap().name, "Rome");
+    }
+
+    #[test]
+    fn warring_states_scenario_seeds_seven_kingdoms() {
+        let w = world();
+        let info = scenario_info("Warring States");
+        assert_eq!(info.id, "Warring States");
+        assert!(!info.is_custom && !info.is_tutorial);
+        let expected = [
+            ("Qin", "Xianyang"),
+            ("Chu", "Ying"),
+            ("Qi", "Linzi"),
+            ("Yan", "Ji"),
+            ("Zhao", "Handan"),
+            ("Wei", "Daliang"),
+            ("Han", "Yiyang"),
+        ];
+        assert_eq!(info.nations.len(), expected.len());
+        for (n, &(name, cap)) in info.nations.iter().zip(expected.iter()) {
+            assert_eq!(n.name, name);
+            assert_eq!(n.capital, cap);
+        }
+
+        for era in Era::ALL {
+            let mut c = Campaign::new_for_player(w, era, "Warring States", 1);
+            assert_eq!(c.polities.len(), expected.len());
+            assert_eq!(c.player_id(), 1);
+            assert_eq!(c.player().unwrap().name, "Chu");
+            assert!(c.port_cities().count() >= 10, "{era:?}: ports");
+            assert!(c.fleets.len() >= 5, "{era:?}: fleets");
+            c.rebuild_lanes(w);
+            assert!(c.lanes.len() >= 4, "{era:?}: lanes");
+        }
+
+        let obs = Campaign::new_observer(w, Era::Ancient, "Warring States");
+        assert!(obs.observer);
+        assert_eq!(obs.polities.len(), expected.len());
+        assert!(obs.polities.iter().all(|p| !p.is_player));
     }
 
     #[test]
