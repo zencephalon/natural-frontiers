@@ -13235,13 +13235,35 @@ impl Campaign {
             let qv = self.unit_velocity(quarry);
             let is_sea_chase = matches!(unit, PursuitTarget::Fleet(_)) || (matches!(unit, PursuitTarget::Scout(_)) && unit_emb && emb);
             let aim = compute_intercept_point(world, self.era, pos, vp, (la, lo), qv, is_sea_chase);
+            let mutual = self.pursuit_of(quarry) == Some(unit);
+            let quarry_pursuing = match quarry {
+                PursuitTarget::Fleet(qid) => self.fleet(qid).is_some_and(|qf| qf.pursue.is_some()),
+                PursuitTarget::Army(qid) => self.army(qid).is_some_and(|qa| qa.pursue.is_some()),
+                PursuitTarget::Scout(_) => false,
+            };
+            let v_away = if qv.0 >= 2.0 && dist > 1e-3 {
+                qv.0 * (qv.1 - bearing(pos.0, pos.1, la, lo)).cos()
+            } else {
+                0.0
+            };
+            let quarry_holding = qv.0 < 5.0 || mutual || (quarry_pursuing && v_away <= 5.0);
             let on_top_stationary = dist < 20.0 && qv.0 < 5.0;
 
-            // Close-range direct clear-arc steering: track smoothly every tick without A* lag.
+            // Hold firing station once comfortably inside combat range of a non-fleeing
+            // quarry (keeps `pursue` locked so retreating foes are chased immediately,
+            // while stopping mutual-pursuit ping-pong jitter and letting map badges fan).
             match unit {
                 PursuitTarget::Fleet(fid) => {
+                    let hold_km = (self.fleet_engage_km(owner) * 0.65).min(24.0);
+                    if dist <= hold_km && quarry_holding {
+                        if let Some(f) = self.fleets.iter_mut().find(|f| f.id == fid) {
+                            f.waypoints.clear();
+                            f.pursue_repath_cd = 0.0;
+                        }
+                        continue;
+                    }
                     let direct_range = FLEET_DIRECT_STEER_KM.max(vp * 1.1);
-                    if dist <= direct_range && !on_top_stationary {
+                    if dist <= direct_range {
                         let direct = if sea_arc_clear(world, self.era, pos, aim) {
                             Some(aim)
                         } else if sea_arc_clear(world, self.era, pos, (la, lo)) {
@@ -13261,7 +13283,15 @@ impl Campaign {
                     }
                 }
                 PursuitTarget::Army(aid) if !unit_emb => {
-                    if dist <= ARMY_DIRECT_STEER_KM && !on_top_stationary {
+                    let hold_km = (self.army_fire_max_km(owner, pos.0, pos.1) * 0.65).min(18.0);
+                    if dist <= hold_km && quarry_holding && self.army_can_fire_at(owner, pos.0, pos.1, la, lo) {
+                        if let Some(a) = self.armies.iter_mut().find(|a| a.id == aid) {
+                            a.waypoints.clear();
+                            a.pursue_repath_cd = 0.0;
+                        }
+                        continue;
+                    }
+                    if dist <= ARMY_DIRECT_STEER_KM {
                         let direct = if land_arc_clear(world, self.era, pos, aim) {
                             Some(aim)
                         } else if land_arc_clear(world, self.era, pos, (la, lo)) {
@@ -13279,6 +13309,13 @@ impl Campaign {
                             continue;
                         }
                     }
+                }
+                PursuitTarget::Scout(sid) if on_top_stationary => {
+                    if let Some(s) = self.scouts.iter_mut().find(|s| s.id == sid) {
+                        s.waypoints.clear();
+                        s.pursue_repath_cd = 0.0;
+                    }
+                    continue;
                 }
                 _ => {}
             }
@@ -23902,6 +23939,82 @@ pub(crate) mod tests {
         c.armies.push(Army::new(id1, 1, "East Valley".into(), side_b.0, side_b.1, 25.0));
         c.resolve_combat(w, &snap, 1.0, false);
         assert!(!c.army(id0).unwrap().in_combat && !c.army(id1).unwrap().in_combat, "mountain ridge must block combat");
+    }
+
+    #[test]
+    fn mutual_naval_battle_holds_station_without_jitter_and_resumes_on_retreat() {
+        let w = world();
+        for era in [Era::Ancient, Era::Napoleonic, Era::Rail, Era::Modern] {
+            let mut c = Campaign::new(w, era, "Europe & Med");
+            c.declare_war_all();
+            let mut snap = FieldSnapshot::new();
+            snap.sea.fill(FieldCell::from_dense(&[0.7; 4]));
+            let fr_id = c.fleets.iter().find(|f| f.owner == 0).unwrap().id;
+            let gb_id = c.fleets.iter().find(|f| f.owner == 1).unwrap().id;
+            c.fleets.retain(|f| f.id == fr_id || f.id == gb_id);
+            c.armies.clear();
+            c.scouts.clear();
+            {
+                let f = c.fleets.iter_mut().find(|f| f.id == fr_id).unwrap();
+                (f.lat, f.lon) = deg(40.0, 5.0);
+                f.waypoints.clear();
+                f.posture = UnitPosture::Engage;
+                f.order_cooldown = 0.0;
+                let g = c.fleets.iter_mut().find(|f| f.id == gb_id).unwrap();
+                (g.lat, g.lon) = deg(40.0, 5.35); // ~30 km east: inside Ancient 38 km engage range
+                g.waypoints.clear();
+                g.posture = UnitPosture::Engage;
+                g.order_cooldown = 0.0;
+            }
+            c.refresh_vision();
+
+            // Tick at normal FIXED_TICK_DAYS cadence until both squadrons settle at firing station.
+            let mut settled = false;
+            for _ in 0..40 {
+                c.tick(0.05, w, &snap);
+                let f = c.fleet(fr_id).unwrap();
+                let g = c.fleet(gb_id).unwrap();
+                if f.in_combat && g.in_combat && f.waypoints.is_empty() && g.waypoints.is_empty() && f.vel_km_per_day == 0.0 && g.vel_km_per_day == 0.0 {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "{era:?}: mutually engaged fleets should halt at firing station instead of ping-ponging");
+
+            // Over the next 20 ticks, neither fleet may jitter or swap places while fighting.
+            let f_pos = {
+                let f = c.fleet(fr_id).unwrap();
+                (f.lat, f.lon)
+            };
+            let g_pos = {
+                let g = c.fleet(gb_id).unwrap();
+                (g.lat, g.lon)
+            };
+            for step in 0..20 {
+                c.tick(0.05, w, &snap);
+                let f = c.fleet(fr_id).unwrap();
+                let g = c.fleet(gb_id).unwrap();
+                assert!(f.in_combat && g.in_combat, "{era:?}: combat continues at step {step}");
+                assert!(f.waypoints.is_empty() && g.waypoints.is_empty(), "{era:?}: no jitter waypoints at step {step}");
+                assert!(
+                    great_circle_km(f.lat, f.lon, f_pos.0, f_pos.1) < 1e-3,
+                    "{era:?}: French fleet jittered at step {step}"
+                );
+                assert!(
+                    great_circle_km(g.lat, g.lon, g_pos.0, g_pos.1) < 1e-3,
+                    "{era:?}: British fleet jittered at step {step}"
+                );
+            }
+
+            // If GB breaks off and sails away under Hold posture, FR immediately resumes chasing.
+            c.set_unit_posture(PursuitTarget::Fleet(gb_id), UnitPosture::Hold);
+            c.fleets.iter_mut().find(|f| f.id == gb_id).unwrap().order_cooldown = 0.0;
+            c.order_fleet(w, gb_id, 40.0_f32.to_radians(), 8.5_f32.to_radians()).unwrap();
+            c.tick(0.25, w, &snap);
+            let f = c.fleet(fr_id).unwrap();
+            assert_eq!(f.pursue, Some(PursuitTarget::Fleet(gb_id)), "{era:?}: pursuit lock stays active");
+            assert!(!f.waypoints.is_empty(), "{era:?}: pursuer immediately resumes chasing retreating fleet");
+        }
     }
 
 }

@@ -320,6 +320,7 @@ struct UnitBadge {
     pos: Pos2,
     fanned: bool,
     moving: bool,
+    in_combat: bool,
     vel_km_per_day: f32,
     vel_bearing: f32,
 }
@@ -5171,6 +5172,7 @@ impl App {
                     a.lat,
                     a.lon,
                     !a.waypoints.is_empty() && a.landing_penalty_days <= 0.0,
+                    a.in_combat,
                     a.vel_km_per_day,
                     a.vel_bearing,
                 )
@@ -5184,6 +5186,7 @@ impl App {
                     f.lat,
                     f.lon,
                     !f.waypoints.is_empty(),
+                    f.in_combat,
                     f.vel_km_per_day,
                     f.vel_bearing,
                 )
@@ -5197,13 +5200,14 @@ impl App {
                     s.lat,
                     s.lon,
                     !s.waypoints.is_empty(),
+                    false,
                     s.vel_km_per_day,
                     s.vel_bearing,
                 )
             }));
         let proj = self.camera.projector(rect);
         let mut badges: Vec<UnitBadge> = Vec::new();
-        for (unit, kind, id, owner, lat, lon, moving, vel_km_per_day, vel_bearing) in units {
+        for (unit, kind, id, owner, lat, lon, moving, in_combat, vel_km_per_day, vel_bearing) in units {
             if !seen(owner, lat, lon) {
                 continue;
             }
@@ -5217,6 +5221,7 @@ impl App {
                     pos: sp,
                     fanned: false,
                     moving,
+                    in_combat,
                     vel_km_per_day,
                     vel_bearing,
                 });
@@ -10532,6 +10537,10 @@ impl App {
                             16.0 + 2.0 * (t_anim * 8.0).sin(),
                             Stroke::new(1.5_f32, Color32::from_rgb(120, 220, 255)),
                         );
+                        if f.outranged {
+                            let w = painter.layout_no_wrap("Outranged".into(), font_bold(9.2 * badge_s), WARN).size().x;
+                            halo_text(painter, sp + egui::vec2(-w * 0.5, -28.0), "Outranged", font_bold(9.2 * badge_s), WARN, 200);
+                        }
                     }
                     if is_sel {
                         ring(sp, 18.0, false);
@@ -12198,7 +12207,16 @@ fn fan_grid_cluster(badges: &mut [UnitBadge], cluster: &[usize], centroid: Pos2)
 }
 
 fn co_moving_stack(a: &UnitBadge, b: &UnitBadge) -> bool {
-    if !a.moving || !b.moving || a.owner != b.owner || a.anchor.distance(b.anchor) >= 10.0 {
+    if !a.moving || !b.moving {
+        return false;
+    }
+    let same_owner = a.owner == b.owner;
+    let running_battle = !same_owner && a.in_combat && b.in_combat;
+    if !same_owner && !running_battle {
+        return false;
+    }
+    let max_px = if running_battle { 16.0 } else { 10.0 };
+    if a.anchor.distance(b.anchor) >= max_px {
         return false;
     }
     if a.vel_km_per_day < 1.0 && b.vel_km_per_day < 1.0 {
@@ -12209,7 +12227,8 @@ fn co_moving_stack(a: &UnitBadge, b: &UnitBadge) -> bool {
     }
     let v_min = a.vel_km_per_day.min(b.vel_km_per_day);
     let v_max = a.vel_km_per_day.max(b.vel_km_per_day);
-    v_min >= 0.95 * v_max && (a.vel_bearing - b.vel_bearing).cos() >= 0.965
+    let (speed_ratio, cos_min) = if running_battle { (0.90, 0.95) } else { (0.95, 0.965) };
+    v_min >= speed_ratio * v_max && (a.vel_bearing - b.vel_bearing).cos() >= cos_min
 }
 
 fn layout_unit_badges(badges: &mut [UnitBadge], sites: &[Pos2], me: usize) {
@@ -12492,6 +12511,7 @@ mod tests {
             pos: p,
             fanned: false,
             moving,
+            in_combat: false,
             vel_km_per_day: speed,
             vel_bearing: bearing,
         }
@@ -12569,6 +12589,38 @@ mod tests {
         assert!(badges[0].pos.distance(port) >= 24.0);
         assert!(badges[1].pos.distance(port) >= 24.0);
         assert!(badges[0].pos.distance(badges[1].pos) >= 26.0);
+    }
+
+    #[test]
+    fn battling_stationary_fleets_fan_side_by_side_like_land_armies() {
+        let mut badges = vec![
+            UnitBadge { in_combat: true, ..fleet_badge(1, 0, 200.0, 200.0, false, 0.0, 0.0) },
+            UnitBadge { in_combat: true, ..fleet_badge(2, 1, 206.0, 200.0, false, 0.0, 0.0) },
+        ];
+        layout_unit_badges(&mut badges, &[], 0);
+        assert!(badges[0].fanned && badges[1].fanned, "close battling ships should fan with leader lines");
+        assert!(
+            badges[0].pos.distance(badges[1].pos) >= 33.0,
+            "battling ships must not cover each other (dist={})",
+            badges[0].pos.distance(badges[1].pos)
+        );
+    }
+
+    #[test]
+    fn co_moving_running_naval_battle_fans_without_slowdown() {
+        let mut t0 = vec![
+            UnitBadge { in_combat: true, ..fleet_badge(1, 0, 100.0, 200.0, true, 104.0, 0.0) },
+            UnitBadge { in_combat: true, ..fleet_badge(2, 1, 110.0, 200.0, true, 104.0, 0.0) },
+        ];
+        let mut t1 = vec![
+            UnitBadge { in_combat: true, ..fleet_badge(1, 0, 125.0, 200.0, true, 104.0, 0.0) },
+            UnitBadge { in_combat: true, ..fleet_badge(2, 1, 135.0, 200.0, true, 104.0, 0.0) },
+        ];
+        layout_unit_badges(&mut t0, &[], 0);
+        layout_unit_badges(&mut t1, &[], 0);
+        assert!(t0[0].pos.distance(t0[1].pos) >= 33.0, "running battle ships should fan cleanly");
+        assert!((t1[0].pos.x - t0[0].pos.x - 25.0).abs() < 1e-4);
+        assert!((t1[1].pos.x - t0[1].pos.x - 25.0).abs() < 1e-4);
     }
 
     #[test]
