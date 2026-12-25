@@ -5,10 +5,11 @@
 //! The campaign raises alerts only for the human player's realm; the UI
 //! tails [`Campaign::alerts`] by `seq`, shows toasts, and may auto-pause.
 
-use crate::campaign::stakes::{REVOLT_DAYS, SUPREMACY_DAYS};
+use crate::campaign::stakes::{REVOLT_DAYS, SUPREMACY_DAYS, TRADE_HEGEMONY_DAYS};
 use crate::campaign::{fmt_men, Campaign, SupplyStatus, SupremacyClaim, ARMY_ENGAGE_KM, CAPTURE_KM};
 use crate::continuum::{great_circle_km, ContinuumWorld, MAX_POLITIES};
 use crate::gpu_sim::FieldSnapshot;
+use crate::tech::TechId;
 use std::collections::HashMap;
 
 /// Keep at most this many alerts in the rolling feed.
@@ -517,6 +518,8 @@ pub struct AlertTracker {
     viewer_pid: Option<usize>,
     known_alive: Vec<bool>,
     known_supremacy: Option<SupremacyClaim>,
+    known_trade_hegemony: Option<SupremacyClaim>,
+    known_nuclear_stage: Vec<u8>,
     known_cities: HashMap<u32, KnownCity>,
     known_armies: HashMap<u32, KnownArmy>,
     known_fleets: HashMap<u32, (String, f32, f32)>,
@@ -539,6 +542,8 @@ impl AlertTracker {
         self.viewer_pid = None;
         self.known_alive.clear();
         self.known_supremacy = None;
+        self.known_trade_hegemony = None;
+        self.known_nuclear_stage.clear();
         self.known_cities.clear();
         self.known_armies.clear();
         self.known_fleets.clear();
@@ -889,6 +894,119 @@ impl AlertTracker {
             }
         }
         self.known_supremacy = campaign.supremacy;
+
+        // --- Trade Hegemony claims, countdown warnings, and collapses.
+        if !first {
+            let cap_of = |pid: usize| -> Option<(f32, f32)> {
+                campaign
+                    .cities
+                    .iter()
+                    .find(|c| c.owner == pid && c.is_capital)
+                    .map(|c| (c.lat, c.lon))
+            };
+            let mut tr_alerts: Vec<(AlertKind, String, Option<usize>, Option<(f32, f32)>)> = Vec::new();
+            let push_open = |who: usize, out: &mut Vec<(AlertKind, String, Option<usize>, Option<(f32, f32)>)>| {
+                let name = campaign.polity_name(who);
+                let (kind, text) = if who == viewer_pid {
+                    (
+                        AlertKind::SupremacyNews,
+                        format!("You claim trade hegemony! Hold your share of global trade for {TRADE_HEGEMONY_DAYS:.0} days to win. Every truce with you is void."),
+                    )
+                } else {
+                    (
+                        AlertKind::SupremacyThreat,
+                        format!("{name} claims trade hegemony and wins in {TRADE_HEGEMONY_DAYS:.0} days unless stopped!"),
+                    )
+                };
+                out.push((kind, text, Some(who), cap_of(who)));
+            };
+            match (self.known_trade_hegemony, campaign.trade_hegemony) {
+                (Some(prev), None) => {
+                    if campaign.winner != Some(prev.polity) {
+                        let name = campaign.polity_name(prev.polity);
+                        tr_alerts.push((
+                            AlertKind::SupremacyNews,
+                            format!("{name}'s bid for trade hegemony has collapsed."),
+                            Some(prev.polity),
+                            cap_of(prev.polity),
+                        ));
+                    }
+                }
+                (None, Some(curr)) => push_open(curr.polity, &mut tr_alerts),
+                (Some(prev), Some(curr)) if prev.polity != curr.polity => {
+                    if campaign.winner != Some(prev.polity) {
+                        let name = campaign.polity_name(prev.polity);
+                        tr_alerts.push((
+                            AlertKind::SupremacyNews,
+                            format!("{name}'s bid for trade hegemony has collapsed."),
+                            Some(prev.polity),
+                            cap_of(prev.polity),
+                        ));
+                    }
+                    push_open(curr.polity, &mut tr_alerts);
+                }
+                (Some(prev), Some(curr)) => {
+                    let before = prev.days_left();
+                    let after = curr.days_left();
+                    let who = curr.polity;
+                    let kind = if who == viewer_pid { AlertKind::SupremacyNews } else { AlertKind::SupremacyThreat };
+                    let name = campaign.polity_name(who);
+                    for mark in [90.0_f32, 30.0_f32] {
+                        if before > mark && after <= mark {
+                            tr_alerts.push((
+                                kind,
+                                format!("{name} is {mark:.0} days from trade hegemony!"),
+                                Some(who),
+                                cap_of(who),
+                            ));
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+            for (kind, text, other, at) in tr_alerts {
+                self.push(day_f32, kind, text, other, at, None);
+            }
+        }
+        self.known_trade_hegemony = campaign.trade_hegemony;
+
+        // --- Nuclear Weapons programs (launch & 50%/80% warnings).
+        let n_pol = campaign.polities.len();
+        if self.known_nuclear_stage.len() != n_pol {
+            self.known_nuclear_stage.resize(n_pol, 0);
+        }
+        let nuke_cost = TechId::NuclearWeapons.cost_rp().max(1.0);
+        for (pid, p) in campaign.polities.iter().enumerate() {
+            let stage: u8 = if p.alive && p.tech.active == Some(TechId::NuclearWeapons) {
+                let frac = p.tech.progress_rp / nuke_cost;
+                if frac >= 0.80 {
+                    80
+                } else if frac >= 0.50 {
+                    50
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            let prev = self.known_nuclear_stage[pid];
+            if !first && stage > prev {
+                let name = campaign.polity_name(pid);
+                let kind = if pid == viewer_pid { AlertKind::SupremacyNews } else { AlertKind::SupremacyThreat };
+                let at = campaign
+                    .cities
+                    .iter()
+                    .find(|c| c.owner == pid && c.is_capital)
+                    .map(|c| (c.lat, c.lon));
+                let text = if stage == 1 {
+                    format!("{name} has begun researching Nuclear Weapons!")
+                } else {
+                    format!("{name}'s Nuclear Weapons program is {stage}% complete!")
+                };
+                self.push(day_f32, kind, text, Some(pid), at, None);
+            }
+            self.known_nuclear_stage[pid] = stage;
+        }
 
         // --- Routed and destroyed viewer armies / fleets.
         if !first {

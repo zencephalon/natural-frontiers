@@ -309,12 +309,12 @@ pub fn compute_polity_score(c: &Campaign, pid: usize) -> PolityScore {
         + p.treasury.max(0.0) * 0.45
         + s.upgrades_built as f32 * 65.0
         + s.roads_built as f32 * 45.0
-        + gross_income * 35.0)
+        + gross_income * 35.0
+        + p.trade_income.max(0.0) * 18.0)
         .round()
         .max(0.0) as u32;
 
     let territory = (p.land_mass.max(0.0) * 0.42
-        + p.sea_mass.max(0.0) * 0.14
         + s.peak_land_mass.max(p.land_mass).max(0.0) * 0.14
         + cities_count * 150.0
         + ports_count * 85.0
@@ -324,7 +324,7 @@ pub fn compute_polity_score(c: &Campaign, pid: usize) -> PolityScore {
 
     let unlocked = p.tech.unlocked.len() as u32;
     let era_idx = p.tech.derived_era().index() as u32;
-    let full_tree_bonus = if unlocked as usize >= TechId::ALL.len() { 450 } else { 0 };
+    let full_tree_bonus = if unlocked as usize >= TechId::STANDARD_COUNT { 450 } else { 0 };
     let technology = unlocked * 75 + era_idx * 250 + full_tree_bonus;
 
     PolityScore {
@@ -404,20 +404,20 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
         });
     }
 
-    // 2. Mistress of the Seas (Peak Sea)
+    // 2. Master of Trade (Most Trade Gold Earned)
     if let Some((pid, val)) = c
         .polities
         .iter()
         .enumerate()
-        .map(|(i, p)| (i, p.stats.peak_sea_mass.max(p.sea_mass)))
+        .map(|(i, p)| (i, p.stats.total_trade_gold().max(p.trade_income)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .filter(|&(_, v)| v > 1.0)
     {
         out.push(CampaignAward {
-            title: "Mistress of the Seas",
-            subtitle: "Most sea held at one time",
+            title: "Master of Trade",
+            subtitle: "Greatest maritime & overland trade volume",
             polity: pid,
-            value_text: format!("{}k km²", fmt_commas(val.round() as u32)),
+            value_text: format!("{} gold", fmt_commas(val.round() as u32)),
         });
     }
 

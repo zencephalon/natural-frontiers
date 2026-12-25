@@ -23,6 +23,23 @@ pub const SUPREMACY_DAYS: f32 = 240.0;
 /// No claims before this day.
 pub const SUPREMACY_MIN_DAY: f64 = 365.0;
 
+// ---- Trade Hegemony --------------------------------------------------------
+
+/// Share of global trade revenue that opens a Trade Hegemony claim.
+pub const TRADE_HEGEMONY_SHARE: f32 = 0.42;
+/// The same bar on crowded maps (more than 12 starting realms).
+pub const TRADE_HEGEMONY_SHARE_CROWDED: f32 = 0.30;
+/// The same bar once only two realms are left.
+pub const TRADE_HEGEMONY_SHARE_DUEL: f32 = 0.60;
+/// Lead over the trade runner-up needed to open a Trade Hegemony claim.
+pub const TRADE_HEGEMONY_RATIO: f32 = 1.25;
+/// A running Trade Hegemony claim erodes once share falls this far below the bar.
+pub const TRADE_HEGEMONY_SLACK: f32 = 0.03;
+/// Days a Trade Hegemony claim must be held to win.
+pub const TRADE_HEGEMONY_DAYS: f32 = 240.0;
+/// Minimum total world trade revenue (g/d) before a Trade Hegemony claim can open.
+pub const TRADE_HEGEMONY_MIN_WORLD_GOLD: f32 = 15.0;
+
 /// One realm's running bid to win the campaign outright.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SupremacyClaim {
@@ -372,8 +389,36 @@ impl Campaign {
         }
     }
 
+    /// World trade share needed for a Trade Hegemony claim right now.
+    pub fn trade_hegemony_bar(&self) -> f32 {
+        if self.polities.iter().filter(|p| p.alive).count() <= 2 {
+            TRADE_HEGEMONY_SHARE_DUEL
+        } else if self.polities.len() > 12 {
+            TRADE_HEGEMONY_SHARE_CROWDED
+        } else {
+            TRADE_HEGEMONY_SHARE
+        }
+    }
+
+    /// Living realms actively researching Nuclear Weapons, as `(pid, progress_frac)`.
+    pub fn nuclear_programs(&self) -> Vec<(usize, f32)> {
+        let cost = TechId::NuclearWeapons.cost_rp().max(1.0);
+        self.polities
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.tech.active == Some(TechId::NuclearWeapons))
+            .map(|(i, p)| (i, (p.tech.progress_rp / cost).clamp(0.0, 1.0)))
+            .collect()
+    }
+
     pub(super) fn is_supremacy_claimant(&self, pid: usize) -> bool {
         self.supremacy.is_some_and(|c| c.polity == pid)
+            || self.trade_hegemony.is_some_and(|c| c.polity == pid)
+            || self.polities.get(pid).is_some_and(|p| {
+                p.alive
+                    && p.tech.active == Some(TechId::NuclearWeapons)
+                    && p.tech.progress_rp >= TechId::NuclearWeapons.cost_rp() * 0.25
+            })
     }
 
     /// Advance the supremacy race by `days` whole days.
@@ -477,6 +522,141 @@ impl Campaign {
             format!("{name} achieved supremacy"),
         );
         self.push_log(Some(who), format!("{name} achieves supremacy!"));
+        self.record_history_sample();
+    }
+
+    /// Advance the Trade Hegemony race by `days` whole days.
+    pub(super) fn step_trade_hegemony(&mut self, days: f32) {
+        if self.game_over.is_some() || self.sim_days < SUPREMACY_MIN_DAY {
+            return;
+        }
+        if self.polities.iter().filter(|p| p.alive).count() < 2 {
+            self.trade_hegemony = None;
+            return;
+        }
+        let (shares, world_trade) = self.polity_trade_shares();
+        let bar = self.trade_hegemony_bar();
+        let Some(mut claim) = self.trade_hegemony else {
+            if world_trade < TRADE_HEGEMONY_MIN_WORLD_GOLD {
+                return;
+            }
+            let mut top: Vec<(usize, f32)> = shares.iter().copied().enumerate().collect();
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if top.len() >= 2 && top[0].1 >= bar && top[0].1 >= TRADE_HEGEMONY_RATIO * top[1].1 {
+                self.open_trade_hegemony_claim(top[0].0);
+            }
+            return;
+        };
+        let who = claim.polity;
+        let name = self.polity_name(who).to_string();
+        let alive = self.polities.get(who).is_some_and(|p| p.alive);
+        let before = claim.days_left();
+        let my_share = shares.get(who).copied().unwrap_or(0.0);
+        let second = shares
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != who)
+            .map(|(_, &s)| s)
+            .fold(0.0f32, f32::max);
+        if alive
+            && world_trade >= TRADE_HEGEMONY_MIN_WORLD_GOLD * 0.75
+            && my_share >= bar - TRADE_HEGEMONY_SLACK
+            && my_share >= second * (TRADE_HEGEMONY_RATIO - 0.10)
+        {
+            claim.progress_days += days;
+        } else {
+            claim.progress_days -= 2.0 * days;
+        }
+        if !alive || claim.progress_days <= 0.0 {
+            self.trade_hegemony = None;
+            self.push_log(Some(who), format!("{name}'s bid for trade hegemony collapses!"));
+            self.supremacy_alert(who, format!("{name}'s bid for trade hegemony has collapsed."), false);
+            return;
+        }
+        self.trade_hegemony = Some(claim);
+        let after = claim.days_left();
+        for mark in [90.0, 30.0] {
+            if before > mark && after <= mark {
+                self.push_log(Some(who), format!("{name} is {mark:.0} days from trade hegemony!"));
+                self.supremacy_alert(who, format!("{name} is {mark:.0} days from trade hegemony!"), true);
+            }
+        }
+        if after <= 0.0 {
+            self.win_by_trade_hegemony(who);
+        }
+    }
+
+    fn open_trade_hegemony_claim(&mut self, who: usize) {
+        self.trade_hegemony = Some(SupremacyClaim { polity: who, started_day: self.sim_days, progress_days: 0.0 });
+        let name = self.polity_name(who).to_string();
+        self.ensure_relations(DipState::Peace);
+        for j in 0..self.polities.len() {
+            if j != who {
+                self.relations[who][j].truce_until = 0.0;
+                self.relations[j][who].truce_until = 0.0;
+            }
+        }
+        self.ai_dip_cd = 0.0;
+        self.history.push_milestone(
+            self.sim_days as f32,
+            who,
+            MilestoneKind::Supremacy,
+            format!("{name} claimed trade hegemony"),
+        );
+        self.push_log(
+            Some(who),
+            format!("{name} claims trade hegemony! Unless its trade network is broken, it wins in {TRADE_HEGEMONY_DAYS:.0} days."),
+        );
+        let text = if self.live_player() == Some(who) {
+            format!("You claim trade hegemony! Hold your share of global trade for {TRADE_HEGEMONY_DAYS:.0} days to win. Every truce with you is void.")
+        } else {
+            format!("{name} claims trade hegemony and wins in {TRADE_HEGEMONY_DAYS:.0} days unless stopped!")
+        };
+        self.supremacy_alert(who, text, true);
+    }
+
+    fn win_by_trade_hegemony(&mut self, who: usize) {
+        let name = self.polity_name(who).to_string();
+        self.winner = Some(who);
+        let won = if self.is_multiplayer() {
+            self.is_human_controlled(who)
+        } else {
+            self.observer || self.live_player() == Some(who)
+        };
+        self.outcome = Some(if won { CampaignOutcome::Victory } else { CampaignOutcome::Defeat });
+        self.game_over = Some(format!("{name} has achieved trade hegemony over world commerce!"));
+        self.history.push_milestone(
+            self.sim_days as f32,
+            who,
+            MilestoneKind::Supremacy,
+            format!("{name} achieved trade hegemony"),
+        );
+        self.push_log(Some(who), format!("{name} achieves trade hegemony!"));
+        self.record_history_sample();
+    }
+
+    /// Conclude the campaign when `who` completes the Nuclear Weapons capstone technology.
+    pub(super) fn win_by_nuclear_weapons(&mut self, who: usize) {
+        if self.game_over.is_some() {
+            return;
+        }
+        let name = self.polity_name(who).to_string();
+        self.winner = Some(who);
+        let won = if self.is_multiplayer() {
+            self.is_human_controlled(who)
+        } else {
+            self.observer || self.live_player() == Some(who)
+        };
+        self.outcome = Some(if won { CampaignOutcome::Victory } else { CampaignOutcome::Defeat });
+        self.game_over = Some(format!("{name} has developed Nuclear Weapons and compels global capitulation!"));
+        self.history.push_milestone(
+            self.sim_days as f32,
+            who,
+            MilestoneKind::Supremacy,
+            format!("{name} developed Nuclear Weapons"),
+        );
+        self.push_log(Some(who), format!("{name} completes Nuclear Weapons and wins the campaign!"));
+        self.supremacy_alert(who, format!("{name} has completed Nuclear Weapons!"), true);
         self.record_history_sample();
     }
 
@@ -1538,5 +1718,67 @@ mod tests {
         old.restore_after_load(w);
         assert_eq!((old.armies[0].morale, old.supremacy), (1.0, None));
         assert!(old.polities[0].tech.has(TechId::ProfessionalDrill), "steps between old techs are granted");
+    }
+
+    #[test]
+    fn trade_hegemony_claims_erodes_and_wins() {
+        let mut c = campaign();
+        c.set_relation_state(0, 2, DipState::Peace, 10_000.0);
+        // Set world trade >= 15g/d with France holding 50% (> 42% bar and > 1.25x #2).
+        for p in &mut c.polities {
+            p.trade_income = 2.0;
+        }
+        c.polities[0].trade_income = 14.0;
+        c.step_trade_hegemony(1.0);
+        assert!(c.trade_hegemony.is_none(), "too early before day 365");
+
+        c.sim_days = SUPREMACY_MIN_DAY + 1.0;
+        c.step_trade_hegemony(1.0);
+        assert_eq!(c.trade_hegemony.map(|t| t.polity), Some(0));
+        assert!(c.can_declare_war(2, 0).is_ok(), "trade hegemony voids truces");
+        assert_eq!(c.ai_hegemon(), Some(0), "trade hegemon is treated as hegemon");
+
+        let mut broken = c.clone();
+        for _ in 0..30 {
+            c.step_trade_hegemony(1.0);
+            broken.step_trade_hegemony(1.0);
+        }
+        // Blockade cuts France's trade share below the bar -> erodes 2x faster and collapses.
+        broken.polities[0].trade_income = 2.0;
+        for _ in 0..16 {
+            broken.step_trade_hegemony(1.0);
+        }
+        assert!(broken.trade_hegemony.is_none() && broken.game_over.is_none());
+
+        for _ in 0..TRADE_HEGEMONY_DAYS as usize {
+            c.step_trade_hegemony(1.0);
+        }
+        assert_eq!((c.winner, c.outcome), (Some(0), Some(CampaignOutcome::Victory)));
+        assert!(c.game_over.as_deref().unwrap_or("").contains("trade hegemony"));
+    }
+
+    #[test]
+    fn nuclear_weapons_program_alerts_and_wins_on_completion() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Modern, "Europe & Med");
+        // Modern start does not pre-unlock Nuclear Weapons.
+        assert!(!c.polities[0].tech.has(TechId::NuclearWeapons));
+        assert!(c.polities[0].tech.can_research(TechId::NuclearWeapons));
+
+        // Selecting Nuclear Weapons logs a global alert and appears in nuclear_programs().
+        c.set_active_tech(0, TechId::NuclearWeapons).unwrap();
+        assert_eq!(c.nuclear_programs().len(), 1);
+        assert!(c.log.iter().any(|e| e.text.contains("Nuclear Weapons")));
+
+        // Past 25% progress, AI diplomacy treats the nuclear power as an existential hegemon.
+        c.polities[0].tech.progress_rp = TechId::NuclearWeapons.cost_rp() * 0.30;
+        assert_eq!(c.ai_hegemon(), Some(0));
+
+        // Completing Nuclear Weapons immediately wins the campaign.
+        c.polities[0].tech.progress_rp = TechId::NuclearWeapons.cost_rp() - 0.5;
+        c.step_research(2.0);
+        assert!(c.polities[0].tech.has(TechId::NuclearWeapons));
+        assert_eq!((c.winner, c.outcome), (Some(0), Some(CampaignOutcome::Victory)));
+        assert!(c.game_over.as_deref().unwrap_or("").contains("Nuclear Weapons"));
     }
 }

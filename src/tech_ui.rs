@@ -237,7 +237,8 @@ impl App {
                 ui.painter().text(Pos2::new(col_x(b) + col_w - 2.0, y), Align2::RIGHT_CENTER, format!("{known}/6"), font(9.6 * s), TEXT_DIM);
             }
             egui::ScrollArea::vertical().id_source("tech_tree").max_height(tree_h).auto_shrink([false, true]).show(ui, |ui| {
-                let total_h = 6.0 * card_h + 5.0 * gap.y + 2.0 * gap.y + 6.0;
+                let capstone_h = 44.0 * s;
+                let total_h = 6.0 * card_h + 5.0 * gap.y + 2.0 * gap.y + gap.y * 1.6 + capstone_h + 6.0;
                 let (area, _) = ui.allocate_exact_size(egui::vec2(w, total_h), egui::Sense::hover());
                 let row_y = |step: usize| area.top() + 3.0 + step as f32 * (card_h + gap.y) + (step / 2) as f32 * gap.y;
                 for (t, name) in ["Gunpowder", "Industrial", "Modern"].into_iter().enumerate() {
@@ -277,6 +278,27 @@ impl App {
                         }
                     }
                 }
+                // Endgame Capstone: Nuclear Weapons (full width beneath the 6 branches).
+                let cap_tech = TechId::NuclearWeapons;
+                let cap_y = row_y(5) + card_h + gap.y * 1.6;
+                let cap_rect = Rect::from_min_max(Pos2::new(col_x(0), cap_y), Pos2::new(col_x(5) + col_w, cap_y + capstone_h));
+                let cap_state = state_of(cap_tech);
+                let cap_can = cap_state == TechState::Ready && !obs;
+                let cap_resp = ui.interact(cap_rect, ui.id().with("tech_capstone_nuke"), if cap_can { egui::Sense::click() } else { egui::Sense::hover() });
+                if cap_resp.contains_pointer() {
+                    hovered = Some(cap_tech);
+                }
+                let cap_frac = (p.tech.progress_rp / cap_tech.cost_rp()).clamp(0.0, 1.0);
+                let cap_foot = match cap_state {
+                    TechState::Known => "Completed — Campaign Victory".to_string(),
+                    TechState::Active => format!("Nuclear Program active — {:.0}%, {} left (all rivals alerted)", cap_frac * 100.0, days(eta(cap_tech.cost_rp() - p.tech.progress_rp))),
+                    TechState::Ready => format!("{:.0} points, {} — Victory Technology (alerts all rivals)", cap_tech.cost_rp(), days(eta(cap_tech.cost_rp()))),
+                    TechState::Locked => format!("{:.0} points — Requires {}", cap_tech.cost_rp(), cap_tech.prereq_label().unwrap_or("Modern era")),
+                };
+                tech_card(ui, cap_rect, cap_tech, cap_state, cap_frac, &cap_foot, cap_resp.hovered(), hovered == Some(cap_tech));
+                if cap_can && cap_resp.clicked() {
+                    pick_tech = Some(cap_tech);
+                }
             });
             ui.add_space(8.0);
 
@@ -297,7 +319,7 @@ impl App {
                             TechState::Ready if obs => ("Ready to study".to_string(), BRASS),
                             TechState::Ready if p.tech.active.is_some() => ("Click to study this instead".to_string(), BRASS_BRIGHT),
                             TechState::Ready => ("Click to study this".to_string(), BRASS_BRIGHT),
-                            TechState::Locked => (format!("Needs {}", t.prereq().map_or("an earlier step", |x| x.label())), TEXT_DIM),
+                            TechState::Locked => (format!("Needs {}", t.prereq_label().unwrap_or("an earlier step")), TEXT_DIM),
                         };
                         ui.label(RichText::new(line).small().bold().color(col));
                     } else {

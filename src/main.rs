@@ -22,7 +22,7 @@ use glam::Vec3;
 use natural_frontiers::alerts::{Alert, AlertKind, AlertLevel, AlertSite, AlertTracker, Threat, ThreatKind};
 use natural_frontiers::campaign::{
     destination, fmt_men, scenarios,
-    stakes::{SUPREMACY_DAYS, SUPREMACY_RATIO, TREATY_MAX_CITIES},
+    stakes::{SUPREMACY_DAYS, SUPREMACY_RATIO, TRADE_HEGEMONY_DAYS, TRADE_HEGEMONY_RATIO, TREATY_MAX_CITIES},
     warmup_substeps, Army, Campaign, City, ContactKind, Difficulty, DipState, NationPreview, OverlandTrunk, PeaceTerms,
     ProposalKind, PursuitTarget, RouteRiverCrossing, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
     ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
@@ -8032,46 +8032,120 @@ impl App {
         }
     }
 
-    /// Countdown shown to everyone while a realm bids for supremacy.
+    /// Countdowns shown to everyone while a realm bids for supremacy, trade hegemony, or Nuclear Weapons.
     fn supremacy_banner(&mut self, ctx: &egui::Context) {
         let c = &self.campaign;
-        let Some(claim) = c.supremacy else { return };
-        if c.game_over.is_some() || claim.polity >= c.polities.len() {
+        if c.game_over.is_some() {
             return;
         }
-        let mine = !self.is_observer() && claim.polity == self.player();
-        let share = c.polity_power_shares().get(claim.polity).copied().unwrap_or(0.0) * 100.0;
-        let bar = c.supremacy_bar() * 100.0;
-        let area = egui::Area::new(egui::Id::new("supremacy_banner"))
-            .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                let col = if mine { BRASS } else { BAD };
-                card_frame(CARD_BG, col, egui::Margin::symmetric(16.0, 9.0)).show(ui, |ui| {
-                    let s = scale_of(ui);
-                    let days = claim.days_left().ceil();
-                    let head = if mine {
-                        format!("Your supremacy: hold on for {days:.0} more days")
-                    } else {
-                        format!("{} wins by supremacy in {days:.0} days", c.polity_name(claim.polity))
-                    };
-                    let g = ui.painter().layout_no_wrap(head, font_display(15.5 * s), TEXT_HEAD);
-                    ui.set_width((g.size().x + 26.0 * s).max(280.0 * s));
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::CROWN).font(font_icon(17.0 * s)).color(if mine { GOLD } else { BAD }));
-                        ui.label(g);
-                    });
-                    meter(ui, claim.progress_days / SUPREMACY_DAYS, 5.0, col);
-                    ui.label(
-                        RichText::new(format!("{share:.0}% of world power, claim needs {bar:.0}%"))
-                            .small()
-                            .color(TEXT_DIM),
-                    );
-                })
-                .response
-                .on_hover_text("Take its cities or destroy its armies to push it below the mark; the countdown then runs backwards.");
-            });
-        self.hud.top_stack_y = area.response.rect.bottom() + 8.0;
+        if let Some(claim) = c.supremacy.filter(|cl| cl.polity < c.polities.len()) {
+            let mine = !self.is_observer() && claim.polity == self.player();
+            let share = c.polity_power_shares().get(claim.polity).copied().unwrap_or(0.0) * 100.0;
+            let bar = c.supremacy_bar() * 100.0;
+            let area = egui::Area::new(egui::Id::new("supremacy_banner"))
+                .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let col = if mine { BRASS } else { BAD };
+                    card_frame(CARD_BG, col, egui::Margin::symmetric(16.0, 9.0)).show(ui, |ui| {
+                        let s = scale_of(ui);
+                        let days = claim.days_left().ceil();
+                        let head = if mine {
+                            format!("Your supremacy: hold on for {days:.0} more days")
+                        } else {
+                            format!("{} wins by supremacy in {days:.0} days", c.polity_name(claim.polity))
+                        };
+                        let g = ui.painter().layout_no_wrap(head, font_display(15.5 * s), TEXT_HEAD);
+                        ui.set_width((g.size().x + 26.0 * s).max(280.0 * s));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::CROWN).font(font_icon(17.0 * s)).color(if mine { GOLD } else { BAD }));
+                            ui.label(g);
+                        });
+                        meter(ui, claim.progress_days / SUPREMACY_DAYS, 5.0, col);
+                        ui.label(
+                            RichText::new(format!("{share:.0}% of world power, claim needs {bar:.0}%"))
+                                .small()
+                                .color(TEXT_DIM),
+                        );
+                    })
+                    .response
+                    .on_hover_text("Take its cities or destroy its armies to push it below the mark; the countdown then runs backwards.");
+                });
+            self.hud.top_stack_y = area.response.rect.bottom() + 8.0;
+        }
+
+        if let Some(claim) = c.trade_hegemony.filter(|cl| cl.polity < c.polities.len()) {
+            let mine = !self.is_observer() && claim.polity == self.player();
+            let (t_shares, _) = c.polity_trade_shares();
+            let share = t_shares.get(claim.polity).copied().unwrap_or(0.0) * 100.0;
+            let bar = c.trade_hegemony_bar() * 100.0;
+            let area = egui::Area::new(egui::Id::new("trade_hegemony_banner"))
+                .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let col = if mine { GOLD } else { BAD };
+                    card_frame(CARD_BG, col, egui::Margin::symmetric(16.0, 9.0)).show(ui, |ui| {
+                        let s = scale_of(ui);
+                        let days = claim.days_left().ceil();
+                        let head = if mine {
+                            format!("Your trade hegemony: hold for {days:.0} more days")
+                        } else {
+                            format!("{} wins by trade hegemony in {days:.0} days", c.polity_name(claim.polity))
+                        };
+                        let g = ui.painter().layout_no_wrap(head, font_display(15.5 * s), TEXT_HEAD);
+                        ui.set_width((g.size().x + 26.0 * s).max(280.0 * s));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::COINS).font(font_icon(17.0 * s)).color(col));
+                            ui.label(g);
+                        });
+                        meter(ui, claim.progress_days / TRADE_HEGEMONY_DAYS, 5.0, col);
+                        ui.label(
+                            RichText::new(format!("{share:.0}% of global trade, claim needs {bar:.0}%"))
+                                .small()
+                                .color(TEXT_DIM),
+                        );
+                    })
+                    .response
+                    .on_hover_text("Blockade its ports, raid its shipping lanes, or out-trade it to push its share below the bar.");
+                });
+            self.hud.top_stack_y = area.response.rect.bottom() + 8.0;
+        }
+
+        if let Some((pid, frac)) = c.nuclear_programs().into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            let mine = !self.is_observer() && pid == self.player();
+            let rem_rp = (TechId::NuclearWeapons.cost_rp() * (1.0 - frac)).max(0.0);
+            let rate = c.polities[pid].tech.rp_per_day.max(0.1);
+            let eta_days = (rem_rp / rate).ceil();
+            let area = egui::Area::new(egui::Id::new("nuclear_program_banner"))
+                .anchor(Align2::CENTER_TOP, [0.0, self.hud.top_stack_y])
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let col = if mine { RESEARCH } else { BAD };
+                    card_frame(CARD_BG, col, egui::Margin::symmetric(16.0, 9.0)).show(ui, |ui| {
+                        let s = scale_of(ui);
+                        let head = if mine {
+                            format!("Nuclear Weapons: {:.0}% (~{eta_days:.0}d left)", frac * 100.0)
+                        } else {
+                            format!("{} building Nuclear Weapons: {:.0}% (~{eta_days:.0}d)", c.polity_name(pid), frac * 100.0)
+                        };
+                        let g = ui.painter().layout_no_wrap(head, font_display(15.5 * s), TEXT_HEAD);
+                        ui.set_width((g.size().x + 26.0 * s).max(280.0 * s));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::FLASK).font(font_icon(17.0 * s)).color(col));
+                            ui.label(g);
+                        });
+                        meter(ui, frac, 5.0, col);
+                        ui.label(
+                            RichText::new("Completing Nuclear Weapons wins the campaign immediately")
+                                .small()
+                                .color(TEXT_DIM),
+                        );
+                    })
+                    .response
+                    .on_hover_text("Capture its Universities and cities to cripple research before completion.");
+                });
+            self.hud.top_stack_y = area.response.rect.bottom() + 8.0;
+        }
     }
 
     /// Top-center styled banner for Custom Start or Victory/Defeat (with Restart action).

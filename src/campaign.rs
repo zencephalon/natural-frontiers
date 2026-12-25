@@ -610,14 +610,14 @@ pub fn army_source(a: &Army) -> FieldSource {
     }
 }
 
-/// Wide mobile sea control of a fleet.
+/// Compact tactical sea presence of a fleet (blockades, shipping lanes, and beachhead cover).
 pub fn fleet_source(f: &Fleet) -> FieldSource {
     let s = (f.strength / 100.0).clamp(0.0, 1.0);
     FieldSource {
         lat_rad: f.lat,
         lon_rad: f.lon,
-        radius_rad: (0.75 + 0.45 * s).to_radians(),
-        strength: 1.9 * s,
+        radius_rad: (0.50 + 0.30 * s).to_radians(),
+        strength: 1.65 * s,
         polity: f.owner as u8,
     }
 }
@@ -2097,10 +2097,13 @@ pub struct Campaign {
     /// Rasterized `SIM_W x SIM_H` road/rail conductance grid (0 = none, 115 = Road, 255 = Rail).
     #[serde(skip)]
     pub road_grid: Vec<u8>,
-    /// The realm currently bidding to win outright, if any.
+    /// The realm currently bidding to win outright by Power Supremacy, if any.
     #[serde(default)]
     pub supremacy: Option<SupremacyClaim>,
-    /// The realm that won by supremacy.
+    /// The realm currently bidding to win outright by Trade Hegemony, if any.
+    #[serde(default)]
+    pub trade_hegemony: Option<SupremacyClaim>,
+    /// The realm that won by supremacy, trade hegemony, or nuclear weapons.
     #[serde(default)]
     pub winner: Option<usize>,
     /// True during the peaceful opening stages of the Tutorial scenario: blocks
@@ -3343,6 +3346,7 @@ impl Campaign {
             road_dirty_rects: None,
             road_grid: vec![0u8; SIM_W * SIM_H],
             supremacy: None,
+            trade_hegemony: None,
             winner: None,
             tutorial_peace_guard: false,
             urban_levy_cache: Transient::default(),
@@ -5076,6 +5080,7 @@ impl Campaign {
 
     /// Select which technology polity `pid` is actively researching.
     pub fn set_active_tech(&mut self, pid: usize, tech: TechId) -> Result<String, String> {
+        let was_nuke = self.polities.get(pid).is_some_and(|p| p.tech.active == Some(TechId::NuclearWeapons));
         let p = self.polities.get_mut(pid).ok_or("No such polity")?;
         if !p.alive {
             return Err("Realm has fallen".into());
@@ -5084,10 +5089,30 @@ impl Campaign {
             return Err(format!("{} is already researched", tech.label()));
         }
         if !p.tech.can_research(tech) {
-            let need = tech.prereq().map_or("prerequisite", TechId::label);
+            let need = tech.prereq_label().unwrap_or("prerequisite");
             return Err(format!("Requires {} first", need));
         }
         p.tech.active = Some(tech);
+        if tech == TechId::NuclearWeapons && !was_nuke {
+            let nm = self.polity_name(pid).to_string();
+            self.push_log(
+                Some(pid),
+                format!("{nm} has launched a Nuclear Weapons program! Stop them before completion!"),
+            );
+            let at = self.cities.iter().find(|c| c.owner == pid && c.is_capital).map(|c| (c.lat, c.lon));
+            let kind = if self.live_player() == Some(pid) {
+                AlertKind::SupremacyNews
+            } else {
+                AlertKind::SupremacyThreat
+            };
+            self.push_alert(
+                kind,
+                format!("{nm} has begun researching Nuclear Weapons!"),
+                Some(pid),
+                at,
+                None,
+            );
+        }
         Ok(format!("Researching {}", tech.label()))
     }
 
@@ -5122,6 +5147,7 @@ impl Campaign {
             }
         }
         let mut completed: Vec<(usize, TechId, Era, Era)> = Vec::new();
+        let mut nuclear_marks: Vec<(usize, u32)> = Vec::new();
         for pid in 0..n {
             if !self.polities[pid].alive {
                 continue;
@@ -5144,8 +5170,18 @@ impl Campaign {
                 p.tech.active = p.tech.next_default_tech();
             }
             let Some(active) = p.tech.active else { continue };
-            p.tech.progress_rp += rate * dt;
             let cost = active.cost_rp();
+            let prev_frac = p.tech.progress_rp / cost;
+            p.tech.progress_rp += rate * dt;
+            let next_frac = p.tech.progress_rp / cost;
+            if active == TechId::NuclearWeapons {
+                for pct in [50u32, 80u32] {
+                    let mark = pct as f32 / 100.0;
+                    if prev_frac < mark && next_frac >= mark {
+                        nuclear_marks.push((pid, pct));
+                    }
+                }
+            }
             if p.tech.progress_rp >= cost {
                 let old_era = p.tech.derived_era();
                 p.tech.progress_rp -= cost;
@@ -5155,11 +5191,35 @@ impl Campaign {
                 completed.push((pid, active, old_era, new_era));
             }
         }
+        for (pid, pct) in nuclear_marks {
+            let nm = self.polity_name(pid).to_string();
+            self.push_log(
+                Some(pid),
+                format!("WARNING: {nm}'s Nuclear Weapons program has reached {pct}% completion!"),
+            );
+            let at = self.cities.iter().find(|c| c.owner == pid && c.is_capital).map(|c| (c.lat, c.lon));
+            let kind = if self.live_player() == Some(pid) {
+                AlertKind::SupremacyNews
+            } else {
+                AlertKind::SupremacyThreat
+            };
+            self.push_alert(
+                kind,
+                format!("{nm}'s Nuclear Weapons program is {pct}% complete!"),
+                Some(pid),
+                at,
+                None,
+            );
+        }
         let mut any_maritime = false;
         let mut highest_era = self.era;
+        let mut nuclear_winner: Option<usize> = None;
         for (pid, tech, old_era, new_era) in completed {
             let nm = self.polity_name(pid).to_string();
             self.push_log(Some(pid), format!("{nm} unlocks {}! ({})", tech.label(), tech.summary()));
+            if tech == TechId::NuclearWeapons && nuclear_winner.is_none() {
+                nuclear_winner = Some(pid);
+            }
             if new_era.index() > old_era.index() {
                 let day = self.sim_days as f32;
                 self.polities[pid].stats.record_epoch(new_era, day);
@@ -5185,6 +5245,9 @@ impl Campaign {
         }
         if any_maritime {
             self.lanes_dirty = true;
+        }
+        if let Some(pid) = nuclear_winner {
+            self.win_by_nuclear_weapons(pid);
         }
     }
 
@@ -6357,7 +6420,7 @@ impl Campaign {
             let p = &self.polities[pid];
             let fx = p.tech.effects();
             econ[pid] = (p.harvest_income + p.trade_income + market_tax[pid]).max(0.0);
-            terr[pid] = p.land_mass.max(0.0) + 0.25 * p.sea_mass.max(0.0);
+            terr[pid] = p.land_mass.max(0.0);
             mil[pid] = army_men[pid] * fx.army_combat_mult
                 + fleet_str[pid] * 0.12 * fx.fleet_combat_mult
                 + 0.20 * p.manpower_max_k.max(0.0) * fx.army_combat_mult;
@@ -6410,6 +6473,27 @@ impl Campaign {
             }
         }
         shares
+    }
+
+    /// Each living polity's share of total global trade income (maritime + overland),
+    /// along with total world trade gold/day.
+    pub fn polity_trade_shares(&self) -> (Vec<f32>, f32) {
+        let n = self.polities.len();
+        let mut shares = vec![0.0f32; n];
+        let mut total = 0.0f32;
+        for p in &self.polities {
+            if p.alive {
+                total += p.trade_income.max(0.0);
+            }
+        }
+        if total > 1e-4 {
+            for (i, p) in self.polities.iter().enumerate() {
+                if p.alive {
+                    shares[i] = p.trade_income.max(0.0) / total;
+                }
+            }
+        }
+        (shares, total)
     }
 
     /// Whether `partner` has grown so dominant (or so few powers remain) that `ally`'s
@@ -6589,6 +6673,17 @@ impl Campaign {
     fn hegemon_from_ctx(&self, alive_realms: usize, total_cities: usize, shares: &[f32]) -> Option<usize> {
         if let Some(claim) = self.supremacy {
             return Some(claim.polity);
+        }
+        if let Some(claim) = self.trade_hegemony {
+            return Some(claim.polity);
+        }
+        if let Some((pid, _)) = self
+            .nuclear_programs()
+            .into_iter()
+            .filter(|&(_, f)| f >= 0.25)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            return Some(pid);
         }
         if self.sim_days < 120.0 || alive_realms < 3 || total_cities < 6 {
             return None;
@@ -13406,6 +13501,7 @@ impl Campaign {
         let whole_days = (self.sim_days.floor() - day_before.floor()) as f32;
         if whole_days > 0.0 {
             self.step_supremacy(whole_days);
+            self.step_trade_hegemony(whole_days);
         }
         if self.sim_days as f32 >= self.history.next_sample_day {
             self.record_history_sample();
@@ -13971,8 +14067,8 @@ impl Campaign {
         // Update fleets first so disembarked coastal armies see each squadron's
         // current supply state when checking offshore beachhead cover.
         let mut fleet_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
-        // (owner, unit_vec, strength_0_1, is_supplied_or_strained, sea_component)
-        let mut fleet_cover_list: Vec<(usize, Vec3, f32, bool, u32)> = Vec::with_capacity(self.fleets.len());
+        // (owner, unit_vec, lat, lon, strength_0_1, is_supplied_or_strained, sea_component)
+        let mut fleet_cover_list: Vec<(usize, Vec3, f32, f32, f32, bool, u32)> = Vec::with_capacity(self.fleets.len());
         for (k, f) in self.fleets.iter_mut().enumerate() {
             let o = f.owner.min(n.saturating_sub(1));
             let fmask = if n > 0 { friend_mask[o] } else { 0 };
@@ -14013,12 +14109,34 @@ impl Campaign {
                 fleet_cover_list.push((
                     f.owner,
                     fu,
+                    f.lat,
+                    f.lon,
                     (f.strength / 100.0).clamp(0.0, 1.0),
                     !matches!(f.supply, SupplyStatus::CutOff),
                     fcomp,
                 ));
             }
         }
+
+        // Check that water lies along the straight chord between a beachhead and an offshore
+        // escort squadron so fleets behind peninsulas cannot project supply across land.
+        let clear_water_chord = |la0: f32, lo0: f32, la1: f32, lo1: f32| -> bool {
+            let mut dlo = lo1 - lo0;
+            if dlo > std::f32::consts::PI {
+                dlo -= std::f32::consts::TAU;
+            } else if dlo < -std::f32::consts::PI {
+                dlo += std::f32::consts::TAU;
+            }
+            for step in 1..=3 {
+                let t = step as f32 / 4.0;
+                let la = la0 + (la1 - la0) * t;
+                let lo = lo0 + dlo * t;
+                if world.is_land(la, lo, self.era) {
+                    return false;
+                }
+            }
+            true
+        };
 
         let mut army_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
         for (k, a) in self.armies.iter_mut().enumerate() {
@@ -14028,7 +14146,29 @@ impl Campaign {
             let eff = if a.owner < n { effects[a.owner] } else { PolityTechEffects::ancient_base() };
             let au = latlon_to_unit(a.lat, a.lon);
             let (level, sea_supplied) = if a.embarked {
-                (sea_for_mask(fmask, a.lat, a.lon).max(port_reach(fmask, au)), false)
+                let (ax, ay) = world.latlon_to_px(a.lat, a.lon);
+                let acomp = world.sea_component(ax, ay, self.era);
+                let mut fr_escort = 0.0f32;
+                let mut en_escort = 0.0f32;
+                for &(fo, fu, _, _, fstr, fsup, fcomp) in &fleet_cover_list {
+                    if acomp != 0 && fcomp != 0 && fcomp != acomp {
+                        continue;
+                    }
+                    let dot = au.dot(fu);
+                    if dot < cos_fleet_cover {
+                        continue;
+                    }
+                    let d_fl = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                    let prox = (1.0 - ((d_fl - 180.0) / (BEACHHEAD_FLEET_COVER_KM - 180.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let bit = 1u64 << fo;
+                    if (fmask & bit) != 0 && fsup {
+                        fr_escort += fstr * prox;
+                    } else if (wmask & bit) != 0 {
+                        en_escort += fstr * prox;
+                    }
+                }
+                let escort_supply = ((fr_escort - 1.5 * en_escort).max(0.0) * 0.85).min(0.85);
+                (sea_for_mask(fmask, a.lat, a.lon).max(port_reach(fmask, au)).max(escort_supply), false)
             } else {
                 let local = friendly_land(fmask, a.lat, a.lon);
                 let mut max_dot = -2.0f32;
@@ -14134,12 +14274,15 @@ impl Campaign {
                                     let h_sea = sea_for_mask(wmask, wl, wo);
                                     let mut friendly_fleet_str = 0.0f32;
                                     let mut hostile_fleet_str = 0.0f32;
-                                    for &(fo, fu, fstr, fsup, fcomp) in &fleet_cover_list {
+                                    for &(fo, fu, fla, flo, fstr, fsup, fcomp) in &fleet_cover_list {
                                         if beach_comp != 0 && fcomp != 0 && fcomp != beach_comp {
                                             continue;
                                         }
                                         let dot = wu.dot(fu);
                                         if dot < cos_fleet_cover {
+                                            continue;
+                                        }
+                                        if !clear_water_chord(wl, wo, fla, flo) {
                                             continue;
                                         }
                                         let d_fl = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
@@ -14157,10 +14300,10 @@ impl Campaign {
                                     let field_control = (f_sea / contested_denom).clamp(0.0, 1.0);
                                     let net_fleet = friendly_fleet_str - 1.5 * hostile_fleet_str;
                                     let fleet_term = if net_fleet >= 0.0 {
-                                        // Direct offshore fleet cover reinforces sea influence (e.g. against
-                                        // an enemy port's passive harbour aura), gated on actual sea influence
-                                        // reaching the beach so fleets behind peninsulas cannot project through land.
-                                        0.45 * net_fleet * (f_sea / 0.25).clamp(0.0, 1.0)
+                                        // Direct offshore fleet cover supplies coastal beachheads on the
+                                        // same water component with clear water line-of-sight, without
+                                        // requiring wide ocean influence blobs to diffuse first.
+                                        (0.85 * net_fleet).min(0.95)
                                     } else {
                                         0.65 * net_fleet
                                     };
@@ -15575,6 +15718,17 @@ impl Campaign {
         if let Some(claim) = self.supremacy {
             return Some(claim.polity);
         }
+        if let Some(claim) = self.trade_hegemony {
+            return Some(claim.polity);
+        }
+        if let Some((pid, _)) = self
+            .nuclear_programs()
+            .into_iter()
+            .filter(|&(_, f)| f >= 0.25)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            return Some(pid);
+        }
         if self.sim_days < 120.0 {
             return None;
         }
@@ -16057,7 +16211,11 @@ impl Campaign {
         if can_steer {
             use crate::tech::TechBranch::*;
             let warring = at_war || under_threat;
+            let rival_nuclear = self.nuclear_programs().iter().any(|&(other, _)| other != pid);
             let weight = |t: TechId| -> f32 {
+                if t == TechId::NuclearWeapons {
+                    return if rival_nuclear { 14.0 } else { 7.0 };
+                }
                 match (t.branch(), warring, maritime) {
                     (Warfare, true, _) => 3.2,
                     (Maritime, true, true) => 1.7,
@@ -20969,13 +21127,13 @@ pub(crate) mod tests {
             raw_2nd * UNIVERSITY_DIMINISHING_FACTOR
         );
 
-        // Simulate pure research cadence for 2 Universities (no patronage) from Ancient -> the full tree.
+        // Simulate pure research cadence for 2 Universities (no patronage) from Ancient -> the full standard tree.
         let mut days = 0.0_f32;
-        while c.polities[0].tech.unlocked.len() < TechId::ALL.len() && days < 8000.0 {
+        while c.polities[0].tech.unlocked.len() < TechId::STANDARD_COUNT && days < 8000.0 {
             c.step_research(1.0);
             days += 1.0;
         }
-        assert_eq!(c.polities[0].tech.unlocked.len(), TechId::ALL.len());
+        assert_eq!(c.polities[0].tech.unlocked.len(), TechId::STANDARD_COUNT);
         assert!(
             (4600.0..=5400.0).contains(&days),
             "2 typical Universities should clear the tree near ~14 years (5000d), got {days:.0}d"
@@ -23182,6 +23340,59 @@ pub(crate) mod tests {
             c.army(aid).unwrap().supply,
             SupplyStatus::CutOff,
             "Without any friendly port in the same ocean, sea supply must fail"
+        );
+    }
+
+    #[test]
+    fn direct_fleet_escort_supplies_beachhead_and_sea_mass_does_not_inflate_power() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let fr = c.polities.iter().position(|p| p.name == "France").unwrap();
+        let eg = c.polities.iter().position(|p| p.name == "Egypt").unwrap();
+        let alex = city(&c, "Alexandria");
+        let alex_water = alex.water_pos().expect("Alexandria is a port");
+
+        // 1. Inflating sea_mass on one realm must NOT change polity_power_shares.
+        for p in &mut c.polities {
+            p.land_mass = 500.0;
+            p.sea_mass = 100.0;
+        }
+        let before_shares = c.polity_power_shares();
+        c.polities[fr].sea_mass = 25_000.0;
+        let after_shares = c.polity_power_shares();
+        assert!(
+            (before_shares[fr] - after_shares[fr]).abs() < 1e-5,
+            "Empty ocean sea_mass must not inflate power share ({} vs {})",
+            before_shares[fr],
+            after_shares[fr]
+        );
+
+        // 2. Direct offshore fleet cover supplies an amphibious beachhead immediately
+        //    even when the PDE sea field at the beach is still zero (unpainted ocean).
+        c.armies.clear();
+        c.fleets.clear();
+        c.seed_army(w, fr, "Expeditionary Corps", (alex.lat, alex.lon));
+        let aid = c.armies[0].id;
+        c.seed_fleet(w, fr, "Escort Squadron", alex_water);
+
+        let snap = fake_snapshot(&c); // Zero French sea PDE off Alexandria.
+        c.update_supply(w, &snap, 0.5);
+        let a = c.army(aid).unwrap();
+        assert!(
+            matches!(a.supply, SupplyStatus::Supplied(_)),
+            "Direct offshore fleet cover should supply beachhead without waiting for ocean PDE paint, got {:?}",
+            a.supply
+        );
+        assert!(a.sea_supplied);
+
+        // 3. Overmatching enemy fleet offshore still interdicts the beachhead.
+        c.seed_fleet(w, eg, "Egyptian Squadron", alex_water);
+        c.update_supply(w, &snap, 0.5);
+        assert_eq!(
+            c.army(aid).unwrap().supply,
+            SupplyStatus::CutOff,
+            "Equal/stronger hostile squadron offshore must interdict beachhead supply"
         );
     }
 

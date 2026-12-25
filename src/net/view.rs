@@ -37,6 +37,8 @@ pub struct PolityView {
     pub game_over: Option<String>,
     pub outcome: Option<CampaignOutcome>,
     pub supremacy: Option<SupremacyClaim>,
+    #[serde(default)]
+    pub trade_hegemony: Option<SupremacyClaim>,
     pub winner: Option<usize>,
     pub start_era: Option<Era>,
     pub polities: Vec<Polity>,
@@ -244,6 +246,7 @@ impl PolityView {
                 _ => campaign.outcome,
             },
             supremacy: campaign.supremacy,
+            trade_hegemony: campaign.trade_hegemony,
             winner: campaign.winner,
             start_era: campaign.start_era,
             polities: campaign.polities.clone(),
@@ -286,6 +289,7 @@ impl PolityView {
         campaign.game_over.clone_from(&self.game_over);
         campaign.outcome = self.outcome;
         campaign.supremacy = self.supremacy;
+        campaign.trade_hegemony = self.trade_hegemony;
         campaign.winner = self.winner;
         campaign.start_era = self.start_era;
         campaign.polities = self.polities.clone();
@@ -355,6 +359,8 @@ pub struct StateDelta {
     pub game_over: Option<String>,
     pub outcome: Option<CampaignOutcome>,
     pub supremacy: Option<SupremacyClaim>,
+    #[serde(default)]
+    pub trade_hegemony: Option<SupremacyClaim>,
     pub winner: Option<usize>,
     pub polities: Option<Vec<Polity>>,
     pub cities_upserted: Vec<City>,
@@ -442,6 +448,7 @@ impl StateDelta {
             game_over: next.game_over.clone(),
             outcome: next.outcome,
             supremacy: next.supremacy,
+            trade_hegemony: next.trade_hegemony,
             winner: next.winner,
             polities: (!raw_eq(&prev.polities, &next.polities)).then(|| next.polities.clone()),
             cities_upserted,
@@ -476,6 +483,7 @@ impl StateDelta {
         view.game_over = self.game_over;
         view.outcome = self.outcome;
         view.supremacy = self.supremacy;
+        view.trade_hegemony = self.trade_hegemony;
         view.winner = self.winner;
         if let Some(p) = self.polities {
             view.polities = p;

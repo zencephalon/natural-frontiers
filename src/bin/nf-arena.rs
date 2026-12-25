@@ -6,6 +6,10 @@
 //! per-nation fog-filtered briefings + 2D tactical PNG maps and submits
 //! structured orders, diplomatic chat/DMs, and ready votes.
 
+use natural_frontiers::campaign::stakes::{
+    SUPREMACY_DAYS, SUPREMACY_MIN_DAY, SUPREMACY_RATIO, TRADE_HEGEMONY_DAYS,
+    TRADE_HEGEMONY_MIN_WORLD_GOLD, TRADE_HEGEMONY_RATIO,
+};
 use natural_frontiers::campaign::{
     city_tier_label, fmt_men, scenario_info, Campaign, ContactKind, DipState, PeaceTerms, PlayerId,
     ProposalKind, PursuitTarget, SupplyStatus, UnitPosture,
@@ -536,6 +540,49 @@ fn build_status_json(st: &ArenaState) -> Value {
         .first()
         .and_then(|s| s.campaign.winner)
         .and_then(|w| st.seats.first()?.campaign.polities.get(w).map(|p| p.name.clone()));
+    let power_shares = st
+        .seats
+        .first()
+        .map(|s| s.campaign.polity_power_shares())
+        .unwrap_or_default();
+    let (trade_shares, world_trade) = st
+        .seats
+        .first()
+        .map(|s| s.campaign.polity_trade_shares())
+        .unwrap_or_else(|| (Vec::new(), 0.0));
+    let supremacy_json = st.seats.first().and_then(|s| s.campaign.supremacy).map(|cl| {
+        json!({
+            "polity": cl.polity,
+            "name": st.seats.first().map(|s| s.campaign.polity_name(cl.polity)).unwrap_or("?"),
+            "progress_days": (cl.progress_days * 10.0).round() / 10.0,
+            "days_left": (cl.days_left() * 10.0).round() / 10.0,
+        })
+    });
+    let trade_hegemony_json = st.seats.first().and_then(|s| s.campaign.trade_hegemony).map(|cl| {
+        json!({
+            "polity": cl.polity,
+            "name": st.seats.first().map(|s| s.campaign.polity_name(cl.polity)).unwrap_or("?"),
+            "progress_days": (cl.progress_days * 10.0).round() / 10.0,
+            "days_left": (cl.days_left() * 10.0).round() / 10.0,
+        })
+    });
+    let nuclear_json: Vec<Value> = st
+        .seats
+        .first()
+        .map(|s| {
+            s.campaign
+                .nuclear_programs()
+                .into_iter()
+                .map(|(pid, frac)| {
+                    json!({
+                        "polity": pid,
+                        "name": s.campaign.polity_name(pid),
+                        "progress_pct": (frac * 1000.0).round() / 10.0,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let seats_json: Vec<Value> = st
         .seats
@@ -545,6 +592,9 @@ fn build_status_json(st: &ArenaState) -> Value {
             let alive = p.map_or(false, |x| x.alive);
             let treasury = p.map_or(0.0, |x| x.treasury);
             let net_income = p.map_or(0.0, |x| x.net_income);
+            let trade_income = p.map_or(0.0, |x| x.trade_income);
+            let p_share = power_shares.get(s.polity_idx).copied().unwrap_or(0.0);
+            let t_share = trade_shares.get(s.polity_idx).copied().unwrap_or(0.0);
             let cities = s.campaign.cities.iter().filter(|c| c.owner == s.polity_idx).count();
             let armies = s.campaign.armies.iter().filter(|a| a.owner == s.polity_idx).count();
             let fleets = s.campaign.fleets.iter().filter(|f| f.owner == s.polity_idx).count();
@@ -574,6 +624,9 @@ fn build_status_json(st: &ArenaState) -> Value {
                 "has_doctrine": s.default_doctrine.is_some(),
                 "treasury": (treasury * 10.0).round() / 10.0,
                 "net_income": (net_income * 100.0).round() / 100.0,
+                "trade_income": (trade_income * 100.0).round() / 100.0,
+                "power_share_pct": (p_share * 1000.0).round() / 10.0,
+                "trade_share_pct": (t_share * 1000.0).round() / 10.0,
                 "unread_chat": unread_chat,
                 "has_view": s.client.view.is_some(),
                 "disconnected": s.client.disconnected,
@@ -588,6 +641,10 @@ fn build_status_json(st: &ArenaState) -> Value {
         "pause_reason": pause_reason,
         "game_over": game_over,
         "winner": winner,
+        "world_trade_gold": (world_trade * 100.0).round() / 100.0,
+        "supremacy": supremacy_json,
+        "trade_hegemony": trade_hegemony_json,
+        "nuclear_programs": nuclear_json,
         "seats": seats_json,
     })
 }
@@ -2364,8 +2421,78 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         let holder = c.polity_name(sup.polity);
         let _ = writeln!(
             out,
-            "\n**SUPREMACY CLAIM:** {holder} holds supremacy ({:.1} / 240 days held)!",
-            sup.progress_days
+            "\n**POWER SUPREMACY CLAIM:** {holder} holds supremacy ({:.1} / {SUPREMACY_DAYS:.0} days held — {:.0}d left)!",
+            sup.progress_days,
+            sup.days_left()
+        );
+    }
+    if let Some(tr) = &c.trade_hegemony {
+        let holder = c.polity_name(tr.polity);
+        let _ = writeln!(
+            out,
+            "\n**TRADE HEGEMONY CLAIM:** {holder} holds trade hegemony ({:.1} / {TRADE_HEGEMONY_DAYS:.0} days held — {:.0}d left)!",
+            tr.progress_days,
+            tr.days_left()
+        );
+    }
+    let nukes = c.nuclear_programs();
+    for &(pid, frac) in &nukes {
+        let holder = c.polity_name(pid);
+        let rem_rp = (TechId::NuclearWeapons.cost_rp() * (1.0 - frac)).max(0.0);
+        let rate = c.polities[pid].tech.rp_per_day.max(0.1);
+        let _ = writeln!(
+            out,
+            "\n**NUCLEAR WEAPONS ALERT:** {holder} is researching Nuclear Weapons ({:.0}% complete, ~{:.0}d left at current pace)!",
+            frac * 100.0,
+            rem_rp / rate
+        );
+    }
+
+    // 0. Victory Conditions & Global Power/Trade Standings
+    let power_shares = c.polity_power_shares();
+    let (trade_shares, world_trade) = c.polity_trade_shares();
+    let sup_bar = c.supremacy_bar() * 100.0;
+    let trade_bar = c.trade_hegemony_bar() * 100.0;
+    let _ = writeln!(out, "\n## Victory Conditions & Global Standings");
+    let _ = writeln!(
+        out,
+        "- **Power Supremacy** (after D{SUPREMACY_MIN_DAY:.0}): Hold >={sup_bar:.0}% World Power (Cities 35%, Econ 30%, Military 20%, Land 15%, +2%/tech lead) and >={SUPREMACY_RATIO:.2}x runner-up for {SUPREMACY_DAYS:.0}d. (Empty ocean area does NOT count toward power.)"
+    );
+    let _ = writeln!(
+        out,
+        "- **Trade Hegemony** (after D{SUPREMACY_MIN_DAY:.0}, world trade >={TRADE_HEGEMONY_MIN_WORLD_GOLD:.0}g/d): Hold >={trade_bar:.0}% Global Trade revenue (sea lanes + overland trade; now {world_trade:.1}g/d total) and >={TRADE_HEGEMONY_RATIO:.2}x runner-up for {TRADE_HEGEMONY_DAYS:.0}d."
+    );
+    let _ = writeln!(
+        out,
+        "- **Nuclear Weapons**: Complete `NuclearWeapons` ({:.0} RP; requires Modern era + CombinedArms + Radio) for immediate victory (alerts all rivals on start).",
+        TechId::NuclearWeapons.cost_rp()
+    );
+    let _ = writeln!(out, "- **Conquest**: Eliminate all rival realms.");
+    let mut standings: Vec<usize> = (0..c.polities.len()).filter(|&i| c.polities[i].alive).collect();
+    standings.sort_by(|&a, &b| {
+        power_shares
+            .get(b)
+            .copied()
+            .unwrap_or(0.0)
+            .total_cmp(&power_shares.get(a).copied().unwrap_or(0.0))
+    });
+    for (rank, pid) in standings.into_iter().enumerate() {
+        let pol = &c.polities[pid];
+        let ps = power_shares.get(pid).copied().unwrap_or(0.0) * 100.0;
+        let ts = trade_shares.get(pid).copied().unwrap_or(0.0) * 100.0;
+        let cities = c.cities.iter().filter(|ci| ci.owner == pid).count();
+        let ports = c.cities.iter().filter(|ci| ci.owner == pid && ci.is_port()).count();
+        let you = if pid == me { " [YOU]" } else { "" };
+        let _ = writeln!(
+            out,
+            "- #{rank_num} **{}**{you}: power={ps:.1}%, trade={ts:.1}% ({:.1}g/d) | land={:.0}k km², cities={cities} ({ports} ports), techs={}/{} ({})",
+            pol.name,
+            pol.trade_income,
+            pol.land_mass,
+            pol.tech.unlocked.len(),
+            TechId::ALL.len(),
+            c.polity_era(pid).short_label(),
+            rank_num = rank + 1
         );
     }
 
@@ -2428,10 +2555,12 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         p.sailors_at_sea_k,
         p.casualties_k
     );
+    let my_power_pct = power_shares.get(me).copied().unwrap_or(0.0) * 100.0;
+    let my_trade_pct = trade_shares.get(me).copied().unwrap_or(0.0) * 100.0;
     let _ = writeln!(
         out,
-        "- Territory: {:.0}k km² land, {:.0}k km² sea | Active Tech: {} (+{:.2} RP/d, patronage: {:?})",
-        p.land_mass, p.sea_mass, active_tech, p.tech.rp_per_day, p.tech.funding
+        "- Territory & Standing: {:.0}k km² land | Power Share: **{my_power_pct:.1}%** | Trade Share: **{my_trade_pct:.1}%** ({:.2}g/d) | Active Tech: {} (+{:.2} RP/d, patronage: {:?})",
+        p.land_mass, p.trade_income, active_tech, p.tech.rp_per_day, p.tech.funding
     );
     if !researchable.is_empty() {
         let _ = writeln!(out, "- Researchable now: {}", researchable.join(", "));
@@ -2496,10 +2625,12 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
             String::new()
         };
         let city_cnt = c.cities.iter().filter(|ci| ci.owner == i).count();
+        let p_pct = power_shares.get(i).copied().unwrap_or(0.0) * 100.0;
+        let t_pct = trade_shares.get(i).copied().unwrap_or(0.0) * 100.0;
         let _ = writeln!(
             out,
-            "- **{}** (id={i}): **{:?}** | cities={city_cnt}, land={:.0}k km², sea={:.0}k km² | friction={:.0}, opinion={:+.0}{truce}{war_sc}",
-            other.name, rel.state, other.land_mass, other.sea_mass, rel.friction, rel.opinion
+            "- **{}** (id={i}): **{:?}** | power={p_pct:.1}%, trade={t_pct:.1}% ({:.1}g/d) | cities={city_cnt}, land={:.0}k km² | friction={:.0}, opinion={:+.0}{truce}{war_sc}",
+            other.name, rel.state, other.trade_income, other.land_mass, rel.friction, rel.opinion
         );
     }
     if !c.proposals.is_empty() {

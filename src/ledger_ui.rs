@@ -396,7 +396,9 @@ fn diplomacy_tab(ui: &mut egui::Ui, c: &Campaign, me: usize, acts: &mut Acts) {
 fn powers_tab(ui: &mut egui::Ui, c: &Campaign, obs: bool, acts: &mut Acts) {
     let s = scale_of(ui);
     let shares = c.polity_power_shares();
+    let (trade_shares, _) = c.polity_trade_shares();
     let share = |i: usize| shares.get(i).copied().unwrap_or(0.0);
+    let trade_share = |i: usize| trade_shares.get(i).copied().unwrap_or(0.0);
     let mut order: Vec<usize> = (0..c.polities.len()).collect();
     order.sort_by(|&a, &b| c.polities[b].alive.cmp(&c.polities[a].alive).then_with(|| share(b).total_cmp(&share(a))));
 
@@ -436,8 +438,9 @@ fn powers_tab(ui: &mut egui::Ui, c: &Campaign, obs: bool, acts: &mut Acts) {
     ui.add_space(2.0);
     ui.label(
         RichText::new(format!(
-            "Hold {:.0}% of world power, and {SUPREMACY_RATIO:.2} times the runner-up, for {SUPREMACY_DAYS:.0} days to win.",
-            bar_share * 100.0
+            "Win by Power Supremacy ({:.0}% power + {SUPREMACY_RATIO:.2}x runner-up for {SUPREMACY_DAYS:.0}d), Trade Hegemony ({:.0}% global trade + {TRADE_HEGEMONY_RATIO:.2}x for {TRADE_HEGEMONY_DAYS:.0}d), or Nuclear Weapons.",
+            bar_share * 100.0,
+            c.trade_hegemony_bar() * 100.0
         ))
         .small()
         .color(TEXT_DIM),
@@ -449,10 +452,10 @@ fn powers_tab(ui: &mut egui::Ui, c: &Campaign, obs: bool, acts: &mut Acts) {
         ("", true, ""),
         ("Realm", false, ""),
         ("Era", false, ""),
-        ("Power", false, "Share of world power: land, sea and cities"),
+        ("Power", false, "Share of world power: cities, economy, military, land, and tech"),
         ("Techs", true, ""),
         ("Land", true, "Area under influence, thousands of km²"),
-        ("Sea", true, "Waters under influence, thousands of km²"),
+        ("Trade", true, "Share of global trade revenue (maritime & overland)"),
         ("Cities", true, ""),
         ("Coastal", true, "Cities on the coast"),
         ("Gold", true, "Treasury"),
@@ -484,7 +487,7 @@ fn powers_tab(ui: &mut egui::Ui, c: &Campaign, obs: bool, acts: &mut Acts) {
         paint_meter(ui.painter(), bar, share(i) / top, c32(p.color, 1.0));
         num(cols[4], format!("{}/{}", p.tech.unlocked.len(), TechId::ALL.len()), TEXT_BODY);
         num(cols[5], format!("{}k", group_digits(p.land_mass as f64)), TEXT_BODY);
-        num(cols[6], format!("{}k", group_digits(p.sea_mass as f64)), TEXT_BODY);
+        num(cols[6], format!("{:.0}%", trade_share(i) * 100.0), TEXT_BODY);
         num(cols[7], c.cities.iter().filter(|x| x.owner == i).count().to_string(), TEXT_HEAD);
         num(cols[8], c.cities.iter().filter(|x| x.owner == i && x.is_port()).count().to_string(), TEXT_BODY);
         num(cols[9], group_digits(p.treasury as f64), GOLD);
@@ -1096,10 +1099,11 @@ fn relations_tab(ui: &mut egui::Ui, c: &Campaign, hud: &mut HudState, obs: bool,
     let mut visible: Vec<usize> = match effective_scope {
         RelGraphScope::All | RelGraphScope::Auto => alive_all.clone(),
         RelGraphScope::Top16 => {
+            let p_shares = c.polity_power_shares();
             let mut ranked = alive_all.clone();
             ranked.sort_by(|&a, &b| {
-                let pa = c.polities[a].land_mass + c.polities[a].sea_mass * 0.45;
-                let pb = c.polities[b].land_mass + c.polities[b].sea_mass * 0.45;
+                let pa = p_shares.get(a).copied().unwrap_or(0.0);
+                let pb = p_shares.get(b).copied().unwrap_or(0.0);
                 pb.total_cmp(&pa)
             });
             let mut out: Vec<usize> = ranked.into_iter().take(16).collect();
@@ -1227,12 +1231,16 @@ fn relations_tab(ui: &mut egui::Ui, c: &Campaign, hud: &mut HudState, obs: bool,
         p.rect(canvas_rect, 6.0, WELL_BG, Stroke::new(1.0_f32, EDGE_DIM));
 
         // Compute node positions & radii.
-        let total_power: f32 =
-            visible.iter().map(|&pid| (c.polities[pid].land_mass + c.polities[pid].sea_mass * 0.45).max(1.0)).sum::<f32>().max(1.0);
+        let p_shares = c.polity_power_shares();
+        let total_power: f32 = visible
+            .iter()
+            .map(|&pid| p_shares.get(pid).copied().unwrap_or(0.0).max(0.01))
+            .sum::<f32>()
+            .max(0.01);
         let radii: Vec<f32> = visible
             .iter()
             .map(|&pid| {
-                let pw = (c.polities[pid].land_mass + c.polities[pid].sea_mass * 0.45).max(1.0);
+                let pw = p_shares.get(pid).copied().unwrap_or(0.0).max(0.01);
                 let share = (pw / total_power).clamp(0.0, 1.0);
                 (12.0 + 26.0 * share.sqrt()).clamp(12.0, 26.0) * s.sqrt()
             })

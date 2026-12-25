@@ -296,12 +296,23 @@ pub enum TechId {
     PublicSchooling,
     MassMedia,
     UrbanPlanning,
+    /// Late-game capstone technology: completing it wins the campaign outright.
+    NuclearWeapons,
 }
 
 impl TechId {
     #[inline]
     pub const fn bit(self) -> u64 {
         1u64 << (self as u64)
+    }
+
+    /// Number of regular branch technologies (6 branches x 6 steps).
+    pub const STANDARD_COUNT: usize = 36;
+
+    /// True for the campaign-ending capstone technology.
+    #[inline]
+    pub const fn is_capstone(self) -> bool {
+        matches!(self, Self::NuclearWeapons)
     }
 
     pub const TIER_1_MASK: u64 = Self::ImperialRoads.bit()
@@ -343,8 +354,8 @@ impl TechId {
         | Self::MassMedia.bit()
         | Self::UrbanPlanning.bit();
 
-    /// Every tech, branch by branch in research order.
-    pub const ALL: [TechId; 36] = [
+    /// Every tech, branch by branch in research order, followed by the capstone.
+    pub const ALL: [TechId; 37] = [
         Self::ImperialRoads,
         Self::SupplyTrains,
         Self::Railways,
@@ -381,6 +392,7 @@ impl TechId {
         Self::PublicSchooling,
         Self::MassMedia,
         Self::UrbanPlanning,
+        Self::NuclearWeapons,
     ];
 
     pub const TIER_1: [TechId; 12] = [
@@ -507,7 +519,8 @@ impl TechId {
             | Self::Rifling
             | Self::MachineGuns
             | Self::CombinedArms
-            | Self::ArmoredSpearheads => TechBranch::Warfare,
+            | Self::ArmoredSpearheads
+            | Self::NuclearWeapons => TechBranch::Warfare,
             Self::Cartography
             | Self::CharteredCompanies
             | Self::Steamships
@@ -523,20 +536,37 @@ impl TechId {
         }
     }
 
-    /// Zero-based position within its branch (`0..=5`).
+    /// Zero-based position within its branch (`0..=5`, or `6` for the capstone).
     pub fn step(self) -> usize {
+        if self.is_capstone() {
+            return 6;
+        }
         Self::by_branch(self.branch()).iter().position(|&t| t == self).unwrap_or(0)
     }
 
-    /// 1 = Gunpowder/Classical, 2 = Railway/Industrial, 3 = Modern.
+    /// 1 = Gunpowder/Classical, 2 = Railway/Industrial, 3 = Modern, 4 = Capstone.
     pub fn tier(self) -> u8 {
+        if self.is_capstone() {
+            return 4;
+        }
         (self.step() / 2 + 1) as u8
     }
 
-    /// The previous tech in the same branch.
+    /// The previous tech in the same branch (`None` for step 0 and the capstone).
     pub fn prereq(self) -> Option<TechId> {
+        if self.is_capstone() {
+            return None;
+        }
         let i = self.step();
         (i > 0).then(|| Self::by_branch(self.branch())[i - 1])
+    }
+
+    /// Human-readable prerequisite description shown in tooltips and errors.
+    pub fn prereq_label(self) -> Option<&'static str> {
+        if self == Self::NuclearWeapons {
+            return Some("Modern era (4 Modern techs), Combined Arms & Wireless Radio");
+        }
+        self.prereq().map(TechId::label)
     }
 
     pub fn label(self) -> &'static str {
@@ -577,6 +607,7 @@ impl TechId {
             Self::PublicSchooling => "Public Schooling",
             Self::MassMedia => "Mass Media",
             Self::UrbanPlanning => "Urban Planning",
+            Self::NuclearWeapons => "Nuclear Weapons",
         }
     }
 
@@ -619,6 +650,7 @@ impl TechId {
             Self::PublicSchooling => 400.0,
             Self::MassMedia => 810.0,
             Self::UrbanPlanning => 940.0,
+            Self::NuclearWeapons => 1800.0,
         }
     }
 
@@ -660,6 +692,7 @@ impl TechId {
             Self::PublicSchooling => "Universities +0.15 base RP/d; occupied cities settle 25% faster",
             Self::MassMedia => "Govern 18% more income free of administration costs; occupied cities settle 50% faster",
             Self::UrbanPlanning => "+1 building slot in every city",
+            Self::NuclearWeapons => "Ultimate strategic deterrent — completing this program wins the campaign outright (alerts all rivals)",
         }
     }
 }
@@ -776,7 +809,13 @@ impl TechState {
     }
 
     pub fn can_research(&self, id: TechId) -> bool {
-        !self.has(id) && id.prereq().map_or(true, |p| self.has(p))
+        if self.has(id) {
+            return false;
+        }
+        if id == TechId::NuclearWeapons {
+            return self.derived_era() == Era::Modern && self.has(TechId::CombinedArms) && self.has(TechId::Radio);
+        }
+        id.prereq().map_or(true, |p| self.has(p))
     }
 
     pub fn available(&self) -> Vec<TechId> {
@@ -1522,7 +1561,15 @@ mod tests {
                 seen |= t.bit();
             }
         }
-        assert_eq!(seen.count_ones() as usize, TechId::ALL.len());
+        assert_eq!(seen.count_ones() as usize, TechId::STANDARD_COUNT);
+        assert_eq!(TechId::ALL.len(), TechId::STANDARD_COUNT + 1);
+
+        // Nuclear Weapons requires Modern era + Combined Arms + Radio and is not pre-unlocked on Modern start.
+        let mut st_mod = TechState::for_start_era(Era::Modern);
+        assert!(!st_mod.has(TechId::NuclearWeapons));
+        assert!(st_mod.can_research(TechId::NuclearWeapons));
+        st_mod.unlocked.retain(|&t| t != TechId::Radio);
+        assert!(!st_mod.can_research(TechId::NuclearWeapons));
 
         // A finished tree from a 15-tech save keeps everything and gains the steps between.
         let mut st = TechState { unlocked: vec![TechId::Motorization, TechId::Railways, TechId::ImperialRoads], ..Default::default() };
