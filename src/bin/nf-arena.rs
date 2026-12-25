@@ -154,6 +154,7 @@ struct AgentSeat {
     default_doctrine: Option<String>,
     general_dispatches: Vec<GeneralDispatch>,
     last_seen_dispatch_idx: usize,
+    last_briefing_day: f64,
 }
 
 struct ArenaState {
@@ -252,6 +253,7 @@ fn main() {
             default_doctrine: None,
             general_dispatches: Vec::new(),
             last_seen_dispatch_idx: 0,
+            last_briefing_day: -1.0,
         });
     }
 
@@ -392,6 +394,14 @@ fn route_request(
         ("GET", "/status") => {
             let st = state.lock().unwrap();
             (200, build_status_json(&st))
+        }
+        ("GET", "/events") => {
+            let st = state.lock().unwrap();
+            (200, build_events_json(&st))
+        }
+        ("GET", p) if p.starts_with("/briefing/") => {
+            let nation = &p["/briefing/".len()..];
+            handle_briefing(nation, query, state)
         }
         ("POST", "/dump_pulse") => {
             #[derive(Deserialize, Default)]
@@ -647,6 +657,256 @@ fn build_status_json(st: &ArenaState) -> Value {
         "nuclear_programs": nuclear_json,
         "seats": seats_json,
     })
+}
+
+fn build_events_json(st: &ArenaState) -> Value {
+    let phase = st
+        .seats
+        .first()
+        .map(|s| format!("{:?}", s.client.phase()))
+        .unwrap_or_else(|| "Unknown".into());
+    let sim_days = st.seats.first().map_or(0.0, |s| s.campaign.sim_days);
+    let paused = st.seats.first().map_or(true, |s| s.client.pause.paused);
+    let game_over = st.seats.first().and_then(|s| s.campaign.game_over.clone());
+    let winner = st
+        .seats
+        .first()
+        .and_then(|s| s.campaign.winner)
+        .and_then(|w| st.seats.first()?.campaign.polities.get(w).map(|p| p.name.clone()));
+    let power_shares = st
+        .seats
+        .first()
+        .map(|s| s.campaign.polity_power_shares())
+        .unwrap_or_default();
+    let (trade_shares, world_trade) = st
+        .seats
+        .first()
+        .map(|s| s.campaign.polity_trade_shares())
+        .unwrap_or_else(|| (Vec::new(), 0.0));
+    let supremacy_json = st.seats.first().and_then(|s| s.campaign.supremacy).map(|cl| {
+        json!({
+            "polity": cl.polity,
+            "name": st.seats.first().map(|s| s.campaign.polity_name(cl.polity)).unwrap_or("?"),
+            "days_left": (cl.days_left() * 10.0).round() / 10.0,
+        })
+    });
+    let trade_hegemony_json = st.seats.first().and_then(|s| s.campaign.trade_hegemony).map(|cl| {
+        json!({
+            "polity": cl.polity,
+            "name": st.seats.first().map(|s| s.campaign.polity_name(cl.polity)).unwrap_or("?"),
+            "days_left": (cl.days_left() * 10.0).round() / 10.0,
+        })
+    });
+    let nuclear_json: Vec<Value> = st
+        .seats
+        .first()
+        .map(|s| {
+            s.campaign
+                .nuclear_programs()
+                .into_iter()
+                .map(|(pid, frac)| {
+                    json!({
+                        "polity": pid,
+                        "name": s.campaign.polity_name(pid),
+                        "progress_pct": (frac * 1000.0).round() / 10.0,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let seats_json: Vec<Value> = st
+        .seats
+        .iter()
+        .map(|s| {
+            let c = &s.campaign;
+            let me = s.polity_idx;
+            let p = c.polities.get(me);
+            let alive = p.map_or(false, |x| x.alive);
+            let treasury = p.map_or(0.0, |x| x.treasury);
+            let net_income = p.map_or(0.0, |x| x.net_income);
+            let tech_idle = p.map_or(false, |x| x.tech.active.is_none());
+            let active_tech = p.and_then(|x| x.tech.active).map(|t| format!("{t:?}"));
+            let my_pid = s.client.my_player_id;
+
+            let mut unread_dms = 0usize;
+            let mut unread_public = 0usize;
+            for m in s.client.chat_log.iter().filter(|m| m.id > s.last_seen_chat_id) {
+                if Some(m.from) == my_pid {
+                    continue;
+                }
+                match m.channel {
+                    ChatChannel::Private(_) => unread_dms += 1,
+                    ChatChannel::Table => unread_public += 1,
+                }
+            }
+
+            let incoming_proposals = c.proposals.iter().filter(|pr| pr.to == me).count();
+            let at_war_with: Vec<String> = c
+                .polities
+                .iter()
+                .enumerate()
+                .filter(|&(i, q)| i != me && q.alive && c.are_at_war(me, i))
+                .map(|(_, q)| q.name.clone())
+                .collect();
+            let armies_in_combat = c.armies.iter().filter(|a| a.owner == me && a.in_combat).count();
+            let armies_routing = c.armies.iter().filter(|a| a.owner == me && a.is_routing()).count();
+            let armies_cutoff = c
+                .armies
+                .iter()
+                .filter(|a| a.owner == me && matches!(a.supply, SupplyStatus::CutOff))
+                .count();
+            let fleets_in_combat = c.fleets.iter().filter(|f| f.owner == me && f.in_combat).count();
+            let cities_under_siege = c.cities.iter().filter(|ci| ci.owner == me && ci.siege > 0.01).count();
+            let extra_slots = c.polity_effects(me).extra_slots;
+            let idle_cities = c
+                .cities
+                .iter()
+                .filter(|ci| {
+                    ci.owner == me
+                        && !ci.is_under_construction()
+                        && ci.building_in_progress.is_none()
+                        && ci.has_free_slot(extra_slots)
+                })
+                .count();
+            let cities = c.cities.iter().filter(|ci| ci.owner == me).count();
+            let armies = c.armies.iter().filter(|a| a.owner == me).count();
+            let fleets = c.fleets.iter().filter(|f| f.owner == me).count();
+            let new_dispatches = s.general_dispatches.len().saturating_sub(s.last_seen_dispatch_idx);
+
+            json!({
+                "name": s.name,
+                "slug": s.slug,
+                "polity": me,
+                "alive": alive,
+                "disconnected": s.client.disconnected,
+                "has_view": s.client.view.is_some(),
+                "needs_opening": s.last_briefing_day < 0.0,
+                "last_briefing_day": (s.last_briefing_day * 10.0).round() / 10.0,
+                "days_since_briefing": if s.last_briefing_day < 0.0 { 999.0 } else { ((c.sim_days - s.last_briefing_day) * 10.0).round() / 10.0 },
+                "treasury": (treasury * 10.0).round() / 10.0,
+                "net_income": (net_income * 100.0).round() / 100.0,
+                "power_share_pct": (power_shares.get(me).copied().unwrap_or(0.0) * 1000.0).round() / 10.0,
+                "trade_share_pct": (trade_shares.get(me).copied().unwrap_or(0.0) * 1000.0).round() / 10.0,
+                "unread_dms": unread_dms,
+                "unread_public": unread_public,
+                "incoming_proposals": incoming_proposals,
+                "at_war_with": at_war_with,
+                "armies_in_combat": armies_in_combat,
+                "armies_routing": armies_routing,
+                "armies_cutoff": armies_cutoff,
+                "fleets_in_combat": fleets_in_combat,
+                "cities_under_siege": cities_under_siege,
+                "tech_idle": tech_idle,
+                "active_tech": active_tech,
+                "cities": cities,
+                "idle_cities": idle_cities,
+                "armies": armies,
+                "fleets": fleets,
+                "generals_assigned": s.generals.len(),
+                "has_doctrine": s.default_doctrine.is_some(),
+                "new_dispatches": new_dispatches,
+            })
+        })
+        .collect();
+
+    json!({
+        "phase": phase,
+        "sim_days": (sim_days * 10.0).round() / 10.0,
+        "paused": paused,
+        "game_over": game_over,
+        "winner": winner,
+        "world_trade_gold": (world_trade * 100.0).round() / 100.0,
+        "supremacy": supremacy_json,
+        "trade_hegemony": trade_hegemony_json,
+        "nuclear_programs": nuclear_json,
+        "seats": seats_json,
+    })
+}
+
+fn handle_briefing(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>) -> (u16, Value) {
+    let mut mark_read = true;
+    let mut render_map = true;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let mut it = pair.splitn(2, '=');
+        let k = it.next().unwrap_or("");
+        let v = it.next().unwrap_or("1");
+        let b = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        match k {
+            "mark_read" => mark_read = b,
+            "render_map" => render_map = b,
+            _ => {}
+        }
+    }
+
+    let mut st = state.lock().unwrap();
+    let Some(idx) = st
+        .seats
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(nation_key) || s.slug.eq_ignore_ascii_case(nation_key))
+    else {
+        return (404, json!({ "error": format!("unknown nation {nation_key:?}") }));
+    };
+
+    let live_dir = st.out_dir.join("live");
+    let _ = fs::create_dir_all(&live_dir);
+    let abs_dir = fs::canonicalize(&live_dir).unwrap_or(live_dir);
+
+    let ArenaState {
+        world,
+        theater,
+        seats,
+        ..
+    } = &mut *st;
+    let seat = &mut seats[idx];
+    let alive = seat.campaign.polities.get(seat.polity_idx).map_or(false, |p| p.alive);
+    let sim_days = seat.campaign.sim_days;
+    let paused = seat.client.pause.paused;
+    let game_over = seat.campaign.game_over.clone();
+    let briefing = render_briefing(seat, world);
+
+    let map_path = if render_map && alive {
+        let mp = abs_dir.join(format!("{}_map.png", seat.slug));
+        if render_tactical_map_png(
+            &mp,
+            world,
+            theater,
+            &seat.campaign,
+            &seat.client.host_snapshot,
+            seat.polity_idx,
+        )
+        .is_ok()
+        {
+            Some(mp.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if mark_read {
+        if let Some(last_m) = seat.client.chat_log.last() {
+            seat.last_seen_chat_id = seat.last_seen_chat_id.max(last_m.id);
+        }
+        seat.last_seen_log_seq = seat.last_seen_log_seq.max(seat.campaign.log_seq());
+        seat.last_seen_dispatch_idx = seat.general_dispatches.len();
+        seat.last_briefing_day = sim_days;
+    }
+
+    (
+        200,
+        json!({
+            "nation": seat.name,
+            "slug": seat.slug,
+            "sim_days": (sim_days * 10.0).round() / 10.0,
+            "paused": paused,
+            "alive": alive,
+            "game_over": game_over,
+            "briefing": briefing,
+            "map_path": map_path,
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------

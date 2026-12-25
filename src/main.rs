@@ -69,8 +69,8 @@ use theme::*;
 
 /// Simulated days per real second at 1x.
 const DAYS_PER_SECOND: f32 = 1.5;
-const SPEEDS: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
-const SPEEDS_OBSERVER: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
+const SPEEDS: [f32; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
+const SPEEDS_OBSERVER: [f32; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 /// GPU PDE substeps allowed per frame (keeps the frame budget at 60 FPS).
 const MAX_SUBSTEPS_PER_FRAME: u32 = 6;
 /// Snapshot readback period (real seconds).
@@ -473,6 +473,8 @@ struct MpUiState {
     arena_expected_players: Option<usize>,
     arena_pulse_days: Option<f64>,
     arena_next_pulse_day: f64,
+    arena_autosave_days: Option<f64>,
+    arena_next_autosave_day: f64,
     arena_needs_initial_sync: bool,
     arena_autosave_dir: Option<PathBuf>,
 }
@@ -511,6 +513,8 @@ impl Default for MpUiState {
             arena_expected_players: None,
             arena_pulse_days: None,
             arena_next_pulse_day: 0.0,
+            arena_autosave_days: None,
+            arena_next_autosave_day: 0.0,
             arena_needs_initial_sync: false,
             arena_autosave_dir: None,
         }
@@ -3595,6 +3599,18 @@ impl App {
         self.mp.arena_expected_players = expected_players;
         self.mp.arena_pulse_days = pulse_days;
         self.mp.arena_next_pulse_day = pulse_days.unwrap_or(0.0);
+        let env_autosave_days = std::env::var("NF_ARENA_AUTOSAVE_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&d| d > 0.0);
+        self.mp.arena_autosave_days = env_autosave_days.or_else(|| {
+            if pulse_days.is_none() && autosave_dir.is_some() {
+                Some(30.0)
+            } else {
+                None
+            }
+        });
+        self.mp.arena_next_autosave_day = self.mp.arena_autosave_days.unwrap_or(0.0);
         self.mp.arena_needs_initial_sync = false;
         self.mp.arena_autosave_dir = autosave_dir;
         eprintln!(
@@ -4103,6 +4119,9 @@ impl App {
                                     if let Some(pd) = self.mp.arena_pulse_days {
                                         self.mp.arena_next_pulse_day = self.campaign.sim_days + pd;
                                     }
+                                    if let Some(ad) = self.mp.arena_autosave_days {
+                                        self.mp.arena_next_autosave_day = self.campaign.sim_days + ad;
+                                    }
                                     net_toasts.push(("Arena match started! Warming influence field...".into(), true));
                                 }
                                 Ok(_) => {}
@@ -4430,6 +4449,13 @@ impl App {
             }
             if hit_pulse_pause {
                 self.arena_autosave_pulse();
+            } else if let Some(ad) = self.mp.arena_autosave_days {
+                if self.campaign.game_over.is_some() || self.campaign.sim_days >= self.mp.arena_next_autosave_day {
+                    while self.mp.arena_next_autosave_day <= self.campaign.sim_days + 1e-3 {
+                        self.mp.arena_next_autosave_day += ad;
+                    }
+                    self.arena_autosave_pulse();
+                }
             }
         } else {
             self.sim_clock.reset_remainder();
