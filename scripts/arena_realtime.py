@@ -883,8 +883,8 @@ def main() -> int:
     ap.add_argument("--general-model", default="gemini-decision-2", help="Tier 1 tactical decisions model")
     ap.add_argument("--exec-model", default="gemini-3.8-flash", help="Tier 2 reactive executive model")
     ap.add_argument("--exec-thinking", type=int, default=512, help="Tier 2 thinking budget tokens")
-    ap.add_argument("--strategist-model", default="gemini-3.1-pro-preview", help="Tier 3 async grand strategist model")
-    ap.add_argument("--strategist-thinking", type=int, default=1024, help="Tier 3 thinking budget tokens")
+    ap.add_argument("--strategist-model", default="gemini-3.8-flash", help="Tier 3 async grand strategist model")
+    ap.add_argument("--strategist-thinking", type=int, default=4096, help="Tier 3 thinking budget tokens")
     ap.add_argument("--no-strategist", action="store_true", help="Disable Tier 3 background strategist")
 
     # Timing & cadence (tuned for NF_SPEED=0.5 -> 0.75 sim-days/sec)

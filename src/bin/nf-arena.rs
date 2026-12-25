@@ -1769,12 +1769,20 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
         let (ax, ay) = st.world.latlon_to_px(a.lat, a.lon);
         let army_lcomp = st.world.land_component(ax, ay, c.era);
         let same_land = |la: f32, lo: f32| -> bool {
-            if a.embarked || army_lcomp == 0 {
+            if a.embarked {
+                return false;
+            }
+            if army_lcomp == 0 {
                 return true;
             }
             let (tx, ty) = st.world.latlon_to_px(la, lo);
             let tc = st.world.land_component(tx, ty, c.era);
             tc != 0 && tc == army_lcomp
+        };
+        let already_headed_to = |la: f32, lo: f32| -> bool {
+            a.waypoints
+                .last()
+                .is_some_and(|&(wla, wlo, _)| great_circle_km(wla, wlo, la, lo) <= 38.0)
         };
 
         // 3. Defend threatened / besieged own city
@@ -1865,8 +1873,11 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
 
         // 6. Curved 2-leg pincer flank around closest hostile army within 450km (active autonomy only)
         let engage_km = c.polity_effects(me).army_engage_km;
-        if is_active {
-            if let Some((e, _d, _)) = hostile_armies.iter().find(|(e, d, _)| !e.embarked && *d >= 45.0 && *d <= 450.0 && same_land(e.lat, e.lon)) {
+        if is_active && !a.embarked {
+            if let Some((e, _d, _)) = hostile_armies
+                .iter()
+                .find(|(e, d, _)| !e.embarked && *d >= 45.0 && *d <= 450.0 && same_land(e.lat, e.lon) && !already_headed_to(e.lat, e.lon))
+            {
                 // Anchor the flank angle off the closest friendly corps already engaging/approaching `e`,
                 // so our corps closes from >=115 deg opposite them for guaranteed FLANKED bonus.
                 let (pin_lat, pin_lon) = friendly_armies
@@ -1935,9 +1946,9 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
 
         // 7. Siege warfare against closest enemy cities on the same landmass:
         //    provide clear-bank curved envelopment, staging rally against defended forts, and direct assault.
-        if is_active {
+        if is_active && !a.embarked {
             for (ci, d, dir) in enemy_cities.iter().filter(|(ci, _, _)| same_land(ci.lat, ci.lon)).take(2) {
-                if *d < 28.0 || *d > 550.0 {
+                if *d < 32.0 || *d > 550.0 || already_headed_to(ci.lat, ci.lon) {
                     continue;
                 }
                 let cslug = slugify(&ci.name);
@@ -2004,7 +2015,9 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
                         )
                     }) {
                         let mut cmds = vec![json!({"cmd": "posture", "unit_kind": "army", "unit_id": a.id, "posture": "engage"})];
-                        if let Some((sla, slo)) = swing_opt {
+                        // Only take the 82km outer swing leg when an enemy army is actually garrisoning
+                        // the city; against an undefended fortress, march directly onto the clear bank.
+                        if let (true, Some((sla, slo))) = (garrison_k > 1.0, swing_opt) {
                             cmds.push(json!({
                                 "cmd": "order_army",
                                 "army_id": a.id,
@@ -2030,10 +2043,15 @@ fn handle_tactical(nation_key: &str, query: &str, state: &Arc<Mutex<ArenaState>>
                                 "overland": true
                             }));
                         }
+                        let mode_lbl = if garrison_k > 1.0 {
+                            "2-leg curved siege envelopment"
+                        } else {
+                            "Clear-bank siege approach"
+                        };
                         push_cand(
                             format!("envelop_{cslug}"),
                             format!(
-                                "2-leg curved siege envelopment of {} [{} | {intel}] onto clear river bank ({:.1}N,{:.1}E) for FLANKED & +35% encircled siege",
+                                "{mode_lbl} of {} [{} | {intel}] onto clear river bank ({:.1}N,{:.1}E) for FLANKED & +35% encircled siege",
                                 ci.name,
                                 c.polity_name(ci.owner),
                                 ala.to_degrees(),
@@ -2935,10 +2953,33 @@ fn render_briefing(seat: &AgentSeat, world: &ContinuumWorld) -> String {
         let (rb, ru, rf) = c.polity_research_rate(pid);
         let rate = (rb + ru + rf).max(0.1);
         let left = rem_rp / rate;
+        let uni_cities: Vec<String> = c
+            .cities
+            .iter()
+            .filter(|ci| ci.owner == pid && ci.has_building(CityBuilding::University))
+            .map(|ci| {
+                if ci.siege > 0.01 {
+                    format!("{}[BESIEGED:0 RP]", ci.name)
+                } else if let Some(h) = &ci.harbour {
+                    if h.blockade > 0.05 {
+                        format!("{}[BLOCKADED -{:.0}%]", ci.name, h.blockade * 50.0)
+                    } else {
+                        format!("{}[port]", ci.name)
+                    }
+                } else {
+                    ci.name.clone()
+                }
+            })
+            .collect();
+        let uni_note = if uni_cities.is_empty() {
+            String::new()
+        } else {
+            format!(" | Unis: {}", uni_cities.join(", "))
+        };
         race_entries.push((
             left,
             format!(
-                "**{holder}** — Nuclear Weapons: **~{left:.0}d left** ({:.0}% complete at {rate:.1} RP/d)",
+                "**{holder}** — Nuclear Weapons: **~{left:.0}d left** ({:.0}% complete | {rate:.1} RP/d = {rb:.1} base + {ru:.1} unis + {rf:.1} patronage{uni_note})",
                 frac * 100.0
             ),
         ));
